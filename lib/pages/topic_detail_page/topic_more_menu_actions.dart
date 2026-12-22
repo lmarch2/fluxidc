@@ -12,11 +12,16 @@ void handleTopicDetailMoreMenuSelection(
   required void Function() onOpenInBrowser,
   required void Function() onFilter,
   required void Function() onReadingSettings,
+  void Function()? onReaderMode,
+  void Function()? onShowMembers,
   void Function()? onToggleArchiveMessage,
 }) {
   switch (value) {
     case 'edit_topic':
       onEditTopic();
+      return;
+    case 'members':
+      onShowMembers?.call();
       return;
     case 'archive_message':
       onToggleArchiveMessage?.call();
@@ -53,6 +58,9 @@ void handleTopicDetailMoreMenuSelection(
       return;
     case 'reading_settings':
       onReadingSettings();
+      return;
+    case 'reader_mode':
+      onReaderMode?.call();
       return;
   }
 }

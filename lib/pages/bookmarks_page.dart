@@ -1,5 +1,8 @@
+import 'dart:async';
+
+import 'package:common_ui/common_ui.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:m3e_ui/m3e_ui.dart';
@@ -8,12 +11,15 @@ import '../l10n/s.dart';
 import '../models/search_filter.dart';
 import '../models/topic.dart';
 import '../navigation/nav_action_bus.dart';
+import '../pages/bookmarks/bookmark_migration_page.dart';
 import '../pages/bookmarks/bookmarks_models.dart';
+import '../pages/cloud_bookmark_settings_page.dart';
 import '../providers/bookmark_name_suggestions_provider.dart';
+import '../providers/cloud_bookmark_providers.dart';
 import '../providers/discourse_providers.dart';
+import '../providers/notion_config_provider.dart';
 import '../providers/preferences_provider.dart';
 import '../providers/bookmark_sync_controller.dart';
-import '../providers/bookmarks_reconciler.dart';
 import '../providers/user_content_providers.dart';
 import '../providers/user_content_search_provider.dart';
 import '../models/shortcut_binding.dart';
@@ -25,14 +31,18 @@ import '../utils/dialog_utils.dart';
 import '../utils/link_launcher.dart';
 import '../utils/load_more_coordinator.dart';
 import '../utils/platform_utils.dart';
+import '../utils/scroll_semantics.dart';
 import '../widgets/bookmark/bookmark_edit_sheet_launcher.dart';
+import '../widgets/bookmark/bookmark_undo_delete.dart';
 import '../widgets/bookmark/bookmarks_list_content.dart';
 import '../widgets/bookmark/bookmarks_workspace_tab_bar.dart';
+import '../widgets/bookmark/cloud_bookmarks_view.dart';
 import '../widgets/bookmark/mobile_topic_workspace_app_bar.dart';
 import '../widgets/search/searchable_app_bar.dart';
 import '../widgets/search/user_content_search_view.dart';
 import 'topics_page.dart';
 import 'topic_detail_page/topic_detail_page.dart';
+import '../widgets/common/emoji_text.dart';
 
 typedef BookmarksWorkspaceTopicPageBuilder =
     Widget Function(
@@ -57,32 +67,38 @@ class BookmarksPage extends ConsumerStatefulWidget {
   ConsumerState<BookmarksPage> createState() => _BookmarksPageState();
 }
 
-class _BookmarksPageState extends ConsumerState<BookmarksPage> {
+class _BookmarksPageState extends ConsumerState<BookmarksPage>
+    with SingleTickerProviderStateMixin {
   final ScrollController _scrollController = ScrollController();
   final LoadMoreCoordinator _loadMoreCoordinator = LoadMoreCoordinator();
+  late final TabController _libraryTabController;
   late final UserContentSearchNotifier _searchNotifier;
   late final double Function() _readBarVisibility;
   late final void Function(double value) _writeBarVisibility;
   String? _selectedBookmarkName;
+  bool _showCloudLibrary = false;
+  bool _isLocalSearchMode = false;
   BookmarksWorkspaceState _workspaceState = const BookmarksWorkspaceState();
 
   /// 桌面端 Esc 退出书签页(maybePop 会依次经过 PopScope:搜索模式先退
   /// 搜索、手机工作区先回书签标签,最后才真正 pop 路由)。
-  late final ShortcutScopeBinding _shortcutScopeBinding = ShortcutScopeBinding(
-    ref: ref,
-    scope: ShortcutScope.context,
-    // 底栏 tab 形态挂在 IndexedStack 里:不活跃时注册失效,否则截胡
-    // 其他 tab 的 ESC(共享根路由,路由过滤分不出活跃 tab)。
-    enabled: () => widget.isActive,
-  );
+  ShortcutScopeBinding? _shortcutScopeBinding;
 
   @override
   void initState() {
     super.initState();
+    _libraryTabController = TabController(length: 2, vsync: this);
+    _libraryTabController.addListener(_onLibraryTabChanged);
     if (PlatformUtils.isDesktop) {
+      // 手机端不创建桌面快捷键绑定，避免 dispose 首次触发懒初始化读取 ref。
+      _shortcutScopeBinding = ShortcutScopeBinding(
+        ref: ref,
+        scope: ShortcutScope.context,
+        enabled: () => widget.isActive,
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        _shortcutScopeBinding.register(context, {
+        _shortcutScopeBinding?.register(context, {
           ShortcutAction.closeOverlay: () {
             if (mounted) Navigator.of(context).maybePop();
           },
@@ -112,11 +128,19 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
 
   @override
   void dispose() {
-    _shortcutScopeBinding.disposeDeferred();
+    _libraryTabController.removeListener(_onLibraryTabChanged);
+    _libraryTabController.dispose();
+    _shortcutScopeBinding?.disposeDeferred();
     _setMobileBottomBarHidden(false);
     _scrollController.dispose();
     Future.microtask(_searchNotifier.exitSearchMode);
     super.dispose();
+  }
+
+  void _onLibraryTabChanged() {
+    final nextLocal = _libraryTabController.index == 1;
+    if (_showCloudLibrary == nextLocal) return;
+    _switchLibraryMode(nextLocal);
   }
 
   void _onScroll() {
@@ -153,30 +177,70 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
         progress;
   }
 
+  void _switchLibraryMode(bool showLocal) {
+    if (_showCloudLibrary == showLocal) return;
+    setState(() {
+      _showCloudLibrary = showLocal;
+      if (!showLocal && _isLocalSearchMode) {
+        _isLocalSearchMode = false;
+        ref
+            .read(cloudBookmarkFilterProvider.notifier)
+            .update((cur) => cur.copyWith(query: ''));
+      }
+    });
+  }
+
+  void _enterLocalSearch() {
+    setState(() => _isLocalSearchMode = true);
+  }
+
+  void _exitLocalSearch() {
+    if (!_isLocalSearchMode) return;
+    setState(() => _isLocalSearchMode = false);
+    ref
+        .read(cloudBookmarkFilterProvider.notifier)
+        .update((cur) => cur.copyWith(query: ''));
+  }
+
   Future<void> _onRefresh() async {
     _loadMoreCoordinator.resetCooldown();
     await ref.read(bookmarksProvider.notifier).refresh();
   }
 
-  Future<void> _onManualSync() async {
-    final syncController = ref.read(bookmarkSyncControllerProvider.notifier);
-    if (ref.read(bookmarkSyncControllerProvider).isSyncing) return;
-    final report = await syncController.manualFullSync();
-    if (!mounted) return;
-    if (report == null) {
-      ToastService.showError(S.current.bookmarks_syncFailed);
-      return;
-    }
-    if (report.stopReason == ReconcileStopReason.errored) {
-      ToastService.showError(S.current.bookmarks_syncFailed);
-      return;
-    }
-    if (report.hasChange) {
-      ToastService.showSuccess(
-        S.current.bookmarks_syncCompleted(report.upserted, report.deleted),
-      );
-    } else {
-      ToastService.showSuccess(S.current.bookmarks_syncUpToDate);
+  Future<void> _triggerQuickSync() async {
+    final webDavReady = ref.read(webDavConfigProvider).isComplete;
+    final notionReady = ref.read(notionConfigProvider).isComplete;
+    final notifier = ref.read(cloudBookmarksProvider.notifier);
+    try {
+      if (webDavReady) {
+        final report = await notifier.syncWithWebDav();
+        if (mounted && report.hasChanges) {
+          ToastService.showSuccess(
+            S.current.bookmarkSync_webdavSyncSuccess(
+              report.totalActive,
+              report.uploadedArticles,
+              report.downloadedArticles,
+            ),
+          );
+        }
+        return;
+      }
+      if (notionReady) {
+        final report = await notifier.syncAllWithNotion();
+        if (mounted && report.hasChanges) {
+          ToastService.showSuccess(
+            S.current.bookmarkSync_notionSyncSuccess(
+              report.pulled,
+              report.pushed,
+              report.totalActive,
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ToastService.showError(formatBookmarkErrorMessage(e));
+      }
     }
   }
 
@@ -219,7 +283,7 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
   }) {
     Navigator.push(
       context,
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => TopicDetailPage(
           topicId: topicId,
           initialTitle: initialTitle,
@@ -480,6 +544,23 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     );
   }
 
+  MenuTabBar<void> _buildLibraryTabBar(BuildContext context) {
+    return MenuTabBar<void>(
+      controller: _libraryTabController,
+      mode: MenuTabMode.label,
+      items: [
+        MenuTabItem<void>(
+          label: context.l10n.cloudBookmark_tabOfficial,
+          icon: Symbols.bookmark_rounded,
+        ),
+        MenuTabItem<void>(
+          label: context.l10n.bookmarkSync_localTab,
+          icon: Symbols.bookmarks_rounded,
+        ),
+      ],
+    );
+  }
+
   PreferredSizeWidget? _buildAppBar(
     BuildContext context,
     UserContentSearchState searchState,
@@ -506,11 +587,33 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
       );
     }
 
+    if (_showCloudLibrary && _isLocalSearchMode) {
+      final currentQuery = ref.read(cloudBookmarkFilterProvider).query;
+      return SearchableAppBar(
+        title: context.l10n.bookmarkSync_localTab,
+        isSearchMode: true,
+        showSubmitSearchButton: false,
+        initialSearchText: currentQuery,
+        onSearchPressed: _enterLocalSearch,
+        onCloseSearch: _exitLocalSearch,
+        onSearch: (query) => ref
+            .read(cloudBookmarkFilterProvider.notifier)
+            .update((cur) => cur.copyWith(query: query)),
+        onSearchChanged: (query) => ref
+            .read(cloudBookmarkFilterProvider.notifier)
+            .update((cur) => cur.copyWith(query: query)),
+        searchHint: context.l10n.cloudBookmark_searchLocalHint,
+      );
+    }
+
     if (!useWorkspace) {
       return SearchableAppBar(
         title: context.l10n.bookmarks_title,
+        bottom: _buildLibraryTabBar(context),
         isSearchMode: false,
-        onSearchPressed: () => _onSearchPressed(false),
+        onSearchPressed: _showCloudLibrary
+            ? _enterLocalSearch
+            : () => _onSearchPressed(false),
         showSearchButton: true,
         onCloseSearch: () => ref
             .read(userContentSearchProvider(SearchInType.bookmarks).notifier)
@@ -521,7 +624,9 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
         showFilterButton: false,
         filterActive: false,
         searchHint: context.l10n.bookmarks_searchHint,
-        trailingActions: [_buildSyncAction()],
+        trailingActions: _showCloudLibrary
+            ? _buildLocalAppBarActions()
+            : const [],
       );
     }
 
@@ -554,7 +659,7 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
               icon: const Icon(Symbols.close_rounded),
             ),
             Expanded(
-              child: Text(
+              child: EmojiText(
                 activeTopic.title,
                 key: const ValueKey('bookmark-workspace-mobile-title-text'),
                 maxLines: 1,
@@ -581,13 +686,16 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
+      bottom: _buildLibraryTabBar(context),
       actions: [
         IconButton(
           icon: const Icon(Symbols.search_rounded),
-          onPressed: () => _onSearchPressed(true),
+          onPressed: _showCloudLibrary
+              ? _enterLocalSearch
+              : () => _onSearchPressed(true),
           tooltip: context.l10n.common_search,
         ),
-        _buildSyncAction(),
+        if (_showCloudLibrary) ..._buildLocalAppBarActions(),
         if (hasOpenedTopics)
           MobileWorkspaceCountButton(
             key: const ValueKey('bookmark-workspace-mobile-count-button'),
@@ -599,19 +707,73 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     );
   }
 
-  Widget _buildSyncAction() {
-    // 同步状态来自全局 controller:与列表数据/分页 loading 彻底分离,
-    // 静默增量同步只在这里转圈,不再牵动列表 footer。
+  List<Widget> _buildLocalAppBarActions() {
     final isSyncing = ref.watch(
-      bookmarkSyncControllerProvider.select((s) => s.isSyncing),
+      cloudBookmarksProvider.select((s) => s.isSyncing),
     );
-    return IconButton(
-      tooltip: context.l10n.bookmarks_syncBookmarks,
-      onPressed: isSyncing ? null : _onManualSync,
-      icon: isSyncing
-          ? const LoadingSpinner(size: 18)
-          : const Icon(Symbols.sync_rounded),
-    );
+    final hasAnyRemote =
+        ref.watch(webDavConfigProvider.select((c) => c.isComplete)) ||
+        ref.watch(notionConfigProvider.select((c) => c.isComplete));
+    return [
+      SwipeDismissiblePopupMenuButton<String>(
+        tooltip: context.l10n.common_more,
+        icon: isSyncing
+            ? const LoadingSpinner(size: 18)
+            : const Icon(Symbols.more_vert_rounded),
+        onSelected: (action) {
+          switch (action) {
+            case 'sync':
+              if (!isSyncing) _triggerQuickSync();
+            case 'import':
+              Navigator.of(context).push(
+                InteractionPageRoute(
+                  builder: (_) => const BookmarkMigrationPage(),
+                ),
+              );
+            case 'settings':
+              Navigator.of(context).push(
+                InteractionPageRoute(
+                  builder: (_) => const CloudBookmarkSettingsPage(),
+                ),
+              );
+          }
+        },
+        itemBuilder: (ctx) => [
+          if (hasAnyRemote)
+            PopupMenuItem(
+              value: 'sync',
+              enabled: !isSyncing,
+              child: Row(
+                children: [
+                  const Icon(Symbols.sync_rounded, size: 18),
+                  const SizedBox(width: 10),
+                  Text(ctx.l10n.bookmarkSync_syncNow),
+                ],
+              ),
+            ),
+          PopupMenuItem(
+            value: 'import',
+            child: Row(
+              children: [
+                const Icon(Symbols.move_to_inbox_rounded, size: 18),
+                const SizedBox(width: 10),
+                Text(ctx.l10n.bookmarkSync_importFromForum),
+              ],
+            ),
+          ),
+          PopupMenuItem(
+            value: 'settings',
+            child: Row(
+              children: [
+                const Icon(Symbols.settings_rounded, size: 18),
+                const SizedBox(width: 10),
+                Text(ctx.l10n.bookmarkSync_settingsTitle),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ];
   }
 
   int _workspaceActiveIndex() {
@@ -746,9 +908,16 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     });
 
     return PopScope(
-      canPop: !searchState.isSearchMode && !interceptWorkspacePop,
+      canPop:
+          !searchState.isSearchMode &&
+          !_isLocalSearchMode &&
+          !interceptWorkspacePop,
       onPopInvokedWithResult: (bool didPop, dynamic result) {
         if (!didPop) {
+          if (_isLocalSearchMode) {
+            _exitLocalSearch();
+            return;
+          }
           if (searchState.isSearchMode) {
             ref
                 .read(
@@ -808,6 +977,7 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
           searchState,
           preferences,
           workspaceOpenEnabled: true,
+          showInlineModeSwitch: showDesktopTabBar,
         ),
         for (final tab in _workspaceState.topicTabs)
           KeyedSubtree(
@@ -827,8 +997,10 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
             onBack: Navigator.of(context).canPop()
                 ? () => Navigator.of(context).maybePop()
                 : null,
-            isSearchMode: searchState.isSearchMode,
-            onSearchTap: () => _onSearchPressed(true),
+            isSearchMode: searchState.isSearchMode || _isLocalSearchMode,
+            onSearchTap: _showCloudLibrary
+                ? _enterLocalSearch
+                : () => _onSearchPressed(true),
             onBookmarksTap: () {
               setState(() {
                 _workspaceState = _workspaceState.activateBookmarksTab();
@@ -844,7 +1016,9 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
                 _workspaceState = _workspaceState.closeTopicTab(topicId);
               });
             },
-            trailing: [_buildSyncAction()],
+            trailing: _showCloudLibrary
+                ? _buildLocalAppBarActions()
+                : const [],
           ),
         Expanded(child: workspaceContent),
       ],
@@ -858,46 +1032,102 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     UserContentSearchState searchState,
     AppPreferences preferences, {
     required bool workspaceOpenEnabled,
+    bool showInlineModeSwitch = false,
   }) {
     final bookmarkNameSuggestions = ref.watch(bookmarkNameSuggestionsProvider);
     final bookmarkNameSuggestionsLoader = ref
         .read(bookmarkNameSuggestionsProvider.notifier)
         .ensureLoaded;
+    final officialViewPrefs = ref.watch(officialBookmarkViewPrefsProvider);
+
+    final officialList = BookmarksListContent(
+      key: const PageStorageKey('forum-bookmarks'),
+      bookmarksAsync: bookmarksAsync,
+      bookmarkNameSuggestions: bookmarkNameSuggestions,
+      bookmarkNameSuggestionsLoader: bookmarkNameSuggestionsLoader,
+      scrollController: _scrollController,
+      onRefresh: _onRefresh,
+      onTap: _onBookmarkTap,
+      onMiddleClick: _onBookmarkMiddleClick,
+      enableLongPress: preferences.longPressPreview,
+      showSummaryBar: !searchState.isSearchMode,
+      selectedBookmarkName: _selectedBookmarkName,
+      onSelectedBookmarkName: (value) {
+        setState(() {
+          _selectedBookmarkName = value;
+        });
+      },
+      hasMore: bookmarksNotifier.hasMore,
+      isLoadMoreFailed: bookmarksNotifier.isLoadMoreFailed,
+      isLoadingMore: bookmarksNotifier.isLoadingMore,
+      isLoadingAll: bookmarksNotifier.isLoadingAll,
+      onLoadAll: () => bookmarksNotifier.loadAllPages(),
+      onCancelLoadAll: bookmarksNotifier.cancelLoadAll,
+      sortBy: officialViewPrefs.sortBy,
+      onSortChanged: (nextSort) => ref
+          .read(officialBookmarkViewPrefsProvider.notifier)
+          .setSortBy(nextSort),
+      pinnedBookmarkIds: officialViewPrefs.pinnedBookmarkIds,
+      onTogglePinBookmark: _togglePinOfficialBookmark,
+      syncState: ref.watch(bookmarkSyncControllerProvider),
+      onRetrySync: () => ref
+          .read(bookmarkSyncControllerProvider.notifier)
+          .ensureFreshness(force: true),
+      onRetryLoadMore: bookmarksNotifier.retryLoadMore,
+      onEditBookmark: _editBookmark,
+      onQuickRenameBookmark: _quickRenameBookmark,
+      onClearReminder: _clearReminder,
+      onDeleteBookmark: _deleteBookmark,
+    );
+
+    final mainContent = Column(
+      children: [
+        if (showInlineModeSwitch) _buildLibraryTabBar(context),
+        Expanded(
+          child: DirectionalTabBarView(
+            controller: _libraryTabController,
+            physics: _isLocalSearchMode && !showInlineModeSwitch
+                ? const NeverScrollableScrollPhysics()
+                : null,
+            children: [
+              scopeScrollSemantics(officialList),
+              CloudBookmarksView(
+                key: const PageStorageKey('local-bookmarks'),
+                onOpenTopic: ({
+                  required int topicId,
+                  required String title,
+                  int? scrollToPostNumber,
+                }) {
+                  if (workspaceOpenEnabled) {
+                    _openWorkspaceTab(
+                      topicId: topicId,
+                      title: title,
+                      scrollToPostNumber: scrollToPostNumber,
+                    );
+                  } else {
+                    Navigator.of(context).push(
+                      InteractionPageRoute(
+                        builder: (_) => TopicDetailPage(
+                          topicId: topicId,
+                          initialTitle: title,
+                          scrollToPostNumber: scrollToPostNumber,
+                        ),
+                      ),
+                    );
+                  }
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
 
     return Stack(
       children: [
         Offstage(
           offstage: searchState.isSearchMode,
-          child: BookmarksListContent(
-            bookmarksAsync: bookmarksAsync,
-            bookmarkNameSuggestions: bookmarkNameSuggestions,
-            bookmarkNameSuggestionsLoader: bookmarkNameSuggestionsLoader,
-            scrollController: _scrollController,
-            onRefresh: _onRefresh,
-            onTap: _onBookmarkTap,
-            onMiddleClick: _onBookmarkMiddleClick,
-            enableLongPress: preferences.longPressPreview,
-            showSummaryBar: !searchState.isSearchMode,
-            selectedBookmarkName: _selectedBookmarkName,
-            onSelectedBookmarkName: (value) {
-              setState(() {
-                _selectedBookmarkName = value;
-              });
-            },
-            hasMore: bookmarksNotifier.hasMore,
-            isLoadMoreFailed: bookmarksNotifier.isLoadMoreFailed,
-            // footer 只反映本地分页 hydrate,对账/同步不再牵动列表 loading
-            isLoadingMore: bookmarksNotifier.isLoadingMore,
-            syncState: ref.watch(bookmarkSyncControllerProvider),
-            onRetrySync: () => ref
-                .read(bookmarkSyncControllerProvider.notifier)
-                .ensureFreshness(force: true),
-            onRetryLoadMore: bookmarksNotifier.retryLoadMore,
-            onEditBookmark: _editBookmark,
-            onQuickRenameBookmark: _quickRenameBookmark,
-            onClearReminder: _clearReminder,
-            onDeleteBookmark: _deleteBookmark,
-          ),
+          child: mainContent,
         ),
         if (searchState.isSearchMode)
           UserContentSearchView(
@@ -928,6 +1158,18 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     );
   }
 
+  Future<void> _togglePinOfficialBookmark(Topic topic) async {
+    final bookmarkId = topic.bookmarkId;
+    if (bookmarkId == null) return;
+    final pinned = await ref
+        .read(officialBookmarkViewPrefsProvider.notifier)
+        .togglePin(bookmarkId);
+    if (!mounted) return;
+    ToastService.showSuccess(
+      pinned ? S.current.bookmarks_pinned : S.current.bookmarks_unpinned,
+    );
+  }
+
   Future<void> _editBookmark(Topic topic) async {
     final bookmarkId = topic.bookmarkId;
     if (bookmarkId == null) return;
@@ -944,7 +1186,32 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
 
     final notifier = ref.read(bookmarksProvider.notifier);
     if (result.deleted) {
-      notifier.removeBookmarkById(bookmarkId);
+      final backup = await notifier.removeBookmarkOptimistically(bookmarkId);
+      final deleteCompleted = result.deleteCompleted;
+      if (deleteCompleted != null) {
+        unawaited(
+          deleteCompleted.then((succeeded) {
+            if (succeeded) {
+              unawaited(
+                ref
+                    .read(officialBookmarkViewPrefsProvider.notifier)
+                    .removePinnedIfPresent(bookmarkId),
+              );
+              return;
+            }
+            if (!mounted) return;
+            unawaited(
+              notifier.restoreBookmark(backup, fallbackTopic: topic),
+            );
+          }),
+        );
+      } else {
+        unawaited(
+          ref
+              .read(officialBookmarkViewPrefsProvider.notifier)
+              .removePinnedIfPresent(bookmarkId),
+        );
+      }
     } else {
       notifier.updateBookmarkMeta(
         bookmarkId,
@@ -978,21 +1245,37 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     final bookmarkId = topic.bookmarkId;
     if (bookmarkId == null) return;
 
-    // 乐观删除:先移本地条目让列表立即响应,服务端失败再回滚。
+    // 乐观删除:先移本地条目让列表立即响应;撤销窗口内暂不请求服务端,
+    // 用户撤销或服务端失败时回滚。
     final notifier = ref.read(bookmarksProvider.notifier);
     final backup = await notifier.removeBookmarkOptimistically(bookmarkId);
-    try {
-      await DiscourseService().deleteBookmark(bookmarkId);
-      if (!mounted) return;
-      ref.read(bookmarkNameSuggestionsProvider.notifier).markDirty();
-      ToastService.showSuccess(S.current.bookmarks_deleted);
-    } on DioException catch (_) {
-      // 网络错误已由 ErrorInterceptor 处理;回滚本地条目
-      await notifier.restoreBookmark(backup);
-    } catch (e, s) {
-      await notifier.restoreBookmark(backup);
-      AppErrorHandler.handleUnexpected(e, s);
+    final deleted = await runUndoableDelete(
+      message: S.current.bookmarks_deleted,
+      commit: () async {
+        try {
+          await DiscourseService().deleteBookmark(bookmarkId);
+          return true;
+        } on DioException catch (_) {
+          // 网络错误已由 ErrorInterceptor 处理
+          return false;
+        } catch (e, s) {
+          AppErrorHandler.handleUnexpected(e, s);
+          return false;
+        }
+      },
+    );
+    if (!deleted) {
+      // 离开页面后也要回滚：缓存仓库不依赖页面存活
+      await notifier.restoreBookmark(backup, fallbackTopic: topic);
+      return;
     }
+    if (!mounted) return;
+    unawaited(
+      ref
+          .read(officialBookmarkViewPrefsProvider.notifier)
+          .removePinnedIfPresent(bookmarkId),
+    );
+    ref.read(bookmarkNameSuggestionsProvider.notifier).markDirty();
   }
 
   Future<bool> _quickRenameBookmark(Topic topic, String? name) async {

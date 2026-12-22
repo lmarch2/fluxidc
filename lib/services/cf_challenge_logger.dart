@@ -4,7 +4,10 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'log/log_writer.dart';
+import 'cf_verification_state.dart';
 import 'network/doh/network_settings_service.dart';
+import 'network/proxy/proxy_settings_service.dart';
+import 'network/vpn_auto_toggle_service.dart';
 
 /// CF 验证日志服务
 ///
@@ -33,6 +36,28 @@ class CfChallengeLogger {
   }
 
   static bool get isEnabled => _enabled;
+
+  /// 仅读取已有内存状态，常规挑战日志也可调用，不触发网络或平台查询。
+  /// VPN 检测可能漏报；这些字段描述检测/配置状态，实际出口需对齐服务端记录。
+  static Map<String, dynamic> networkContext() {
+    final settings = NetworkSettingsService.instance;
+    final core = settings.coreService.status;
+    final vpn = VpnAutoToggleService.instance;
+    return {
+      'networkSettingsVersion': settings.version,
+      'dohConfigured': settings.current.dohEnabled,
+      'appProxyConfigured': ProxySettingsService.instance.current.isValid,
+      'systemProxyConfigured': core.systemProxy,
+      'coreRunning': core.running,
+      'coreWebViewMitmEnabled': core.webViewMitm,
+      'webViewProxyOverrideRegistered': settings.webViewProxyOverrideRegistered,
+      'webViewSiteTunnelEnabled': settings.current.webViewSiteTunnelEnabled,
+      'webViewSiteTunnelActive': settings.webViewSiteTunnelActive,
+      'allowUncalibratedHttp3': settings.current.allowUncalibratedHttp3,
+      'vpnDetectionReportedActive': vpn.vpnActive,
+      'vpnDetectionMode': vpn.detectionMode.name,
+    };
+  }
 
   /// 写入一条 CF 验证日志
   static void log(
@@ -118,21 +143,6 @@ class CfChallengeLogger {
     log('[VERIFY] Check #$checkCount: isChallenge=$isChallenge, hasClearance=${cfClearance != null}, clearanceChanged=$clearanceChanged');
   }
 
-  /// 记录验证结果
-  static void logVerifyResult({
-    required bool success,
-    String? reason,
-  }) {
-    if (success) {
-      log('[VERIFY] Result: SUCCESS${reason != null ? ' ($reason)' : ''}');
-    } else {
-      log(
-        '[VERIFY] Result: FAILED${reason != null ? ' ($reason)' : ''}',
-        level: 'warning',
-      );
-    }
-  }
-
   /// 记录拦截器检测到 CF 验证
   static void logInterceptorDetected({
     required String url,
@@ -145,14 +155,22 @@ class CfChallengeLogger {
   static void logInterceptorRetry({
     required String url,
     required bool success,
+    required CfVerificationState page,
+    bool compatibility = false,
     int? statusCode,
-    String? error,
   }) {
-    if (success) {
-      log('[INTERCEPTOR] Retry success: $statusCode $url');
-    } else {
-      log('[INTERCEPTOR] Retry failed: $url, error=$error', level: 'warning');
-    }
+    log(
+      '[INTERCEPTOR] Retry ${success ? 'success' : 'failed'}: $statusCode ${Uri.tryParse(url)?.path}',
+      level: success ? 'info' : 'warning',
+      fields: {
+        'event': 'cf_request_retry',
+        'verificationRound': page.round,
+        'attempt': page.attempt,
+        'pageStage': page.stage.name,
+        'compatibility': compatibility,
+        'retryStatusCode': statusCode,
+      },
+    );
   }
 
   /// 记录冷却期状态

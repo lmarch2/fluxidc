@@ -11,6 +11,7 @@
   "cf_autoVerifyBannerTitle": "正在自动处理安全验证",
   "cf_autoVerifyDisabled": "已关闭自动 CF 验证，请在错误页面手动完成",
   "cf_autoVerifyTimeout": "自动验证需要你确认，请按页面提示完成",
+  "cf_backgroundNeedsAction": "点此完成验证",
   "cf_backgroundVerifying": "正在自动验证，点此查看",
   "cf_cannotOpenVerifyPage": "无法打开验证页面，请稍后重试",
   "cf_challengeFailedCooldown": "安全验证失败，已进入冷却期，请稍后再试",
@@ -27,7 +28,7 @@
       }
     }
   },
-  "cf_helpContent": "这是 Cloudflare 安全验证页面。\n\n请完成页面上的验证挑战（如勾选框或滑块）。\n\n验证成功后会自动关闭此页面。\n\n如果长时间无法完成，可以尝试：\n• 点击刷新按钮重新加载\n• 检查网络连接\n• 关闭后稍后再试",
+  "cf_helpContent": "Cloudflare 会先自动检查连接。如果页面要求操作，请在验证页内完成，随后会自动返回。\n\n页面长时间没有响应时，可以重新加载。退出会中断本次验证。",
   "cf_helpTitle": "验证帮助",
   "cf_loadFailed": "加载失败: {description}",
   "@cf_loadFailed": {
@@ -43,7 +44,19 @@
   "cf_manualVerifyBannerMessage": "如果看到勾选框或提示，请按页面要求操作；通过后会自动继续。",
   "cf_manualVerifyBannerTitle": "请完成页面中的安全验证",
   "cf_noChallengeMessage": "如果刚才的请求仍失败，请重新加载验证页或稍后再试。",
-  "cf_noChallengeTitle": "当前没有需要完成的安全验证",
+  "cf_noChallengeTitle": "验证页未出现挑战",
+  "cf_verifyUnconfirmedTitle": "暂时无法判断验证状态",
+  "cf_challengeDetectedTitle": "已检测到安全验证",
+  "cf_panelCheckingResult": "正在检查验证结果",
+  "cf_panelCheckingHint": "正在自动检查网络连接。\n如需操作，验证页会在这里显示。",
+  "cf_panelRetryHint": "点「重新加载」可以再试一次。",
+  "cf_startupNeedsAction": "请在下方完成安全验证",
+  "cf_interactionExpiredTitle": "验证操作已超时",
+  "cf_widgetError": "Cloudflare 验证遇到错误",
+  "cf_widgetErrorWithCode": "Cloudflare 验证错误（{code}）",
+  "@cf_widgetErrorWithCode": {
+    "placeholders": { "code": { "type": "String" } }
+  },
   "cf_operationBlockedByChallenge": "操作被安全验证拦截，请先完成验证",
   "cf_retryVerify": "重新加载",
   "cf_retryVerificationAction": "重新尝试验证",
@@ -70,7 +83,32 @@
   "cf_sessionCompatDisableAuto": "不想每次被打断？关闭自动验证",
   "cf_autoVerifyDisabledHint": "已关闭自动验证，之后遇到验证时可在页面上手动点击",
   "cf_sessionCompatEnabled": "已临时切换到兼容模式",
+  "cf_sessionCompatAutoEnabled": "原生网络未通过验证，已自动切换到 WebView 兼容模式",
+  "cf_sessionCompatCloseAction": "关闭",
+  "cf_sessionCompatDisabled": "已关闭临时兼容模式",
   "cf_sessionCompatDisable": "退出临时兼容模式",
+  "cf_protocolMismatchHint": "检测到通道协议不一致（核心 {coreHttp}，浏览器 {webviewHttp}），开启「WebView 主站共用出口」可统一使用 HTTP/2",
+  "@cf_protocolMismatchHint": {
+    "placeholders": {
+      "coreHttp": {
+        "type": "String"
+      },
+      "webviewHttp": {
+        "type": "String"
+      }
+    }
+  },
+  "cf_protocolMismatchEnableAction": "开启共用出口",
+  "cf_protocolMismatchEnabled": "已开启「WebView 主站共用出口」，主站与验证通道将统一出口与 HTTP/2",
+  "cf_protocolMismatchForceH3Action": "强制尝试 HTTP/3",
+  "cf_protocolMismatchForceH3ConfirmTitle": "强制尝试 HTTP/3？",
+  "cf_protocolMismatchForceH3ConfirmDesc": "当前未能自动启用 HTTP/3，强制尝试会使用默认参数连接，部分代理节点仍可能触发验证。开启后会自动关闭「WebView 主站共用出口」，通常建议优先使用「开启共用出口」。",
+  "cf_protocolMismatchForceH3Enabled": "已开启强制尝试 HTTP/3，后续请求将尝试升级",
+  "cf_exitIpMismatchUseSiteTunnelHint": "检测到应用与内置浏览器出口 IP 不一致，建议开启「WebView 主站共用出口」统一出口",
+  "cf_exitIpMismatchEnableSiteTunnelAction": "开启共用出口",
+  "cf_exitIpMismatchHint": "检测到原生网络与验证通道出口 IP 不一致，常见于动态出口或代理分流，建议固定节点或开启临时兼容模式",
+  "cf_exitIpMismatchEnableCompatAction": "开启兼容",
+  "cf_rapidRechallengeHint": "短时间内反复触发安全验证，可开启临时兼容模式改用浏览器通道",
   "@cf_verifying": {
     "placeholders": {
       "seconds": {

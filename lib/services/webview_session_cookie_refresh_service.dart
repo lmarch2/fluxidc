@@ -1,19 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../constants.dart';
-import '../utils/frame_jank_monitor.dart';
+import 'auth_session.dart';
+import 'network/webview/site_webview_runtime.dart';
+import 'network/webview/shared_browser_resource.dart';
 import 'log/log_writer.dart';
 import 'network/cookie/boundary_sync_service.dart';
 import 'network/cookie/cookie_jar_service.dart';
 import 'network/cookie/webview_cookie_priming.dart';
 import 'preloaded_data_service.dart';
-import 'webview_settings.dart';
-import 'windows_webview_environment_service.dart';
 
 /// WebView session bootstrap 的执行结果。
 ///
@@ -71,8 +70,8 @@ class WebViewSessionCookieRefreshService {
   static const Duration _successTtl = Duration(minutes: 15);
   static const Duration _bootstrapTimeout = Duration(seconds: 18);
 
-  /// 非 force 触发源的最小尝试间隔,防止两个独立触发源背靠背各起一个
-  /// headless WebView(见 ensureSynced 里的用法注释)。故意很短:被这道
+  /// 非 force 触发源的最小尝试间隔，防止独立触发源背靠背占用
+  /// 共享 WebView 执行 bootstrap。故意很短:被这道
   /// 闸门拦下的那次不会重试,只是这个窗口错过同步,下一次自然触发
   /// (dio 请求失败/resume 等)几秒后照常能跑。
   ///
@@ -97,8 +96,8 @@ class WebViewSessionCookieRefreshService {
   DateTime? _lastSuccessAt;
   String? _lastSuccessToken;
 
-  /// 连续失败次数(成功清零)。每次 bootstrap = 一整个 headless WebView
-  /// 生命周期 + FingerprintJS 全套采集,失败按 45s 固定冷却重试曾造成
+  /// 连续失败次数(成功清零)。复用实例后仍需 FingerprintJS 全套采集
+  /// 并重置文档，不能省略退避。此前按 45s 固定冷却重试曾造成
   /// 生产事故:站点轮换 fingerprint 端点后旧端点永远 404,用户挂在帖子页
   /// 的周期 POST(drafts/presence/timings)每分钟拉起一次完整 bootstrap,
   /// 数小时不停 → CPU 常驻 100%+、打字/滚动被平台主线程 WebView
@@ -107,8 +106,13 @@ class WebViewSessionCookieRefreshService {
 
   /// 上次 fingerprint 上报 404 → 判定弹药过期(预加载插件候选 / WebView
   /// 缓存里的旧插件 JS 提取出的端点已被站点轮换)。置位后下一次 bootstrap
-  /// 绕过注入候选并以 no-cache 拉插件 JS,强制新鲜 discover;成功即复位。
+  /// 绕过注入候选，强制重新拉取首页并新鲜 discover；成功即复位。
   bool _forceFreshPlugin = false;
+
+  /// 最近一次成功命中的指纹插件 URL（站点级缓存）。
+  /// 后续 bootstrap 若发现该 URL 仍在当前候选列表里，优先探测以直接命中
+  /// 浏览器 HTTP 缓存（1 次完成，避免重复扫描其他插件）。
+  String? _lastMatchedPluginUrl;
 
   /// 当前失败退避冷却:45s → 90s → 3m → 6m → 12m → 15m 封顶。
   Duration get _effectiveCooldown {
@@ -243,10 +247,8 @@ class WebViewSessionCookieRefreshService {
     }
     // 非 force 的最小间隔闸门:两条独立触发源(比如同时失败的多个 dio
     // 请求各自的 ensureInBackground)有概率在几乎同一时刻都通过了各自
-    // 的判断,背靠背各起一个 headless WebView——每个 WebView 创建/销毁
-    // 都占平台主线程(见上面 FrameJankMonitor 标注的掉帧点),GPU 贴图
-    // 资源短时间内高频创建销毁还牵出过一次原生层崩溃(Skia
-    // GrResourceCache 内部断言,dump 定位到的)。跟失败退避冷却分开算,
+    // 的判断，背靠背重复 bootstrap。现在复用原生实例，但独占任务仍会
+    // 阻塞后续 HTTP 请求，因此继续保留该闸门。跟失败退避冷却分开算，
     // 这里只是"几秒内最多真正跑一次"的闸门;force 穿透的理由见
     // _minAttemptSpacing 注释(cf_recover 被吞会复活 CF 后持续 403)。
     if (!force &&
@@ -282,6 +284,7 @@ class WebViewSessionCookieRefreshService {
             level: result.ok ? 'info' : 'warning',
             extra: {
               'ok': result.ok,
+              if (result.phase != null) 'phase': result.phase,
               if (result.cfBlocked) 'cfBlocked': true,
               if (result.status != null) 'status': result.status,
               if (!result.ok) 'failureStreak': _failureStreak,
@@ -313,93 +316,51 @@ class WebViewSessionCookieRefreshService {
   }) async {
     debugPrint('[WebViewSessionSync] 开始运行轻量会话 bootstrap: reason=$reason');
 
+    final generation = AuthSession().generation;
+    final cancelled = Future.any<void>([
+      AuthSession().cancelToken.whenCancel.then<void>((_) {}),
+      SiteWebViewRuntime.instance.interrupted,
+    ]);
+    BrowserResourceLease<SiteWebView>? lease;
     try {
-      WebViewCookiePriming.instance.invalidate();
-      await WebViewCookiePriming.instance.prime(AppConstants.baseUrl);
-    } catch (e) {
-      debugPrint('[WebViewSessionSync] WebView cookie priming 失败，继续尝试: $e');
-    }
-
-    final loadCompleter = Completer<void>();
-    HeadlessInAppWebView? webView;
-    InAppWebViewController? controller;
-
-    Future<void> syncCookies() async {
-      final c = controller;
-      if (c == null) return;
-
-      await BoundarySyncService.instance.syncFromWebView(
-        currentUrl: AppConstants.baseUrl,
-        controller: c,
-        cookieNames: null,
-        allowLowConfidenceSessionCookies: true,
-        trusted: true,
+      lease = await SiteWebViewRuntime.instance.acquire(
+        exclusive: true,
+        cancelled: cancelled,
       );
-    }
-
-    webView = HeadlessInAppWebView(
-      webViewEnvironment: io.Platform.isWindows
-          ? WindowsWebViewEnvironmentService.instance.environment
-          : null,
-      initialSettings: WebViewSettings.headless,
-      initialUserScripts: WebViewSettings.compatPolyfillScripts,
-      onReceivedServerTrustAuthRequest: (_, challenge) =>
-          WebViewSettings.handleServerTrustAuthRequest(challenge),
-      onWebViewCreated: (createdController) {
-        controller = createdController;
-        WebViewSettings.applyWindowsHeadlessMemoryTarget(createdController);
-        WebViewSettings.registerJsErrorReporter(createdController);
-      },
-      onLoadStop: (_, _) {
-        if (!loadCompleter.isCompleted) {
-          loadCompleter.complete();
-        }
-      },
-      onReceivedError: (_, request, error) {
-        debugPrint(
-          '[WebViewSessionSync] WebView 错误: url=${request.url}, ${error.description}',
-        );
-      },
-    );
-
-    try {
-      // WebView 创建/销毁占用平台主线程,与掉帧时间轴对齐归因
-      FrameJankMonitor.logEvent('WEBVIEW', 'SessionSync run(): $reason');
-      await webView.run();
-      final c = webView.webViewController;
-      if (c == null) {
-        debugPrint('[WebViewSessionSync] Headless WebView controller 为空');
-        return const SessionBootstrapResult.failure(phase: 'controller');
+      final c = lease.value.controller;
+      if (!lease.isCurrent) {
+        return const SessionBootstrapResult.failure(phase: 'cancelled');
       }
-
-      if (io.Platform.isWindows) {
-        await c.loadUrl(
-          urlRequest: URLRequest(url: WebUri(_windowsBootstrapUrl)),
-        );
-      } else {
-        await c.loadData(
-          data: _bootstrapHtml,
-          baseUrl: WebUri(AppConstants.baseUrl),
-          mimeType: 'text/html',
-          encoding: 'utf-8',
-        );
-      }
-
+      WebViewCookiePriming.instance.invalidate();
       try {
-        await loadCompleter.future.timeout(const Duration(seconds: 8));
-      } on TimeoutException {
-        debugPrint('[WebViewSessionSync] 轻量 bootstrap 文档加载等待超时，继续尝试');
+        await WebViewCookiePriming.instance.prime(AppConstants.baseUrl);
+      } catch (error) {
+        debugPrint('[WebViewSessionSync] Cookie priming 失败，等待下次同步: $error');
+        return const SessionBootstrapResult.failure(phase: 'cookie_priming');
       }
-
-      if (io.Platform.isWindows) {
-        await _writeBootstrapHtml(c);
+      if (!lease.isCurrent) {
+        return const SessionBootstrapResult.failure(phase: 'cancelled');
       }
+      Future<void> syncCookies() =>
+          BoundarySyncService.instance.syncFromWebView(
+            currentUrl: AppConstants.baseUrl,
+            controller: c,
+            cookieNames: null,
+            allowLowConfidenceSessionCookies: true,
+            trusted: true,
+            requestGeneration: generation,
+          );
 
       final bootstrap = await runOnController(
         c,
         reason: reason,
         pluginCandidates: PreloadedDataService().pluginCandidatesSync,
+        isCancelled: () => !lease!.isCurrent,
+        cancellationSignal: cancelled,
       );
+      if (!lease.isCurrent) {
+        return const SessionBootstrapResult.failure(phase: 'cancelled');
+      }
       if (!bootstrap.ok) {
         await syncCookies();
         await logCookieSummary(reason: reason, bootstrapOk: false);
@@ -414,7 +375,7 @@ class WebViewSessionCookieRefreshService {
       await syncCookies();
       await logCookieSummary(reason: reason, bootstrapOk: true);
       final tToken = await _jar.getTToken();
-      if (tToken != null && tToken.isNotEmpty) {
+      if (lease.isCurrent && tToken != null && tToken.isNotEmpty) {
         _lastSuccessAt = DateTime.now();
         _lastSuccessToken = tToken;
         debugPrint('[WebViewSessionSync] 浏览器会话 cookie 已同步');
@@ -427,12 +388,16 @@ class WebViewSessionCookieRefreshService {
       debugPrint('[WebViewSessionSync] 刷新浏览器会话 cookie 失败: $e');
       return const SessionBootstrapResult.failure(phase: 'exception');
     } finally {
-      try {
-        await webView.dispose();
-      } catch (e) {
-        debugPrint('[WebViewSessionSync] dispose WebView 失败: $e');
+      if (lease != null) {
+        try {
+          // 超时的 JS 也可能仍在运行，必须更换文档后才交还实例。
+          if (lease.isCurrent) await lease.value.resetDocument();
+        } catch (_) {
+          lease.invalidate();
+        } finally {
+          lease.release();
+        }
       }
-      FrameJankMonitor.logEvent('WEBVIEW', 'SessionSync dispose');
     }
   }
 
@@ -509,6 +474,7 @@ class WebViewSessionCookieRefreshService {
     bool Function()? isCancelled,
     Future<void>? cancellationSignal,
   }) async {
+    final stopwatch = Stopwatch()..start();
     if (isCancelled?.call() == true) {
       return const SessionBootstrapResult.failure(phase: 'cancelled');
     }
@@ -555,7 +521,8 @@ class WebViewSessionCookieRefreshService {
       }
       await controller.evaluateJavascript(
         source:
-            'window.__fluxdoFreshPlugin = ${freshPlugin ? 'true' : 'false'};',
+            'window.__fluxdoFreshPlugin = ${freshPlugin ? 'true' : 'false'};'
+            'window.__fluxdoLastPluginUrl = ${freshPlugin ? 'null' : jsonEncode(_lastMatchedPluginUrl)};',
       );
       if (isCancelled?.call() == true) {
         return const SessionBootstrapResult.failure(phase: 'cancelled');
@@ -576,22 +543,32 @@ class WebViewSessionCookieRefreshService {
             ]);
       final ok = result['ok'] == true;
       final cfBlocked = result['cfBlocked'] == true;
+      final pluginUrl = result['plugin']?.toString();
       final endpoint = result['endpoint']?.toString();
       final status = (result['status'] as num?)?.toInt();
       final phase = result['phase']?.toString();
+      final scannedCount = (result['scannedCount'] as num?)?.toInt();
+      final discoverMs = (result['discoverMs'] as num?)?.toInt();
+      final collectMs = (result['collectMs'] as num?)?.toInt();
+      final postMs = (result['postMs'] as num?)?.toInt();
       if (ok) {
         _forceFreshPlugin = false;
+        if (pluginUrl != null && pluginUrl.isNotEmpty) {
+          _lastMatchedPluginUrl = pluginUrl;
+        }
       } else if (status == 404 || phase == 'discover') {
         // 端点 404 / 候选里找不到插件 = 弹药过期,下一轮强制新鲜 discover;
-        // 同时废掉 PreloadedDataService 里的旧候选,别的调用方也不再拿它。
+        // 同时废掉 PreloadedDataService 里的旧候选和上次命中缓存。
         _forceFreshPlugin = true;
+        _lastMatchedPluginUrl = null;
         PreloadedDataService().invalidatePluginCandidates();
       }
       debugPrint(
         '[WebViewSessionSync] bootstrap result: ok=$ok cfBlocked=$cfBlocked '
         'reason=$reason phase=$phase '
-        'plugin=${result['plugin']} endpoint=$endpoint status=$status '
-        'fresh=$freshPlugin error=${result['error']}',
+        'plugin=$pluginUrl endpoint=$endpoint status=$status '
+        'scanned=$scannedCount discoverMs=$discoverMs collectMs=$collectMs '
+        'postMs=$postMs fresh=$freshPlugin error=${result['error']}',
       );
       LogWriter.instance.write({
         'timestamp': DateTime.now().toIso8601String(),
@@ -604,9 +581,20 @@ class WebViewSessionCookieRefreshService {
         if (cfBlocked) 'cfBlocked': true,
         if (freshPlugin) 'freshPlugin': true,
         'phase': phase,
-        'plugin': result['plugin']?.toString(),
+        'plugin': pluginUrl,
         'endpoint': endpoint,
         'status': status,
+        'scannedCount': ?scannedCount,
+        'discoverMs': ?discoverMs,
+        'collectMs': ?collectMs,
+        'postMs': ?postMs,
+        'elapsedMs': stopwatch.elapsedMilliseconds,
+        if (result['cfMitigated'] != null &&
+            result['cfMitigated'].toString().isNotEmpty)
+          'cfMitigated': result['cfMitigated'].toString(),
+        if (result['contentType'] != null &&
+            result['contentType'].toString().isNotEmpty)
+          'contentType': result['contentType'].toString(),
         'error': result['error']?.toString(),
       });
       return ok
@@ -618,9 +606,17 @@ class WebViewSessionCookieRefreshService {
             );
     } on TimeoutException {
       debugPrint('[WebViewSessionSync] bootstrap 超时: reason=$reason');
+      _logBootstrapFailure(
+        reason, 'timeout', stopwatch.elapsedMilliseconds,
+        timeoutMs: timeout.inMilliseconds,
+      );
       return const SessionBootstrapResult.failure(phase: 'timeout');
     } catch (e) {
       debugPrint('[WebViewSessionSync] bootstrap 执行失败: reason=$reason $e');
+      _logBootstrapFailure(
+        reason, 'controller_error', stopwatch.elapsedMilliseconds,
+        errorType: e.runtimeType.toString(),
+      );
       return const SessionBootstrapResult.failure(phase: 'controller_error');
     } finally {
       try {
@@ -631,16 +627,25 @@ class WebViewSessionCookieRefreshService {
     }
   }
 
-  Future<void> _writeBootstrapHtml(InAppWebViewController controller) async {
-    final html = jsonEncode(_bootstrapHtml);
-    await controller.evaluateJavascript(
-      source:
-          '''
-document.open();
-document.write($html);
-document.close();
-''',
-    );
+  // release 导出也必须能区分超时和控制器失败；不记录可能包含站点数据的异常正文。
+  void _logBootstrapFailure(
+    String reason, String phase, int elapsedMs, {
+    int? timeoutMs,
+    String? errorType,
+  }) {
+    LogWriter.instance.write({
+      'timestamp': DateTime.now().toIso8601String(),
+      'level': 'warning',
+      'type': 'cookie_trace',
+      'event': 'webview_session_bootstrap_result',
+      'message': 'WebView session bootstrap 执行失败',
+      'reason': reason,
+      'ok': false,
+      'phase': phase,
+      'elapsedMs': elapsedMs,
+      'timeoutMs': ?timeoutMs,
+      'errorType': ?errorType,
+    });
   }
 
   /// 把 caller 提供的 plugin url 列表注入到 WebView 全局，bootstrap 脚本会
@@ -663,11 +668,19 @@ document.close();
     );
   }
 
-  String get _windowsBootstrapUrl => '${AppConstants.baseUrl}/robots.txt';
+  /// 仅测试用：导出 bootstrap 脚本内容以校验语法和提取逻辑。
+  @visibleForTesting
+  String buildBootstrapScriptForTest(String handlerName) =>
+      _bootstrapScript(handlerName);
 
-  String get _bootstrapHtml =>
-      '<!DOCTYPE html><html><head><meta charset="utf-8"></head>'
-      '<body></body></html>';
+  @visibleForTesting
+  String? get lastMatchedPluginUrlForTest => _lastMatchedPluginUrl;
+
+  @visibleForTesting
+  void resetPluginCacheForTest() {
+    _lastMatchedPluginUrl = null;
+    _forceFreshPlugin = false;
+  }
 
   String _bootstrapScript(String handlerName) {
     final handler = jsonEncode(handlerName);
@@ -680,6 +693,29 @@ document.close();
     try {
       window.flutter_inappwebview.callHandler(handlerName, JSON.stringify(payload || {}));
     } catch (e) {}
+  }
+
+  function isCfChallengeResponse(response, text) {
+    const status = response ? response.status : 0;
+    if (status !== 403 && status !== 429) return false;
+    const cfMitigated = (response.headers && response.headers.get('cf-mitigated') || '').trim().toLowerCase();
+    if (cfMitigated === 'challenge') return true;
+    const contentType = (response.headers && response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && contentType.indexOf('text/html') < 0) return false;
+    const body = String(text || '');
+    if (body.indexOf('cf_chl_opt') >= 0) return true;
+    if (body.indexOf('challenge-platform') >= 0 && body.indexOf('cloudflare') >= 0) return true;
+    if (body.indexOf('Just a moment') >= 0 && (body.indexOf('cloudflare') >= 0 || body.indexOf('cf-challenge') >= 0)) return true;
+    return false;
+  }
+
+  function createHttpError(message, response, text) {
+    const err = new Error(message);
+    err.status = response ? response.status : null;
+    err.cfMitigated = (response && response.headers && response.headers.get('cf-mitigated')) || '';
+    err.contentType = (response && response.headers && response.headers.get('content-type')) || '';
+    err.cfBlocked = isCfChallengeResponse(response, text);
+    return err;
   }
 
   async function readCsrfToken() {
@@ -723,7 +759,7 @@ document.close();
     });
     const text = await response.text();
     if (!response.ok) {
-      throw new Error('POST ' + url + ' -> ' + response.status + ': ' + text.slice(0, 160));
+      throw createHttpError('POST ' + url + ' -> ' + response.status + ': ' + text.slice(0, 160), response, text);
     }
     return {
       url,
@@ -743,6 +779,53 @@ document.close();
     }
   }
 
+  function isPluginChunkUrl(url) {
+    return url.indexOf('_chunk.') >= 0 || url.indexOf('_chunk-') >= 0;
+  }
+
+  function extractCandidatesFromHtml(html) {
+    const nonOfficialMain = [];
+    const otherMain = [];
+    const fallback = [];
+    const seen = new Set();
+
+    function push(bucket, raw) {
+      const url = normalizeAssetUrl(raw);
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      bucket.push(url);
+    }
+
+    const scriptTagRe = /<script\\b[^>]*>/gi;
+    const srcAttrRe = /\\bsrc\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s>]+))/i;
+    const nonOfficialRe = /\\bdata-official\\s*=\\s*(?:"false"|'false'|false\\b)/i;
+    let tagMatch;
+    while ((tagMatch = scriptTagRe.exec(html)) !== null) {
+      const tag = tagMatch[0];
+      if (tag.indexOf('/plugins/') < 0) continue;
+      const srcMatch = srcAttrRe.exec(tag);
+      if (!srcMatch) continue;
+      const raw = srcMatch[1] || srcMatch[2] || srcMatch[3] || '';
+      if (raw.indexOf('/assets/') < 0 || raw.indexOf('.js') < 0) continue;
+      const chunk = isPluginChunkUrl(raw);
+      if (!chunk && nonOfficialRe.test(tag)) {
+        push(nonOfficialMain, raw);
+      } else if (!chunk) {
+        push(otherMain, raw);
+      } else {
+        push(fallback, raw);
+      }
+    }
+
+    const assetPattern = /(https?:\\/\\/[^"'\\s<>]+\\/assets\\/[^"'\\s<>]*plugins\\/[^"'\\s<>]+?\\.js(?:\\?[^"'\\s<>]*)?|\\/assets\\/[^"'\\s<>]*plugins\\/[^"'\\s<>]+?\\.js(?:\\?[^"'\\s<>]*)?)/g;
+    let match;
+    while ((match = assetPattern.exec(html)) !== null) {
+      const raw = match[1];
+      push(isPluginChunkUrl(raw) ? fallback : otherMain, raw);
+    }
+    return nonOfficialMain.concat(otherMain, fallback);
+  }
+
   async function discoverPluginUrls() {
     // 优先用 dart 侧 PreloadedDataService 注入的列表 (来源同一份首页 HTML),
     // 避免 bootstrap 再 fetch 一次首页。无注入时降级到自己拉首页扫描。
@@ -753,7 +836,6 @@ document.close();
       return injected.slice();
     }
 
-    const urls = new Set();
     const response = await fetch('/?__fluxdo_session_bootstrap=' + Date.now(), {
       method: 'GET',
       credentials: 'include',
@@ -762,73 +844,169 @@ document.close();
     });
     const html = await response.text();
     if (!response.ok) {
-      throw new Error('home fetch -> ' + response.status + ': ' + html.slice(0, 120));
+      throw createHttpError('home fetch -> ' + response.status + ': ' + html.slice(0, 120), response, html);
     }
-
-    const assetPattern = /(https?:\\/\\/[^"'\\s<>]+\\/assets\\/[^"'\\s<>]*plugins\\/[^"'\\s<>]+?\\.js(?:\\?[^"'\\s<>]*)?|\\/assets\\/[^"'\\s<>]*plugins\\/[^"'\\s<>]+?\\.js(?:\\?[^"'\\s<>]*)?)/g;
-    let match;
-    while ((match = assetPattern.exec(html)) !== null) {
-      const url = normalizeAssetUrl(match[1]);
-      if (url) urls.add(url);
-    }
-    return Array.from(urls);
+    return extractCandidatesFromHtml(html);
   }
 
-  async function findFingerprintPlugin() {
-    // dart 侧在上次端点 404 后置位:插件 JS 必须绕过 HTTP 缓存重新拉,
-    // 否则 force-cache 会一直命中旧 JS,提取出的过期端点重试也是 404。
-    const freshPlugin = window.__fluxdoFreshPlugin === true;
-    const candidates = await discoverPluginUrls();
-    for (const url of candidates) {
-      try {
-        const response = await fetch(url, {
-          method: 'GET',
-          credentials: 'omit',
-          cache: freshPlugin ? 'reload' : 'force-cache'
-        });
-        if (!response.ok) continue;
-        const source = await response.text();
-        if (
-          source.indexOf('initializers/fingerprint') >= 0 &&
-          source.indexOf('visitor_id') >= 0 &&
-          source.indexOf('Fingerprint') >= 0
-        ) {
-          return { url, source };
-        }
-      } catch (_) {}
-    }
+  function isFingerprintPluginSource(source) {
+    return (
+      source.indexOf('initializers/fingerprint') >= 0 &&
+      source.indexOf('visitor_id') >= 0 &&
+      source.indexOf('Fingerprint') >= 0
+    );
+  }
+
+  function pluginCacheMode(url, freshPlugin) {
+    if (!freshPlugin) return 'force-cache';
+    // 带内容哈希的 .digested.js 是不可变静态资源，重扫新首页后仍可直接命中 HTTP 缓存；
+    // 仅对不带摘要的静态路径走 no-cache 校验新鲜度。
+    return /\\.digested\\.js(?:[?#]|\$)/.test(url) ? 'force-cache' : 'no-cache';
+  }
+
+  async function probePluginUrl(url, freshPlugin, signal) {
+    try {
+      const options = {
+        method: 'GET',
+        credentials: 'omit',
+        cache: pluginCacheMode(url, freshPlugin)
+      };
+      if (signal) options.signal = signal;
+      const response = await fetch(url, options);
+      if (!response.ok) return null;
+      const source = await response.text();
+      if (isFingerprintPluginSource(source)) {
+        return { url, source };
+      }
+    } catch (_) {}
     return null;
   }
 
+  async function findFingerprintPlugin() {
+    const discoverStart = Date.now();
+    const freshPlugin = window.__fluxdoFreshPlugin === true;
+    const lastPluginUrl = typeof window.__fluxdoLastPluginUrl === 'string' && window.__fluxdoLastPluginUrl.length > 0
+      ? window.__fluxdoLastPluginUrl
+      : null;
+    const candidates = await discoverPluginUrls();
+    let scannedCount = 0;
+
+    // 上次命中的插件 URL 仍在当前候选列表时优先探测 1 次，直接命中浏览器缓存。
+    let remaining = candidates;
+    if (!freshPlugin && lastPluginUrl && candidates.indexOf(lastPluginUrl) >= 0) {
+      scannedCount++;
+      const hit = await probePluginUrl(lastPluginUrl, false, null);
+      if (hit) {
+        hit.scannedCount = scannedCount;
+        hit.discoverMs = Date.now() - discoverStart;
+        return hit;
+      }
+      remaining = candidates.filter(function(u) { return u !== lastPluginUrl; });
+    }
+
+    // 参考网页端 HTTP/2 静态资源并行加载：并发拉取高优候选，任意命中立即取消其余请求。
+    const concurrency = Math.min(8, remaining.length);
+    if (concurrency <= 0) {
+      return null;
+    }
+    const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const signal = abortController ? abortController.signal : null;
+    let nextIndex = 0;
+    let found = null;
+
+    async function worker() {
+      while (!found) {
+        const idx = nextIndex++;
+        if (idx >= remaining.length) return;
+        const url = remaining[idx];
+        const hit = await probePluginUrl(url, freshPlugin, signal);
+        scannedCount++;
+        if (hit && !found) {
+          found = hit;
+          if (abortController) {
+            try { abortController.abort(); } catch (_) {}
+          }
+          return;
+        }
+      }
+    }
+
+    const workers = [];
+    for (let i = 0; i < concurrency; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    if (found) {
+      found.scannedCount = scannedCount;
+      found.discoverMs = Date.now() - discoverStart;
+    }
+    return found;
+  }
+
   function extractFingerprintRunner(source) {
-    // 端点上报调用的压缩函数名会随论坛构建变化(曾是 `_`,现为 `L`),
+    // 端点上报调用的压缩函数名会随论坛构建变化(曾是 `_`,现为 `L`/`S`),
     // 不写死函数名,只匹配 `<任意标识符>("<端点>",{type:"POST",data:{visitor_id:` 这一稳定结构。
-    const endpointMatch = source.match(/[A-Za-z_\$][\\w\$]*\\("([^"]+)",\\{type:"POST",data:\\{visitor_id:/);
+    const endpointMatch = source.match(/[A-Za-z_\$][\\w\$]*\\(\\s*["']([^"']+)["']\\s*,\\s*\\{\\s*type\\s*:\\s*["']POST["']\\s*,\\s*data\\s*:\\s*\\{\\s*visitor_id\\s*:/);
     if (!endpointMatch) {
       throw new Error('fingerprint endpoint not found');
     }
-    const fpMatch = source.match(/[A-Za-z_\$][\\w\$]*=(function\\(n\\)\\{function e[\\s\\S]*?Object\\.defineProperty\\(n,"__esModule",\\{value:!0\\}\\),n\\})\\(\\{\\}\\)/);
-    if (!fpMatch) {
+
+    // 泛化匹配内置 FingerprintJS IIFE 工厂：不写死压缩形参名(如 n/e)，
+    // 按 `__esModule` 导出尾部反向定位同形参 `function(<param>){...}` 并验证可求值出 `.load()`。
+    const esModuleRe = /Object\\.defineProperty\\(\\s*([A-Za-z_\$][\\w\$]*)\\s*,\\s*["']__esModule["']\\s*,\\s*\\{\\s*value\\s*:\\s*(?:!0|true)\\s*\\}\\s*\\)\\s*,\\s*\\1\\s*\\}/g;
+    let endMatch;
+    let fingerprint = null;
+    while ((endMatch = esModuleRe.exec(source)) !== null) {
+      const param = endMatch[1];
+      const endIdx = endMatch.index + endMatch[0].length;
+      const tail = source.slice(endIdx, endIdx + 16);
+      if (!/^\\s*\\)?\\s*\\(\\s*\\{\\s*\\}\\s*\\)/.test(tail)) continue;
+      const prefix = source.slice(0, endMatch.index);
+      const escapedParam = param.replace(/\\\$/g, '\\\\\$');
+      const startRe = new RegExp('function\\\\s*\\\\(\\\\s*' + escapedParam + '\\\\s*\\\\)\\\\s*\\\\{', 'g');
+      const starts = [];
+      let sm;
+      while ((sm = startRe.exec(prefix)) !== null) {
+        starts.push(sm.index);
+      }
+      for (let i = starts.length - 1; i >= 0; i--) {
+        const candidate = source.slice(starts[i], endIdx);
+        if (candidate.indexOf('visitorId') < 0 || candidate.indexOf('components') < 0) {
+          continue;
+        }
+        try {
+          const factory = (0, eval)('(' + candidate + ')');
+          if (typeof factory !== 'function') continue;
+          const instance = factory({});
+          if (instance && typeof instance.load === 'function') {
+            fingerprint = instance;
+            break;
+          }
+        } catch (_) {}
+      }
+      if (fingerprint) break;
+    }
+    if (!fingerprint) {
       throw new Error('fingerprint engine not found');
     }
     return {
       endpoint: endpointMatch[1],
-      engineFactory: fpMatch[1]
+      fingerprint: fingerprint
     };
   }
 
   async function runFingerprintSource(plugin) {
+    const collectStart = Date.now();
     const runner = extractFingerprintRunner(plugin.source);
-    const fingerprint = (0, eval)('(' + runner.engineFactory + ')({})');
-    if (!fingerprint || typeof fingerprint.load !== 'function') {
-      throw new Error('fingerprint engine invalid');
-    }
-    const agent = await fingerprint.load();
+    const agent = await runner.fingerprint.load();
     const result = await agent.get();
+    const collectMs = Date.now() - collectStart;
     const data = {};
     Object.keys(result.components || {}).forEach(function(key) {
       data[key] = result.components[key] && result.components[key].value;
     });
+    const postStart = Date.now();
     const post = await postForm(runner.endpoint, {
       visitor_id: result.visitorId,
       version: result.version,
@@ -836,6 +1014,10 @@ document.close();
     });
     post.endpoint = runner.endpoint;
     post.plugin = plugin.url;
+    post.scannedCount = plugin.scannedCount;
+    post.discoverMs = plugin.discoverMs;
+    post.collectMs = collectMs;
+    post.postMs = Date.now() - postStart;
     return post;
   }
 
@@ -853,15 +1035,31 @@ document.close();
       phase: 'post',
       plugin: post && post.plugin,
       status: post && post.status,
-      endpoint: post && post.endpoint
+      endpoint: post && post.endpoint,
+      scannedCount: post && post.scannedCount,
+      discoverMs: post && post.discoverMs,
+      collectMs: post && post.collectMs,
+      postMs: post && post.postMs
     });
   } catch (e) {
     var msg = String(e && e.message ? e.message : e);
-    // home fetch / postForm 失败时 throw 的 message 形如 "... -> 403: ...",
-    // 从中解析出 HTTP status,把 403/429 标记为 CF 拦截,供 dart 侧统一处理。
-    var statusMatch = msg.match(/->\\s*(\\d{3})/);
-    var st = statusMatch ? parseInt(statusMatch[1], 10) : null;
-    return done({ ok: false, phase: 'exception', error: msg, status: st, cfBlocked: st === 403 || st === 429 });
+    var st = e && typeof e.status === 'number' ? e.status : null;
+    if (st === null) {
+      var statusMatch = msg.match(/->\\s*(\\d{3})/);
+      st = statusMatch ? parseInt(statusMatch[1], 10) : null;
+    }
+    var cfBlocked = Boolean(e && e.cfBlocked === true);
+    var cfMitigated = e && e.cfMitigated ? String(e.cfMitigated) : '';
+    var contentType = e && e.contentType ? String(e.contentType) : '';
+    return done({
+      ok: false,
+      phase: 'exception',
+      error: msg,
+      status: st,
+      cfBlocked: cfBlocked,
+      cfMitigated: cfMitigated,
+      contentType: contentType
+    });
   }
 })();
 ''';

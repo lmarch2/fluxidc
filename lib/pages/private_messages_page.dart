@@ -1,16 +1,21 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 // ignore: depend_on_referenced_packages
 import 'package:flutter_riverpod/legacy.dart';
 import '../models/topic.dart';
 import '../navigation/nav_action_bus.dart';
+import '../providers/message_bus/pm_tracking_providers.dart';
 import '../providers/selected_topic_provider.dart';
 import '../providers/user_content_providers.dart';
 import '../providers/preferences_provider.dart';
 import '../providers/shortcut_provider.dart';
 import '../utils/load_more_coordinator.dart';
 import '../widgets/common/paged_list_footer.dart';
+import '../widgets/layout/bottom_nav_clearance.dart';
 import '../widgets/layout/master_detail_layout.dart';
 import '../widgets/layout/pane_projection_back_scope.dart';
 import '../widgets/topic/topic_card_prewarmer.dart';
@@ -22,6 +27,7 @@ import '../widgets/desktop_refresh_indicator.dart';
 import '../l10n/s.dart';
 import 'topic_detail_page/topic_detail_page.dart';
 import 'topics_screen.dart' show PaneContentWidget;
+import '../theme/app_colors.dart';
 
 /// 内部 tab 动作：外层根据当前激活 filter 派发给对应子 widget。
 /// 用 nonce 让连续同类事件也能触发 Riverpod 监听。
@@ -172,7 +178,7 @@ class _PrivateMessagesPageState extends ConsumerState<PrivateMessagesPage>
             ],
           ),
         ),
-        body: TabBarView(
+        body: DirectionalTabBarView(
           controller: _tabController,
           children: [
             for (final filter in _filters)
@@ -181,11 +187,14 @@ class _PrivateMessagesPageState extends ConsumerState<PrivateMessagesPage>
         ),
         // 新建私信：此前只能从某个用户的头像菜单发起，对方没在可见处
         // 发过言就完全没有路径。对齐 Discourse 网页版私信列表的入口。
-        floatingActionButton: FloatingActionButton(
-          heroTag: 'composePm',
-          onPressed: _composeNewMessage,
-          tooltip: context.l10n.pm_newTitle,
-          child: const Icon(Icons.edit_rounded),
+        floatingActionButton: BottomNavClearance(
+          mediaQuery: MediaQuery.of(context),
+          child: FloatingActionButton(
+            heroTag: 'composePm',
+            onPressed: _composeNewMessage,
+            tooltip: context.l10n.pm_newTitle,
+            child: const Icon(Icons.edit_rounded),
+          ),
         ),
       ),
     );
@@ -320,7 +329,7 @@ class _PrivateMessageTabViewState extends ConsumerState<_PrivateMessageTabView>
     }
     Navigator.push(
       context,
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => TopicDetailPage(
           topicId: topic.id,
           scrollToPostNumber: topic.lastReadPostNumber,
@@ -332,6 +341,24 @@ class _PrivateMessageTabViewState extends ConsumerState<_PrivateMessageTabView>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+
+    // 收件箱：MessageBus 推来新私信时自动拉一次，不再等用户手动下拉。
+    // 只给 inbox：已发送/归档两个 tab 不会因为收到新私信而变。
+    if (widget.filter == PrivateMessageFilter.inbox) {
+      ref.listen(pmTrackingProvider, (previous, next) {
+        if (!next.hasIncoming) return;
+        if (previous != null &&
+            previous.incomingTopicIds.length >= next.incomingTopicIds.length) {
+          return;
+        }
+        // 刷完再清标记，避免同一批新消息重复触发
+        unawaited(
+          _onRefresh().whenComplete(
+            () => ref.read(pmTrackingProvider.notifier).clearIncoming(),
+          ),
+        );
+      });
+    }
 
     // 响应外层派发的快捷动作（只对当前激活 tab 生效：外层按 _tabController.index 派发）
     ref.listen(_pmTabEventProvider(widget.filter), (_, event) {
@@ -371,11 +398,11 @@ class _PrivateMessageTabViewState extends ConsumerState<_PrivateMessageTabView>
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const Icon(Symbols.mail_rounded, size: 64, color: Colors.grey),
+                  Icon(Symbols.mail_rounded, size: 64, color: context.appColors.grey),
                   const SizedBox(height: 16),
                   Text(
                     context.l10n.privateMessages_empty,
-                    style: const TextStyle(color: Colors.grey),
+                    style: TextStyle(color: context.appColors.grey),
                   ),
                 ],
               ),

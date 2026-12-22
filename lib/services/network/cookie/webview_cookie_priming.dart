@@ -3,36 +3,290 @@ import 'dart:async';
 import 'package:enhanced_cookie_jar/enhanced_cookie_jar.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../auth_session.dart';
 import 'cookie_jar_service.dart';
 import 'cookie_logger.dart';
 import 'cookie_store_observer.dart';
 import 'raw_cookie_writer.dart';
 import 'session_cookie_sentinel.dart';
 
-/// WV 启动重灌服务。
-///
-/// 取代 v0.3.0 的 `RawSetCookieQueue` 持久化队列。
-/// 在 WV 即将被使用前，从 jar 重灌所有 critical cookies。
-///
-/// 设计依据：`docs/cookie-sync-design-v0.4.0.md` §5.2
-///
-/// 关键不变量：
-/// - 任何 WV 使用者在使用 WV 前必须 await [prime]
-/// - prime 是幂等的（[isPrimed] 为 true 时立即返回）
-/// - 同一 url 并发调用 [prime] 会去重（共享同一个 Future）
+/// WebView 请求前预热结果：区分缓存短路命中与真实核对，并携带读取当时绑定版本的 Cookie 快照供复用。
+typedef CookiePrimingResult = ({
+  bool shortCircuited,
+  CookieStoreSnapshot? snapshot,
+});
+
+/// WebView 使用前，对齐当前会话的客户端 Cookie 与浏览器存储。
+/// 同站点共享在途任务，已一致的 Cookie 直接保留。
 class WebViewCookiePriming {
   WebViewCookiePriming._();
-  static final WebViewCookiePriming instance = WebViewCookiePriming._();
+  static final instance = WebViewCookiePriming._();
 
-  // ---------------------------------------------------------------------------
-  // 可注入依赖
-  // ---------------------------------------------------------------------------
+  static const int _maxPrimedOrigins = 32;
 
   RawCookieWriter _writer = RawCookieWriter.instance;
   CookieJarService _jar = CookieJarService();
   SessionCookieSentinel _sentinel = SessionCookieSentinel.instance;
 
-  /// 仅测试用：替换内部依赖。
+  final Map<String, _PrimingTask> _tasks = {};
+  final List<VoidCallback> _sentinelWindowReleases = [];
+
+  /// 已完成预热的站点记录（有界），用于请求路径快速短路。
+  final Map<
+    String,
+    ({
+      int generation,
+      int version,
+      bool allPathsCovered,
+      Set<String> primedPaths,
+    })
+  >
+  _primedOrigins = {};
+
+  bool _isPrimed = false;
+  int? _readyGeneration;
+  int? _readyVersion;
+
+  /// 每次 `invalidate()` 递增，防止在途旧预热完成时撤销已发生的失效信号。
+  int _primingVersion = 0;
+
+  int _authBackSyncHolders = 0;
+  Completer<void>? _authBackSyncIdle;
+
+  bool get isPrimed =>
+      _isPrimed &&
+      _readyGeneration == AuthSession().generation &&
+      _readyVersion == _primingVersion;
+
+  /// 指定 URL 在当前会话代次与预热代次下是否已就绪且可直接短路。
+  bool isPrimedFor(String url) {
+    if (!isPrimed ||
+        _sentinel.isAuthBackSyncSuspended ||
+        isAuthForwardSyncBlocked ||
+        _authBackSyncHolders > 0) {
+      return false;
+    }
+    final uri = Uri.parse(url);
+    final entry = _primedOrigins[uri.origin];
+    if (entry == null ||
+        entry.generation != AuthSession().generation ||
+        entry.version != _primingVersion) {
+      return false;
+    }
+    if (entry.allPathsCovered) return true;
+    final reqPath = uri.path.isEmpty ? '/' : uri.path;
+    return entry.primedPaths.contains(reqPath);
+  }
+
+  bool get isAuthForwardSyncBlocked => _sentinel.isAuthForwardSyncBlocked;
+
+  bool get _authSyncPaused =>
+      _sentinel.isAuthBackSyncSuspended || isAuthForwardSyncBlocked;
+
+  /// 当浏览器已收到可能轮换登录态的响应，但反向同步未能把浏览器最新认证 Cookie
+  /// 落回 Jar 时，在当前会话暂停 Jar → WebView 的正向认证 Cookie 回灌与覆盖，
+  /// 直到后续权威反向同步重新确认浏览器值或会话切换。
+  void blockAuthForwardSyncUntilBackSynced(int generation) {
+    _sentinel.blockAuthForwardSyncUntilBackSynced(generation);
+  }
+
+  /// 浏览器权威认证 Cookie 已成功核实/回写到 Jar 后，解除当前会话的正向同步阻断。
+  void clearAuthForwardSyncBlock(int generation) {
+    _sentinel.clearAuthForwardSyncBlock(generation);
+  }
+
+  /// 当浏览器正在执行可能轮换登录 Cookie 的首页请求及其反向同步时，
+  /// 暂停并发请求的正向认证 Cookie priming 以及 Sentinel 的后台 Jar → WebView
+  /// 认证 Cookie 同步，避免用 jar 旧值覆盖刚轮换的新值。
+  void Function() enterAuthBackSyncWindow() {
+    _authBackSyncHolders++;
+    _authBackSyncIdle ??= Completer<void>();
+    final releaseSentinelWindow = _sentinel.enterAuthBackSyncWindow();
+    _sentinelWindowReleases.add(releaseSentinelWindow);
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      _sentinelWindowReleases.remove(releaseSentinelWindow);
+      releaseSentinelWindow();
+      _authBackSyncHolders--;
+      if (_authBackSyncHolders == 0) {
+        final idle = _authBackSyncIdle;
+        _authBackSyncIdle = null;
+        if (idle != null && !idle.isCompleted) {
+          idle.complete();
+        }
+      }
+    };
+  }
+
+  /// 完成当前 URL 预热后原子进入认证 Cookie 回写屏障，并排空所有共享该站点
+  /// Cookie 作用域（含同主机不同端口及父子域）的在途认证 priming 与 Sentinel
+  /// 后台认证 Cookie 同步，确保首页 fetch → 回写期间没有任何正向认证写入重叠。
+  ///
+  /// 顺序保证：先排空此前被放弃但尚未落地的认证写/删回调，再执行预热核对最终凭据；
+  /// 若进入窗口排空期间仍有迟到写/删落地，则退出窗口重新预热核对后再进入，
+  /// 确保首页派发时浏览器持有与最新 Jar 一致的认证 Cookie。
+  Future<void Function()> primeAndEnterAuthBackSyncWindow(
+    String url, {
+    Future<void>? cancelFuture,
+  }) async {
+    final uri = Uri.parse(url);
+    final host = uri.host.toLowerCase();
+    final generation = AuthSession().generation;
+    while (true) {
+      // 1. 先排空尚未落地的旧认证写/删回调，再执行预热，避免旧回调在预热后覆盖或清空凭据。
+      var drainedStale = false;
+      while (true) {
+        final staleMutations = _sentinel.inFlightAuthWriteFutures;
+        if (staleMutations.isEmpty) break;
+        drainedStale = true;
+        for (final pending in staleMutations) {
+          await _awaitOrCancel(pending, cancelFuture);
+        }
+        if (!AuthSession().isValid(generation)) {
+          throw StateError('预热所属会话已结束');
+        }
+      }
+      // 1.5. 重放并核实该站点作用域内此前失败或被窗口拦截的认证 Cookie 同步/显式删除目标。
+      //      使用独立后台同步任务，避免本次首页取消连带取消原已排队的删除；
+      //      按具体 (url, name) 逐项核实收敛，不被其他认证 Cookie 排队掩盖失败，
+      //      且失败目标留在未决集合中，后续重试仍会继续兜底。
+      final replayPolicy = _sentinel.authSyncPolicyRevision;
+      if (!_authSyncPaused && !_sentinel.isInAuthBackSyncWindow) {
+        final unresolved = _sentinel.unresolvedAuthSyncTargetsForHost(host);
+        if (unresolved.isNotEmpty) {
+          for (final target in unresolved) {
+            // 同名任务可能刚用旧快照结束，队列会合并这次新核对。
+            _sentinel.scheduleSyncFromJar(target.$1, [target.$2]);
+          }
+          for (final target in unresolved) {
+            while (replayPolicy == _sentinel.authSyncPolicyRevision) {
+              final pending = _sentinel.pendingSyncFutureFor(
+                target.$1,
+                target.$2,
+              );
+              if (pending == null) break;
+              await _awaitOrCancel(pending, cancelFuture);
+              if (!AuthSession().isValid(generation)) {
+                throw StateError('预热所属会话已结束');
+              }
+            }
+            // 阻断期间跳过的重放仍是未决意图。即使阻断已经解除，也需按新策略重试。
+            if (_authSyncPaused ||
+                replayPolicy != _sentinel.authSyncPolicyRevision) {
+              break;
+            }
+            if (_sentinel.hasUnresolvedAuthSyncTarget(target.$1, target.$2)) {
+              throw WebViewPrimingException(
+                'prime failed for ${target.$1}',
+                StateError('Cookie 同步未完成: ${target.$2}'),
+              );
+            }
+          }
+        }
+      }
+      // 2. 在旧回调与未决目标全部收敛后执行预热并核对最终凭据；若刚排空过迟到回调且同源已有
+      //    早于该回调启动的共享预热任务，先等旧任务收敛后再补一次新鲜核对。
+      final hadPreExistingTask = drainedStale && _tasks.containsKey(uri.origin);
+      final primePolicy = _sentinel.authSyncPolicyRevision;
+      await prime(url, skipIfPrimed: false, cancelFuture: cancelFuture);
+      if (!AuthSession().isValid(generation)) {
+        throw StateError('预热所属会话已结束');
+      }
+      if (hadPreExistingTask ||
+          (!_authSyncPaused &&
+              primePolicy != _sentinel.authSyncPolicyRevision)) {
+        continue;
+      }
+      // 3. 进入回写屏障并排空并发窗口内可能新出现的在途认证任务。
+      final release = enterAuthBackSyncWindow();
+      var needReprime = false;
+      final skippedAuthTargets = <(String, String)>{};
+      void rescheduleSkippedAuthTargets() {
+        if (!AuthSession().isValid(generation) || _authSyncPaused) {
+          return;
+        }
+        final targets = <(String, String)>{
+          ...skippedAuthTargets,
+          ..._sentinel.unresolvedAuthSyncTargetsForHost(host),
+        };
+        // 以独立后台任务重新入队被窗口拦截的认证同步/显式删除目标，
+        // 避免单次首页请求取消时连带取消原已排队的删除或更新。
+        for (final target in targets) {
+          _sentinel.scheduleSyncFromJar(target.$1, [target.$2]);
+        }
+      }
+
+      try {
+        while (true) {
+          final conflicting = _tasks.values
+              .where(
+                (task) =>
+                    !task.excludeAuth && _sharesCookieScope(task.host, host),
+              )
+              .toList(growable: false);
+          final pendingSentinel = _sentinel.pendingAuthSyncFutures;
+          if (conflicting.isEmpty && pendingSentinel.isEmpty) break;
+          // 只要进入窗口时存在未完成的同作用域认证预热或 Sentinel 同步/写删回调，
+          // 排队中的同步（含显式删除）会因窗口阻断而被跳过并记入未决集合、已发出的
+          // 写删也可能在落地后改变存储，排空后必须退出窗口并回到步骤 1.5 重新核对。
+          needReprime = true;
+          for (final target in _sentinel.pendingAuthSyncTargets) {
+            final targetHost = Uri.parse(target.$1).host.toLowerCase();
+            if (_sharesCookieScope(targetHost, host)) {
+              skippedAuthTargets.add(target);
+            }
+          }
+          for (final task in conflicting) {
+            try {
+              // 被排空的预热可以由它自己的请求取消，首页只响应自己的取消信号。
+              final finished = task.future
+                  .onError<WebViewPrimingCancelledException>(
+                    (_, _) => (snapshot: null, stale: true),
+                  );
+              await _awaitOrCancel(finished, cancelFuture);
+            } on WebViewPrimingCancelledException {
+              rethrow;
+            } catch (_) {
+              if (task.generation == AuthSession().generation) rethrow;
+            }
+          }
+          for (final pending in pendingSentinel) {
+            try {
+              await _awaitOrCancel(pending, cancelFuture);
+            } on WebViewPrimingCancelledException {
+              rethrow;
+            } catch (_) {}
+          }
+          if (!AuthSession().isValid(generation)) {
+            throw StateError('预热所属会话已结束');
+          }
+        }
+        final hasActionableUnresolved =
+            !_authSyncPaused &&
+            _sentinel.unresolvedAuthSyncTargetsForHost(host).isNotEmpty;
+        if (!needReprime && !hasActionableUnresolved) {
+          return release;
+        }
+      } catch (_) {
+        release();
+        rescheduleSkippedAuthTargets();
+        rethrow;
+      }
+      // 退出窗口后回到循环顶部：步骤 1.5 会重放并逐目标核实所有未决同步/删除目标，
+      // 步骤 2 会重新核对所有 Jar Cookie。
+      release();
+    }
+  }
+
+  static bool _sharesCookieScope(String hostA, String hostB) {
+    if (hostA.isEmpty || hostB.isEmpty) return false;
+    return hostA == hostB ||
+        hostA.endsWith('.$hostB') ||
+        hostB.endsWith('.$hostA');
+  }
+
   @visibleForTesting
   void replaceDependenciesForTest({
     RawCookieWriter? writer,
@@ -44,384 +298,644 @@ class WebViewCookiePriming {
     if (sentinel != null) _sentinel = sentinel;
   }
 
-  // ---------------------------------------------------------------------------
-  // 内部状态
-  // ---------------------------------------------------------------------------
-
-  bool _isPrimed = false;
-
-  static const Duration _variantCleanupRetryDelay = Duration(milliseconds: 120);
-  static const int _variantCleanupMaxAttempts = 2;
-
-  /// 当前进行中的 prime Future（用于同 url 并发去重）。
-  Future<void>? _primingFuture;
-  String? _primingUrl;
-
-  // ---------------------------------------------------------------------------
-  // 公开 API
-  // ---------------------------------------------------------------------------
-
-  /// 当前 WV 是否已就绪。
-  bool get isPrimed => _isPrimed;
-
-  /// 确保 WV 中的 critical cookies 与 jar 同步。
+  /// 对齐指定 URL 所属站点的 Cookie。
   ///
-  /// 详见 §5.2 接口契约。
-  Future<void> prime(String url) async {
-    if (_isPrimed) return;
+  /// 默认 [skipIfPrimed] 为 false，保留页面级显式入口每次核对并修复丢 Cookie 的语义；
+  /// 高频请求路径应使用 [ensurePrimed] 或 [primeForRequest] 命中 `isPrimed` 短路。
+  Future<void> prime(
+    String url, {
+    bool excludeAuthCookies = false,
+    bool skipIfPrimed = false,
+    Future<void>? cancelFuture,
+  }) async {
+    await primeForRequest(
+      url,
+      excludeAuthCookies: excludeAuthCookies,
+      skipIfPrimed: skipIfPrimed,
+      cancelFuture: cancelFuture,
+    );
+  }
 
-    // 同 url 并发去重
-    final existing = _primingFuture;
-    if (existing != null && _primingUrl == url) {
-      return existing;
-    }
+  /// 若当前会话与站点已就绪则直接短路，否则执行完整预热。
+  Future<void> ensurePrimed(
+    String url, {
+    bool excludeAuthCookies = false,
+    Future<void>? cancelFuture,
+  }) => prime(
+    url,
+    excludeAuthCookies: excludeAuthCookies,
+    skipIfPrimed: true,
+    cancelFuture: cancelFuture,
+  );
 
-    final future = _primeInternal(url);
-    _primingFuture = future;
-    _primingUrl = url;
+  /// 供 `WebViewHttpAdapter` 等高频请求路径使用：
+  /// - 命中有效 `isPrimed` 状态时零原生枚举短路返回；
+  /// - 未命中或失效时执行预热并返回绑定版本的 Cookie 快照，供同次请求后续 `sweepAll` 复用；
+  /// - 预热期间若发生 `invalidate()`（`_primingVersion` 变化），绝不发布过期就绪态并自动重新核对。
+  Future<CookiePrimingResult> primeForRequest(
+    String url, {
+    bool excludeAuthCookies = false,
+    bool skipIfPrimed = true,
+    Future<void>? cancelFuture,
+  }) async {
+    final uri = Uri.parse(url);
+    final normalizedUrl = uri.replace(query: '', fragment: '').toString();
+    final origin = uri.origin;
+    final host = uri.host.toLowerCase();
+    final generation = AuthSession().generation;
+    var staleRetries = 0;
 
-    try {
-      await future;
-    } finally {
-      if (identical(_primingFuture, future)) {
-        _primingFuture = null;
-        _primingUrl = null;
+    while (true) {
+      final skipAuth = excludeAuthCookies || _authSyncPaused;
+
+      if (skipIfPrimed && !skipAuth && isPrimedFor(normalizedUrl)) {
+        return (shortCircuited: true, snapshot: null);
+      }
+      if (_tasks.containsKey(origin)) {
+        final task = _tasks[origin]!;
+        task.waiters++;
+        ({CookieStoreSnapshot? snapshot, bool stale})? waited;
+        try {
+          waited = await _awaitOrCancel(task.future, cancelFuture);
+        } on WebViewPrimingCancelledException {
+          if (task.waiters <= 1) {
+            _abandonTask(origin, task);
+          }
+          rethrow;
+        } catch (_) {
+          if (task.generation == AuthSession().generation) rethrow;
+        } finally {
+          task.waiters--;
+        }
+        final canReuse =
+            excludeAuthCookies ||
+            _authSyncPaused ||
+            (!task.excludeAuth &&
+                task.policyRevision == _sentinel.authSyncPolicyRevision);
+        if (waited != null &&
+            !waited.stale &&
+            task.generation == AuthSession().generation &&
+            task.version == _primingVersion &&
+            canReuse &&
+            (task.url == normalizedUrl ||
+                (skipIfPrimed && !skipAuth && isPrimedFor(normalizedUrl)))) {
+          return (shortCircuited: false, snapshot: waited.snapshot);
+        }
+        continue;
+      }
+
+      if (!skipAuth && _authBackSyncHolders > 0) {
+        final idle = _authBackSyncIdle;
+        if (idle != null) {
+          await _awaitOrCancel(idle.future, cancelFuture);
+          if (!AuthSession().isValid(generation)) {
+            throw StateError('预热所属会话已结束');
+          }
+          continue;
+        }
+      }
+
+      if (skipIfPrimed && !skipAuth && isPrimedFor(normalizedUrl)) {
+        return (shortCircuited: true, snapshot: null);
+      }
+
+      final activeGeneration = AuthSession().generation;
+      final entryVersion = _primingVersion;
+      final task = _PrimingTask(
+        url: normalizedUrl,
+        host: host,
+        generation: activeGeneration,
+        version: entryVersion,
+        excludeAuth: skipAuth,
+        policyRevision: _sentinel.authSyncPolicyRevision,
+      );
+      task.future =
+          _primeInternal(
+            normalizedUrl,
+            activeGeneration,
+            entryVersion,
+            excludeAuthCookies: skipAuth,
+            taskCancelFuture: task.cancelCompleter.future,
+          ).whenComplete(() {
+            if (identical(_tasks[origin], task)) _tasks.remove(origin);
+          });
+      // 提前挂无害观察者，避免调用方因取消提前退出后后台任务的失败成为未捕获异常。
+      unawaited(task.future.then<void>((_) {}, onError: (Object _) {}));
+      _tasks[origin] = task;
+      task.waiters++;
+      final ({CookieStoreSnapshot? snapshot, bool stale}) outcome;
+      try {
+        outcome = await _awaitOrCancel(task.future, cancelFuture);
+      } on WebViewPrimingCancelledException {
+        if (task.waiters <= 1) {
+          _abandonTask(origin, task);
+        }
+        rethrow;
+      } finally {
+        task.waiters--;
+      }
+      if (!outcome.stale) {
+        return (shortCircuited: false, snapshot: outcome.snapshot);
+      }
+      // 在途预热期间发生 invalidate()，若当前会话仍有效则用最新代次重新核对。
+      if (!AuthSession().isValid(activeGeneration)) {
+        throw WebViewPrimingException(
+          'prime failed for $normalizedUrl',
+          StateError('预热所属会话已结束'),
+        );
+      }
+      staleRetries++;
+      if (staleRetries >= 3) {
+        throw WebViewPrimingException(
+          'prime failed for $normalizedUrl',
+          StateError('Cookie 预热因连续失效超过重试上限'),
+        );
       }
     }
   }
 
-  /// 标记 WV 状态为"未就绪"。
+  /// 当挂起的预热任务不再有任何活跃等待者时，立即将其移出同源复用表并触发
+  /// 任务级取消信号，释放底层 Cookie 锁，避免后续同源请求继续卡在挂起回调上。
+  void _abandonTask(String origin, _PrimingTask task) {
+    if (identical(_tasks[origin], task)) {
+      _tasks.remove(origin);
+    }
+    if (!task.cancelCompleter.isCompleted) {
+      task.cancelCompleter.complete();
+    }
+  }
+
+  Future<T> _awaitOrCancel<T>(
+    Future<T> pending,
+    Future<void>? cancelFuture, {
+    Duration? timeout,
+  }) {
+    if (cancelFuture == null && timeout == null) return pending;
+    Completer<T>? active = Completer<T>();
+    final future = active.future;
+    Timer? timer;
+    void finishValue(T value) {
+      timer?.cancel();
+      timer = null;
+      final completer = active;
+      active = null;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(value);
+      }
+    }
+
+    void finishError(Object error, StackTrace stackTrace) {
+      timer?.cancel();
+      timer = null;
+      final completer = active;
+      active = null;
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+
+    void finishCancelled() {
+      timer?.cancel();
+      timer = null;
+      final completer = active;
+      active = null;
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(const WebViewPrimingCancelledException());
+      }
+    }
+
+    if (timeout != null) {
+      timer = Timer(
+        timeout,
+        () => finishError(
+          TimeoutException('WebView cookie priming op timed out', timeout),
+          StackTrace.current,
+        ),
+      );
+    }
+    pending.then(finishValue, onError: finishError);
+    cancelFuture?.then<void>(
+      (_) => finishCancelled(),
+      onError: (Object _) => finishCancelled(),
+    );
+    return future;
+  }
+
   void invalidate() {
+    _primingVersion++;
     _isPrimed = false;
+    _readyVersion = null;
+    _primedOrigins.clear();
+    _writer.invalidateReads();
+    _sentinel.invalidateSweepAllCache();
   }
 
-  /// 等待当前正在进行的 priming 完成（如有）。
-  Future<void> awaitReady() async {
-    final future = _primingFuture;
-    if (future != null) await future;
-  }
+  Future<void> awaitReady() =>
+      Future.wait(_tasks.values.map((task) => task.future));
 
-  /// 仅测试用：重置内部状态。
   @visibleForTesting
   void resetForTest() {
+    for (final task in _tasks.values) {
+      if (!task.cancelCompleter.isCompleted) {
+        task.cancelCompleter.complete();
+      }
+    }
+    _tasks.clear();
+    final releases = List<VoidCallback>.of(_sentinelWindowReleases);
+    _sentinelWindowReleases.clear();
+    for (final release in releases) {
+      release();
+    }
+    _primedOrigins.clear();
     _isPrimed = false;
-    _primingFuture = null;
-    _primingUrl = null;
+    _readyGeneration = null;
+    _readyVersion = null;
+    _primingVersion++;
+    _authBackSyncHolders = 0;
+    _sentinel.clearAuthForwardSyncBlock();
+    final idle = _authBackSyncIdle;
+    _authBackSyncIdle = null;
+    if (idle != null && !idle.isCompleted) {
+      idle.complete();
+    }
   }
 
-  // ---------------------------------------------------------------------------
-  // 内部实现
-  // ---------------------------------------------------------------------------
+  void _recordPrimedOrigin(
+    Uri uri,
+    int generation,
+    int version, {
+    required bool allPathsCovered,
+  }) {
+    final origin = uri.origin;
+    final reqPath = uri.path.isEmpty ? '/' : uri.path;
+    final existing = _primedOrigins.remove(origin);
+    final mergedPaths = <String>{
+      if (existing != null &&
+          existing.generation == generation &&
+          existing.version == version)
+        ...existing.primedPaths,
+      reqPath,
+    };
+    if (_primedOrigins.length >= _maxPrimedOrigins) {
+      _primedOrigins.remove(_primedOrigins.keys.first);
+    }
+    _primedOrigins[origin] = (
+      generation: generation,
+      version: version,
+      allPathsCovered: allPathsCovered,
+      primedPaths: mergedPaths,
+    );
+  }
 
-  Future<void> _primeInternal(String url) async {
-    final stopwatch = Stopwatch()..start();
-    CookieLogger.priming(event: 'invoked', url: url, isPrimed: _isPrimed);
-    // 注册 url 到 observer, 后续 WV 外部 cookie 变化时会对该 url sweep
+  bool _hasScopedPathCookiesForHost(
+    List<CanonicalCookie> allCookies,
+    String host,
+    bool Function(String name) shouldExclude,
+  ) {
+    final normalizedHost = host.toLowerCase();
+    for (final cookie in allCookies) {
+      if (cookie.isExpired ||
+          cookie.value.isEmpty ||
+          shouldExclude(cookie.name)) {
+        continue;
+      }
+      if (cookie.path.isEmpty || cookie.path == '/') continue;
+      final domain = cookie.normalizedDomain ?? normalizedHost;
+      final matchesHost = normalizedHost == domain ||
+          (!cookie.hostOnly && normalizedHost.endsWith('.$domain'));
+      if (matchesHost) return true;
+    }
+    return false;
+  }
+
+  Future<({CookieStoreSnapshot? snapshot, bool stale})> _primeInternal(
+    String url,
+    int generation,
+    int entryVersion, {
+    required bool excludeAuthCookies,
+    Future<void>? taskCancelFuture,
+  }) async {
+    final watch = Stopwatch()..start();
+    var taskCancelled = false;
+    if (taskCancelFuture != null) {
+      unawaited(
+        taskCancelFuture.then<void>(
+          (_) => taskCancelled = true,
+          onError: (Object _) => taskCancelled = true,
+        ),
+      );
+    }
+    void checkActive() {
+      if (taskCancelled) throw const WebViewPrimingCancelledException();
+      if (!AuthSession().isValid(generation)) {
+        throw StateError('预热所属会话已结束');
+      }
+    }
+
+    CookieLogger.priming(event: 'invoked', url: url, isPrimed: isPrimed);
     CookieStoreObserver.instance.registerUrl(url);
+    _isPrimed = false;
+    _readyVersion = null;
+    final uri = Uri.parse(url);
+    _primedOrigins.remove(uri.origin);
+
+    bool skipAuth() =>
+        excludeAuthCookies ||
+        _authSyncPaused ||
+        _sentinel.isInAuthBackSyncWindow;
+    bool shouldExclude(String name) =>
+        name == 'cf_clearance' ||
+        (skipAuth() && CookieJarService.authCookieNames.contains(name));
     try {
-      // 1. 确保 jar 已初始化（兜底，调用方应该已经初始化）
       if (!_jar.isInitialized) {
-        await _jar.initialize();
+        final initFuture = _jar.initialize();
+        unawaited(initFuture.then<void>((_) {}, onError: (Object _) {}));
+        await _awaitOrCancel(initFuture, taskCancelFuture);
       }
-      await _jar.enforceAuthCookiePolicy(reason: 'webview_priming');
-
-      // 2. 从 jar 读"当前 url 适用的所有 cookie" (RFC 6265 domain matching)
-      // 不再按 criticalCookieNames 过滤 — 该列表 hard-code 维护不可持续
-      // (每次发现新业务 cookie 如 LDC/CDK 没同步就要追加, 永远列不全)。
-      // jar 是 source of truth, loadCanonicalCookiesForRequest 已经按
-      // RFC 6265 domain matching 选出"该 url 适用的全部 cookie", 直接
-      // 全量同步到 WV 即可。
-      final uri = Uri.parse(url);
-      final jarCookies = await _jar.loadCanonicalCookiesForRequest(uri);
-
-      // 3. per-cookie 严格 "先 nuke 后写" 流程, 保证写入后 each name 恰好 1 条:
-      //
-      // 旧流程 "先全部 setRawCookie 后 sweepAll 兜底" 对 Apple 平台行为
-      // 不够鲁棒 — 实测 macOS 上同 (name, domain, path) 写入未必覆盖
-      // (可能 sourceScheme / sourcePort / SameSite 等隐藏字段差异导致 4-tuple
-      // 不全等), 残留多条 variant。
-      //
-      // 新流程 per-cookie:
-      //   a) sweep(intent: delete) — 暴力删除当前 url 域下该 name 所有 variant
-      //   b) setRawCookie(jar canonical) — 写入 1 条规范形式
-      //   c) verify count — 不等于 1 时 dump 所有 variant 字段到日志
+      checkActive();
+      final policyFuture = _jar.enforceAuthCookiePolicy(
+        reason: 'webview_priming',
+      );
+      unawaited(policyFuture.then<void>((_) {}, onError: (Object _) {}));
+      await _awaitOrCancel(policyFuture, taskCancelFuture);
+      final initialFuture = _jar.loadCanonicalCookiesForRequest(uri);
+      unawaited(initialFuture.then<void>((_) {}, onError: (Object _) {}));
+      final initial = await _awaitOrCancel(initialFuture, taskCancelFuture);
+      checkActive();
+      if (_primingVersion != entryVersion) {
+        return (snapshot: null, stale: true);
+      }
+      final sharedNames = initial
+          .where(
+            (cookie) =>
+                !cookie.isExpired &&
+                cookie.value.isNotEmpty &&
+                !shouldExclude(cookie.name),
+          )
+          .map((cookie) => cookie.name)
+          .toList(growable: false);
+      final clearSharedFuture = _writer.clearSharedAuthCookieCopies(
+        url,
+        sharedNames,
+      );
+      _sentinel.trackInFlightAuthMutations(sharedNames, clearSharedFuture);
+      unawaited(clearSharedFuture.then<void>((_) {}, onError: (Object _) {}));
+      await _awaitOrCancel(
+        clearSharedFuture,
+        taskCancelFuture,
+        timeout: _sentinel.writeTimeout,
+      );
+      checkActive();
+      if (_primingVersion != entryVersion) {
+        return (snapshot: null, stale: true);
+      }
       var injected = 0;
-      var attempted = 0;
-      var skippedEmpty = 0;
-      var skippedExpired = 0;
-      var skippedRaceRemoved = 0;
-      final mismatched = <String, int>{};
-      for (final initialCookie in jarCookies) {
-        if (initialCookie.value.isEmpty) {
-          skippedEmpty++;
-          continue;
+      // 写入期间 jar 可能轮换。最多再核对一轮，避免持续变化造成无界任务。
+      for (var pass = 0; pass < 2; pass++) {
+        checkActive();
+        if (_primingVersion != entryVersion) {
+          return (snapshot: null, stale: true);
         }
-        if (_isExpired(initialCookie)) {
-          skippedExpired++;
-          continue;
-        }
-        // cf_clearance 单向流(WV→jar):它只会在 WebView 中由 CF 签发/更新,
-        // Dio 侧永远不产新值。jar→WV 回灌会经 toSetCookieHeader 丢失
-        // Partitioned 属性,把 CF 原生的分区 cookie 复制成一枚非分区副本
-        // → WebView 存储出现双变体(browser 侧从不会有)。因此回灌一律
-        // 跳过 cf_clearance,WebView 里永远只有 CF 自己写的那份。
-        if (initialCookie.name == 'cf_clearance') {
-          continue;
-        }
-
-        // Race-safe check: Priming 整体 unawaited 跑, 期间外部 (如
-        // cf_challenge_service.showVerifyForChallenge) 可能并发删/改 jar
-        // 中的 cookie。如果还按 T0 快照 setRawCookie, 会把外部刚删的
-        // cookie 又写回 WV — 这正是 CF 第一次验证失败的根因 (CF 看到
-        // Priming 写回的旧 cf_clearance 直接放行不显示盾, fallback
-        // 找不到 fresh cookie 关闭挑战页)。
-        //
-        // 写入前重新 getCanonicalCookie:
-        // - jar 已删 (返回 null): 跳过, 不再写回 WV
-        // - value 变了: 用最新值 (新值更准)
-        // - value 未变: 用原快照 (最常见)
-        final fresh = await _jar.getCanonicalCookie(initialCookie.name);
-        if (fresh == null || fresh.value.isEmpty) {
-          skippedRaceRemoved++;
-          debugPrint('[Priming] ${initialCookie.name} 在 priming 期间被外部删除, 跳过');
-          continue;
-        }
-        if (_isExpired(fresh)) {
-          skippedExpired++;
-          continue;
-        }
-        final cookie = fresh;
-
-        attempted++;
-
-        // a) 再次 race check: 上面读取是 async, 期间外部又可能删 cookie
-        // 例如 sweep 跑到一半 cf_challenge_service 介入, 我们要尊重那个删除
-        final reFresh = await _jar.getCanonicalCookie(cookie.name);
-        if (reFresh == null || reFresh.value.isEmpty) {
-          skippedRaceRemoved++;
-          attempted--;
-          debugPrint('[Priming] ${cookie.name} 在 sweep 期间被外部删除, 不写回');
-          continue;
-        }
-        final writeCookie = reFresh;
-
-        // b) nuke 同 name 所有 variant 后写入 jar canonical
-        // (含 hostOnly/Domain/SameSite)。Apple WebKit cookie store 偶发会在
-        // 删除/写入短窗口里留下同名变体，因此这里带一次重试收敛。
-        final writeResult = await _writeCookieWithVariantCleanup(
-          url,
-          writeCookie,
+        final revBeforeSnapshot = _sentinel.storeRevision;
+        final cancelBeforeSnapshot = _sentinel.cancellationGeneration;
+        final snapshotFuture = RawCookieWriter.readAllWithStatus(_writer, url);
+        unawaited(snapshotFuture.then<void>((_) {}, onError: (Object _) {}));
+        final snapshotResult = await _awaitOrCancel(
+          snapshotFuture,
+          taskCancelFuture,
+          timeout: _sentinel.writeTimeout,
         );
-        if (writeResult.skipped) {
-          skippedRaceRemoved++;
-          attempted--;
-          debugPrint('[Priming] ${writeCookie.name} 在 sweep 期间被外部删除, 不写回');
-          continue;
+        checkActive();
+        if (snapshotResult.failed) {
+          throw snapshotResult.error ?? StateError('原生 CookieStore 枚举失败');
         }
-        final writtenCookie = writeResult.cookie ?? writeCookie;
-        if (writeResult.written) injected++;
+        final snapshot = snapshotResult.cookies;
+        final snapshotValid =
+            _sentinel.storeRevision == revBeforeSnapshot &&
+            _sentinel.cancellationGeneration == cancelBeforeSnapshot;
+        final expectedFuture = _jar.loadCanonicalCookiesForRequest(uri);
+        unawaited(expectedFuture.then<void>((_) {}, onError: (Object _) {}));
+        final expected = await _awaitOrCancel(expectedFuture, taskCancelFuture);
+        final names = expected
+            .where(
+              (cookie) =>
+                  !shouldExclude(cookie.name) &&
+                  cookie.value.isNotEmpty &&
+                  !cookie.isExpired,
+            )
+            .map((cookie) => cookie.name)
+            .toSet();
 
-        // c) verify 是否恰好 1 条
-        final postCount = writeResult.postCount;
-        final observedPostCount = writeResult.observedPostCount ?? postCount;
-        final isOk = postCount == 1;
-        if (!isOk) mismatched[writtenCookie.name] = observedPostCount;
-        debugPrint(
-          '[Priming] ${writtenCookie.name} '
-          '(hostOnly=${writtenCookie.hostOnly}, domain=${writtenCookie.domain}, '
-          'len=${writtenCookie.value.length}) write=${writeResult.written} '
-          'postCount=$observedPostCount attempts=${writeResult.attempts} '
-          '${writeResult.acceptedDuplicate ? "acceptedDuplicate=true " : ""}'
-          '${isOk ? "✓" : "⚠️ expected=1"}',
-        );
-
-        // c.1) 若 count != 1, dump WV 中该 name 所有 variant 完整字段
-        if (!isOk) {
-          final all = await _writer.getAllCookieInfos(url);
-          final variants = all
-              .where((c) => c.name == writtenCookie.name)
-              .toList();
-          debugPrint(
-            '[Priming] ⚠️ ${writtenCookie.name} variants in WV '
-            '($observedPostCount):',
-          );
-          for (var i = 0; i < variants.length; i++) {
-            debugPrint('  [$i] ${variants[i]}');
+        var passMutated = false;
+        for (final name in names) {
+          checkActive();
+          if (_primingVersion != entryVersion) {
+            return (snapshot: null, stale: true);
           }
+          if (shouldExclude(name)) continue;
+          final wanted = expected
+              .where((cookie) => cookie.name == name)
+              .toList();
+          final existing = snapshot
+              .where((cookie) => cookie.name == name)
+              .toList();
+          if (SessionCookieSentinel.matchesSnapshot(url, existing, wanted)) {
+            continue;
+          }
+          passMutated = true;
+          final result = await _sentinel.syncFromJar(
+            url,
+            name,
+            cancelFuture: taskCancelFuture,
+          );
+          checkActive();
+          if (shouldExclude(name)) continue;
+          if (result.status == SweepStatus.failed ||
+              result.status == SweepStatus.cancelled) {
+            final detail = result.reason != null
+                ? '${result.status.name}: ${result.reason}'
+                : result.status.name;
+            throw StateError('Cookie 同步未完成: $name ($detail)');
+          }
+          if (result.status == SweepStatus.swept) injected++;
         }
-      }
-
-      // 4. verify pass (信息汇总, 不影响 _isPrimed)
-      // 用 jar 最新状态 (而非 T0 快照) 避免把"期间被外部删除"误报为 missing
-      var verified = 0;
-      final missingNames = <String>[];
-      final currentJar = await _jar.loadCanonicalCookiesForRequest(uri);
-      for (final cookie in currentJar) {
-        if (cookie.value.isEmpty || _isExpired(cookie)) continue;
-        final count = await _writer.countCookiesByName(url, cookie.name);
-        if (count >= 1) {
-          verified++;
+        // 本轮未触发任何写入时，snapshot 与 expected 同步核对已全部一致，
+        // 直接复用本轮快照（并保留读取当时绑定的修订号），避免冗余二次原生枚举。
+        final CookieStoreSnapshot? verifiedSnapshot;
+        final bool consistent;
+        if (!passMutated) {
+          consistent = true;
+          verifiedSnapshot = snapshotValid
+              ? CookieStoreSnapshot(
+                  url: url,
+                  origin: uri.origin,
+                  cookies: snapshot,
+                  sessionGeneration: generation,
+                  cancellationGeneration: cancelBeforeSnapshot,
+                  storeRevision: revBeforeSnapshot,
+                )
+              : null;
         } else {
-          missingNames.add(cookie.name);
+          final revBeforeStored = _sentinel.storeRevision;
+          final cancelBeforeStored = _sentinel.cancellationGeneration;
+          final storedFuture = RawCookieWriter.readAllWithStatus(_writer, url);
+          unawaited(storedFuture.then<void>((_) {}, onError: (Object _) {}));
+          final storedResult = await _awaitOrCancel(
+            storedFuture,
+            taskCancelFuture,
+            timeout: _sentinel.writeTimeout,
+          );
+          checkActive();
+          if (storedResult.failed) {
+            throw storedResult.error ?? StateError('原生 CookieStore 枚举失败');
+          }
+          final stored = storedResult.cookies;
+          final storedValid =
+              _sentinel.storeRevision == revBeforeStored &&
+              _sentinel.cancellationGeneration == cancelBeforeStored;
+          final currentFuture = _jar.loadCanonicalCookiesForRequest(uri);
+          unawaited(currentFuture.then<void>((_) {}, onError: (Object _) {}));
+          final current = await _awaitOrCancel(currentFuture, taskCancelFuture);
+          final currentNames = current
+              .where(
+                (cookie) =>
+                    !shouldExclude(cookie.name) &&
+                    cookie.value.isNotEmpty &&
+                    !cookie.isExpired,
+              )
+              .map((cookie) => cookie.name)
+              .toSet();
+
+          consistent = currentNames.every(
+            (name) => SessionCookieSentinel.matchesSnapshot(
+              url,
+              stored.where((cookie) => cookie.name == name).toList(),
+              current.where((cookie) => cookie.name == name).toList(),
+            ),
+          );
+          verifiedSnapshot = (consistent && storedValid)
+              ? CookieStoreSnapshot(
+                  url: url,
+                  origin: uri.origin,
+                  cookies: stored,
+                  sessionGeneration: generation,
+                  cancellationGeneration: cancelBeforeStored,
+                  storeRevision: revBeforeStored,
+                )
+              : null;
+        }
+        checkActive();
+        if (_primingVersion != entryVersion) {
+          return (snapshot: null, stale: true);
+        }
+        if (consistent) {
+          if (!skipAuth()) {
+            var allPathsCovered = false;
+            try {
+              final allCookiesFuture = _jar.loadAllCanonicalCookies();
+              unawaited(
+                allCookiesFuture.then<void>((_) {}, onError: (Object _) {}),
+              );
+              final allCookies = await _awaitOrCancel(
+                allCookiesFuture,
+                taskCancelFuture,
+              );
+              allPathsCovered = !_hasScopedPathCookiesForHost(
+                allCookies,
+                uri.host,
+                shouldExclude,
+              );
+            } on WebViewPrimingCancelledException {
+              rethrow;
+            } catch (_) {
+              allPathsCovered = false;
+            }
+            if (!AuthSession().isValid(generation)) {
+              throw StateError('预热所属会话已结束');
+            }
+            // 最终发布前再次核对代次，防止在 await loadAllCanonicalCookies 期间
+            // 发生的 invalidate() 被本次过期预热撤销。
+            if (_primingVersion != entryVersion) {
+              return (snapshot: null, stale: true);
+            }
+            _readyGeneration = generation;
+            _readyVersion = entryVersion;
+            _isPrimed = true;
+            _recordPrimedOrigin(
+              uri,
+              generation,
+              entryVersion,
+              allPathsCovered: allPathsCovered,
+            );
+          }
+          CookieLogger.priming(
+            event: 'completed',
+            url: url,
+            cookiesInjected: injected,
+            durationMs: watch.elapsedMilliseconds,
+          );
+          return (snapshot: verifiedSnapshot, stale: false);
         }
       }
-
-      _isPrimed = true;
-      final hasMismatch = mismatched.isNotEmpty || missingNames.isNotEmpty;
-      debugPrint(
-        '[Priming] WV primed for $url: '
-        'injected=$injected/$attempted, verified=$verified/$attempted '
-        '(jarTotal=${jarCookies.length}, '
-        'skippedEmpty=$skippedEmpty, skippedExpired=$skippedExpired, '
-        'skippedRaceRemoved=$skippedRaceRemoved)'
-        '${hasMismatch ? ", MISSING=$missingNames, COUNT_MISMATCH=$mismatched" : ""}',
-      );
-      CookieLogger.priming(
-        event: hasMismatch ? 'failed' : 'completed',
-        url: url,
-        cookiesInjected: injected,
-        durationMs: stopwatch.elapsedMilliseconds,
-        reason: hasMismatch
-            ? 'missing=$missingNames count_mismatch=$mismatched '
-                  'verified=$verified/$attempted'
-            : null,
-      );
-    } catch (e, s) {
-      debugPrint('[Priming] prime $url failed: $e\n$s');
-      _isPrimed = false;
+      throw StateError('Cookie 核对仍不一致');
+    } on WebViewPrimingCancelledException {
+      if (_primingVersion == entryVersion) {
+        _isPrimed = false;
+        _readyVersion = null;
+        _primedOrigins.remove(uri.origin);
+      }
+      rethrow;
+    } catch (error) {
+      if (_primingVersion == entryVersion) {
+        _isPrimed = false;
+        _readyVersion = null;
+        _primedOrigins.remove(uri.origin);
+      }
       CookieLogger.priming(
         event: 'failed',
         url: url,
-        reason: '$e',
-        durationMs: stopwatch.elapsedMilliseconds,
+        reason: '$error',
+        durationMs: watch.elapsedMilliseconds,
       );
-      throw WebViewPrimingException('prime failed for $url: $e', e);
+      throw WebViewPrimingException('prime failed for $url', error);
     }
-  }
-
-  Future<_PrimeWriteResult> _writeCookieWithVariantCleanup(
-    String url,
-    CanonicalCookie cookie,
-  ) async {
-    var written = false;
-    var postCount = 0;
-    for (var attempt = 1; attempt <= _variantCleanupMaxAttempts; attempt++) {
-      await _sentinel.sweep(
-        url,
-        cookie.name,
-        intent: SweepIntent.delete,
-        force: true,
-      );
-      final fresh = await _jar.getCanonicalCookie(cookie.name);
-      if (fresh == null || fresh.value.isEmpty || _isExpired(fresh)) {
-        postCount = await _writer.countCookiesByName(url, cookie.name);
-        return _PrimeWriteResult(
-          written: written,
-          postCount: postCount,
-          attempts: attempt,
-          skipped: true,
-        );
-      }
-      final ok = await _writer.setRawCookie(
-        url,
-        fresh.toSetCookieHeader(),
-        writeSharedStorage: fresh.name != 'cf_clearance',
-      );
-      written = written || ok;
-      postCount = await _writer.countCookiesByName(url, fresh.name);
-      if (postCount == 1) {
-        return _PrimeWriteResult(
-          written: written,
-          postCount: postCount,
-          attempts: attempt,
-          cookie: fresh,
-        );
-      }
-      if (await _isAcceptableDuplicate(url, fresh, postCount)) {
-        return _PrimeWriteResult(
-          written: written,
-          postCount: 1,
-          observedPostCount: postCount,
-          attempts: attempt,
-          cookie: fresh,
-          acceptedDuplicate: true,
-        );
-      }
-      if (attempt == _variantCleanupMaxAttempts) {
-        return _PrimeWriteResult(
-          written: written,
-          postCount: postCount,
-          attempts: attempt,
-          cookie: fresh,
-        );
-      }
-      debugPrint('[Priming] ${cookie.name} 写入后仍有 $postCount 个变体，重试清理');
-      await Future<void>.delayed(_variantCleanupRetryDelay);
-    }
-    return _PrimeWriteResult(
-      written: written,
-      postCount: postCount,
-      attempts: _variantCleanupMaxAttempts,
-      cookie: cookie,
-    );
-  }
-
-  bool _isExpired(CanonicalCookie cookie) {
-    final expiresAt = cookie.expiresAt;
-    return expiresAt != null && expiresAt.isBefore(DateTime.now());
-  }
-
-  Future<bool> _isAcceptableDuplicate(
-    String url,
-    CanonicalCookie cookie,
-    int postCount,
-  ) async {
-    if (cookie.name != 'cf_clearance' || postCount <= 1) return false;
-    final variants = (await _writer.getAllCookieInfos(
-      url,
-    )).where((variant) => variant.name == cookie.name).toList(growable: false);
-    if (variants.length <= 1) return false;
-    final sameValue = variants.every(
-      (variant) => variant.value == cookie.value,
-    );
-    if (!sameValue) return false;
-
-    debugPrint(
-      '[Priming] ${cookie.name} 存在 ${variants.length} 个同值变体，'
-      '接受并跳过重试清理',
-    );
-    return true;
   }
 }
 
-class _PrimeWriteResult {
-  const _PrimeWriteResult({
-    required this.written,
-    required this.postCount,
-    required this.attempts,
-    this.observedPostCount,
-    this.cookie,
-    this.skipped = false,
-    this.acceptedDuplicate = false,
+class _PrimingTask {
+  _PrimingTask({
+    required this.url,
+    required this.host,
+    required this.generation,
+    required this.version,
+    required this.excludeAuth,
+    required this.policyRevision,
   });
 
-  final bool written;
-  final int postCount;
-  final int attempts;
-  final int? observedPostCount;
-  final CanonicalCookie? cookie;
-  final bool skipped;
-  final bool acceptedDuplicate;
+  final String url;
+  final String host;
+  final int generation;
+  final int version;
+  final bool excludeAuth;
+  final int policyRevision;
+  final Completer<void> cancelCompleter = Completer<void>();
+  late final Future<({CookieStoreSnapshot? snapshot, bool stale})> future;
+  int waiters = 0;
 }
 
-/// WV priming 失败时抛出。
 class WebViewPrimingException implements Exception {
   WebViewPrimingException(this.message, [this.cause]);
   final String message;
   final Object? cause;
 
   @override
-  String toString() =>
-      'WebViewPrimingException: $message'
-      '${cause != null ? ' (caused by $cause)' : ''}';
+  String toString() => 'WebViewPrimingException: $message (cause: $cause)';
+}
+
+/// 等待 Cookie 预热或排空在途预热任务期间请求被取消。
+class WebViewPrimingCancelledException implements Exception {
+  const WebViewPrimingCancelledException();
+
+  @override
+  String toString() => 'WebViewPrimingCancelledException: priming canceled';
 }

@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:m3e_ui/m3e_ui.dart';
@@ -18,6 +19,7 @@ import 'chat_list_page.dart' show ChatChannelAvatar;
 import 'channel/chat_channel_page.dart';
 import 'chat_channel_members_page.dart';
 import 'new_chat_sheet.dart' show showUserPickerSheet;
+import '../../widgets/common/emoji_text.dart';
 
 /// 会话详情页:群聊=成员管理;1:1=对端资料入口。
 /// 点聊天窗 AppBar 标题进入。
@@ -143,7 +145,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
       if (!mounted) return;
       Navigator.pushReplacement(
         context,
-        MaterialPageRoute(
+        InteractionPageRoute(
           builder: (_) => ChatChannelPage(channelId: newChannel.id),
         ),
       );
@@ -245,7 +247,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
               trailing: current == level
                   ? Icon(
                       Symbols.check_rounded,
-                      color: Theme.of(sheetContext).colorScheme.primary,
+                      color: sheetContext.emphasis.selected,
                     )
                   : null,
               onTap: () => Navigator.pop(sheetContext, level),
@@ -339,7 +341,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Flexible(
-                      child: Text(
+                      child: EmojiText(
                         title,
                         textAlign: TextAlign.center,
                         style: theme.textTheme.titleLarge?.copyWith(
@@ -374,7 +376,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
                     channel.description?.isNotEmpty == true)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
-                    child: Text(
+                    child: EmojiText(
                       channel.description!,
                       textAlign: TextAlign.center,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -467,7 +469,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
                   ),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(
+                    InteractionPageRoute(
                       builder: (_) => ChatChannelMembersPage(
                         channelId: widget.channelId,
                         canRemoveMembers:
@@ -501,7 +503,7 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
                   trailing: const Icon(Symbols.chevron_right_rounded),
                   onTap: () => Navigator.push(
                     context,
-                    MaterialPageRoute(
+                    InteractionPageRoute(
                       builder: (_) => UserProfilePage(
                         username: channel.dmUsers.first.username,
                       ),
@@ -536,14 +538,14 @@ class _ChatChannelInfoPageState extends ConsumerState<ChatChannelInfoPage> {
           ),
           SegmentedCardGroup(
             children: [
-              SwitchListTile(
+              M3eSwitchListTile(
                 secondary: const Icon(Symbols.notifications_off_rounded),
                 title: Text(context.l10n.chat_muteChannel),
                 value: channel.currentUserMembership?.muted == true,
                 onChanged: (v) => _setMuted(v),
               ),
               // 消息串开关(DM 成员可改;公共频道需管理权限,失败弹错)
-              SwitchListTile(
+              M3eSwitchListTile(
                 secondary: const Icon(Symbols.forum_rounded),
                 title: Text(context.l10n.chat_threadingEnabled),
                 subtitle: Text(

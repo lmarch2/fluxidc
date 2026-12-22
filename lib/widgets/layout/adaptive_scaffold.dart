@@ -1,8 +1,15 @@
+import 'package:common_ui/common_ui.dart';
+
 import 'dart:io';
-import 'package:flutter/material.dart';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../pages/topics_page.dart';
+import '../../modules/mini_apps/home_mini_apps_layer.dart';
+import '../../modules/mini_apps/mini_app_interaction.dart';
+import '../../utils/platform_utils.dart';
 import '../../providers/category_provider.dart';
 import '../../providers/preferences_provider.dart';
 import '../../providers/topic_list/tab_state_provider.dart';
@@ -14,6 +21,9 @@ import 'adaptive_navigation.dart';
 import 'category_shortcuts.dart';
 import '../topic/category_tab_manager_sheet.dart';
 import '../topic/category_drawer.dart';
+import '../browser/browser_dock_content_layout.dart';
+import '../common/hero_image.dart';
+import '../../theme/theme_style.dart';
 
 /// 自适应 Scaffold
 ///
@@ -57,7 +67,8 @@ class AdaptiveScaffold extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final showRail =
-        Responsive.showNavigationRail(context) && !hideNavigationRail;
+        (PlatformUtils.isDesktop || Responsive.showNavigationRail(context)) &&
+        !hideNavigationRail;
     final sidebarCategoryController = ref.read(
       activeSidebarCategoryIdProvider.notifier,
     );
@@ -84,128 +95,216 @@ class AdaptiveScaffold extends ConsumerWidget {
               (useAcrylicRail ? 0.0 : 1.0)
         : 0.0;
 
-    return Stack(
-      children: [
-        Scaffold(
-          backgroundColor: useAcrylicRail ? Colors.transparent : null,
-          // 底栏隐藏改为整条平移出屏（paint-only），内容延伸到底栏后面;
-          // body 高度不再随底栏显隐变化，收放过程零 relayout
-          extendBody: true,
-          body: Row(
-            children: [
-              if (showRail) ...[
-                AdaptiveNavigationRail(
-                  selectedIndex: railSelectedIndex,
-                  onDestinationSelected: (index) {
-                    sidebarCategoryController.state = null;
-                    onDestinationSelected(index);
-                  },
-                  destinations: destinations,
-                  topDestinationCount: destinations.isEmpty ? 0 : 1,
-                  bottomDestinationCount: destinations.length <= 1
-                      ? 0
-                      : destinations.length - 1,
-                  categoryShortcuts: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      CategoryShortcuts(
-                        extended: extendedRail,
-                        onCategorySelected: (categoryId) {
-                          sidebarCategoryController.state = categoryId;
-                          // 再次点击当前板块也必须形成一次明确导航事件（高亮
-                          // 状态 provider 同值会被去重），首页靠 tap 事件从
-                          // 深层平行视界退回板块列表。
-                          final tap = ref.read(sidebarCategoryTapProvider);
-                          ref.read(sidebarCategoryTapProvider.notifier).state = (
-                            categoryId: categoryId,
-                            nonce: (tap?.nonce ?? 0) + 1,
-                          );
-                          if (selectedIndex != 0) {
-                            onDestinationSelected(0);
-                          }
-                          ref
-                                  .read(currentTabCategoryIdProvider.notifier)
-                                  .state =
-                              categoryId;
-                        },
+    return BrowserDockContentLayout(
+      leftInset: overlayLeftInset,
+      builder: (context, dockInset) {
+        final content = Stack(
+          children: [
+            Scaffold(
+              backgroundColor: useAcrylicRail ? Colors.transparent : null,
+              // 底栏隐藏改为整条平移出屏（paint-only），内容延伸到底栏后面;
+              // body 高度不再随底栏显隐变化，收放过程零 relayout
+              extendBody: true,
+              body: Row(
+                children: [
+                  if (showRail) ...[
+                    AdaptiveNavigationRail(
+                      selectedIndex: railSelectedIndex,
+                      onDestinationSelected: (index) {
+                        sidebarCategoryController.state = null;
+                        onDestinationSelected(index);
+                      },
+                      destinations: destinations,
+                      topDestinationCount: destinations.isEmpty
+                          ? 0
+                          : PlatformUtils.isDesktop
+                          ? 2
+                          : 1,
+                      bottomDestinationCount:
+                          destinations.length <=
+                              (PlatformUtils.isDesktop ? 2 : 1)
+                          ? 0
+                          : destinations.length -
+                                (PlatformUtils.isDesktop ? 2 : 1),
+                      categoryShortcuts: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CategoryShortcuts(
+                            extended: extendedRail,
+                            onCategorySelected: (categoryId) {
+                              sidebarCategoryController.state = categoryId;
+                              // 再次点击当前板块也必须形成一次明确导航事件（高亮
+                              // 状态 provider 同值会被去重），首页靠 tap 事件从
+                              // 深层平行视界退回板块列表。
+                              final tap = ref.read(sidebarCategoryTapProvider);
+                              ref
+                                  .read(sidebarCategoryTapProvider.notifier)
+                                  .state = (
+                                categoryId: categoryId,
+                                nonce: (tap?.nonce ?? 0) + 1,
+                              );
+                              if (selectedIndex != 0) {
+                                onDestinationSelected(0);
+                              }
+                              ref
+                                      .read(
+                                        currentTabCategoryIdProvider.notifier,
+                                      )
+                                      .state =
+                                  categoryId;
+                            },
+                          ),
+                          _SidebarCategoryAddButton(
+                            extended: extendedRail,
+                            onOpenCategoryManager: () async {
+                              sidebarCategoryController.state = null;
+                              if (selectedIndex != 0) {
+                                onDestinationSelected(0);
+                              }
+                              await Navigator.of(context).push(
+                                InteractionPageRoute(
+                                  builder: (_) =>
+                                      const PinnedCategoryEditPage(),
+                                ),
+                              );
+                            },
+                          ),
+                        ],
                       ),
-                      _SidebarCategoryAddButton(
-                        extended: extendedRail,
-                        onOpenCategoryManager: () async {
-                          sidebarCategoryController.state = null;
-                          if (selectedIndex != 0) {
-                            onDestinationSelected(0);
-                          }
-                          await Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => const PinnedCategoryEditPage(),
+                      extended: extendedRail,
+                      leading: railLeading,
+                      bottomLeading: railBottomLeading,
+                    ),
+                    if (!useAcrylicRail)
+                      const VerticalDivider(thickness: 1, width: 1),
+                  ],
+                  Expanded(
+                    key: const ValueKey('adaptive-body'),
+                    // 桌面 acrylic 模式：用 Material 给 body 提供不透明背景
+                    // TopicsScreen 等页面没有自己的 Scaffold，
+                    // Material 和 Scaffold 内部是同一个组件，不会产生双层背景。
+                    // Material 必须**恒驻**(acrylic 与否只切颜色):acrylic 随
+                    // showRail 翻转(深层平行视界隐藏 Rail→退栈 Rail 回来),
+                    // 若按条件插拔 Material,body 链型变化会把整棵页面子树
+                    // (含平行视界容器/切换动画 State)连根重建——退栈动画
+                    // 直接丢失,只剩瞬切。
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: dockInset),
+                      child: Builder(
+                        builder: (bodyContext) {
+                          final bottomBarExtent =
+                              showRail ||
+                                  hideNavigationRail ||
+                                  hideBottomNavigation
+                              ? 0.0
+                              : MediaQuery.of(bodyContext).padding.bottom;
+                          return MediaQuery(
+                            data: browserDockContentMedia(
+                              MediaQuery.of(bodyContext).copyWith(
+                                // 投影详情时导航已移出屏幕，只需避让系统安全区。
+                                // 列表仍使用 extendBody 注入的导航栏高度。
+                                padding: hideBottomNavigation
+                                    ? MediaQuery.paddingOf(context)
+                                    : null,
+                                viewPadding: MediaQuery.viewPaddingOf(context),
+                              ),
+                              dockInset,
+                            ),
+                            child: HeroClipInsetsScope(
+                              insetsBuilder: () {
+                                if (bottomBarExtent <= 0 ||
+                                    !bodyContext.mounted) {
+                                  return EdgeInsets.zero;
+                                }
+                                final container = ProviderScope.containerOf(
+                                  bodyContext,
+                                  listen: false,
+                                );
+                                final hideBarOnScroll = container
+                                    .read(preferencesProvider)
+                                    .hideBarOnScroll;
+                                final barVisibility = container.read(
+                                  barVisibilityProvider,
+                                );
+                                final visibility =
+                                    (selectedIndex == 0 && hideBarOnScroll) ||
+                                        barVisibility == 0.0
+                                    ? barVisibility
+                                    : 1.0;
+                                final visibleExtent =
+                                    bottomBarExtent *
+                                    visibility.clamp(0.0, 1.0);
+                                return visibleExtent > 0
+                                    ? EdgeInsets.only(bottom: visibleExtent)
+                                    : EdgeInsets.zero;
+                              },
+                              child: Material(
+                                type: useAcrylicRail
+                                    ? MaterialType.canvas
+                                    : MaterialType.transparency,
+                                color: useAcrylicRail
+                                    ? Theme.of(context).colorScheme.surface
+                                    : null,
+                                child: body,
+                              ),
                             ),
                           );
                         },
                       ),
-                    ],
+                    ),
                   ),
-                  extended: extendedRail,
-                  leading: railLeading,
-                  bottomLeading: railBottomLeading,
-                ),
-                if (!useAcrylicRail)
-                  const VerticalDivider(thickness: 1, width: 1),
-              ],
-              Expanded(
-                key: const ValueKey('adaptive-body'),
-                // 桌面 acrylic 模式：用 Material 给 body 提供不透明背景
-                // TopicsScreen 等页面没有自己的 Scaffold，
-                // Material 和 Scaffold 内部是同一个组件，不会产生双层背景。
-                // Material 必须**恒驻**(acrylic 与否只切颜色):acrylic 随
-                // showRail 翻转(深层平行视界隐藏 Rail→退栈 Rail 回来),
-                // 若按条件插拔 Material,body 链型变化会把整棵页面子树
-                // (含平行视界容器/切换动画 State)连根重建——退栈动画
-                // 直接丢失,只剩瞬切。
-                child: Material(
-                  type: useAcrylicRail
-                      ? MaterialType.canvas
-                      : MaterialType.transparency,
-                  color: useAcrylicRail
-                      ? Theme.of(context).colorScheme.surface
-                      : null,
-                  child: body,
-                ),
+                ],
               ),
-            ],
-          ),
-          floatingActionButton: floatingActionButton,
-          bottomNavigationBar: showRail || hideNavigationRail
-              ? null
-              : _AnimatedBottomNav(
-                  selectedIndex: selectedIndex,
-                  onDestinationSelected: onDestinationSelected,
-                  destinations: destinations,
-                  forceHidden: hideBottomNavigation,
-                ),
-        ),
-        Positioned.fill(
-          left: overlayLeftInset,
-          child: const SidebarNotificationPanel(),
-        ),
-        // 分类侧栏：宿主挂本层 Stack 末位（盖得住底栏/FAB，被详情页
-        // 路由天然遮挡）。打开方式：☰ / chips ＋ / 首页"全部"tab 整页
-        // 右滑跟手拖出（TabBarView 首缘 overscroll 逐帧喂 dragBy，见
-        // TopicsPage）。受控实现（非 DrawerController：其拖拽驱动是
-        // 私有 API，做不了外部逐帧喂增量的跟手拖出）。
-        ControlledCategoryDrawer(
-          key: CategoryDrawerHost.drawerKey,
-          onPinnedSelected: (category) {
-            // 与 rail 的 CategoryShortcuts 同通路：首页监听
-            // activeSidebarCategoryIdProvider 切分类 tab
-            sidebarCategoryController.state = category.id;
-            if (selectedIndex != 0) {
-              onDestinationSelected(0);
-            }
-            ref.read(currentTabCategoryIdProvider.notifier).state = category.id;
-          },
-        ),
-      ],
+              floatingActionButton: floatingActionButton == null
+                  ? null
+                  : Padding(
+                      padding: EdgeInsets.only(
+                        bottom:
+                            (dockInset - MediaQuery.paddingOf(context).bottom)
+                                .clamp(0.0, double.infinity),
+                      ),
+                      child: floatingActionButton,
+                    ),
+              bottomNavigationBar: showRail || hideNavigationRail
+                  ? null
+                  : _AnimatedBottomNav(
+                      selectedIndex: selectedIndex,
+                      onDestinationSelected: onDestinationSelected,
+                      destinations: destinations,
+                      forceHidden: hideBottomNavigation,
+                    ),
+            ),
+            Positioned.fill(
+              left: overlayLeftInset,
+              child: const SidebarNotificationPanel(),
+            ),
+            // 分类侧栏：宿主挂本层 Stack 末位（盖得住底栏/FAB，被详情页
+            // 路由天然遮挡）。打开方式：☰ / chips ＋ / 首页"全部"tab 整页
+            // 右滑跟手拖出（TabBarView 首缘 overscroll 逐帧喂 dragBy，见
+            // TopicsPage）。受控实现（非 DrawerController：其拖拽驱动是
+            // 私有 API，做不了外部逐帧喂增量的跟手拖出）。
+            ControlledCategoryDrawer(
+              key: CategoryDrawerHost.drawerKey,
+              onPinnedSelected: (category) {
+                // 与 rail 的 CategoryShortcuts 同通路：首页监听
+                // activeSidebarCategoryIdProvider 切分类 tab
+                sidebarCategoryController.state = category.id;
+                if (selectedIndex != 0) {
+                  onDestinationSelected(0);
+                }
+                ref.read(currentTabCategoryIdProvider.notifier).state =
+                    category.id;
+              },
+            ),
+          ],
+        );
+        // 桌面主内容区由导航切换，不创建移动端的整页位移和底部返回条。
+        if (PlatformUtils.isDesktop) return content;
+        return HomeMiniAppsLayer(
+          enabled: ref.watch(miniAppPullEnabledProvider),
+          child: content,
+        );
+      },
     );
   }
 }
@@ -219,15 +318,20 @@ class _SidebarCategoryAddButton extends StatelessWidget {
   final bool extended;
   final Future<void> Function() onOpenCategoryManager;
 
+  // 与侧栏导航项同色：侧栏是一块区域，不单独给强调色
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(16),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(16),
+        ),
         child: InkWell(
-          borderRadius: BorderRadius.circular(16),
+          customBorder: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(16),
+          ),
           onTap: onOpenCategoryManager,
           child: SizedBox(
             height: 56,
@@ -237,7 +341,7 @@ class _SidebarCategoryAddButton extends StatelessWidget {
                       const SizedBox(width: 16),
                       Icon(
                         Symbols.add_rounded,
-                        color: Theme.of(context).colorScheme.primary,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
                         size: 22,
                       ),
                       const SizedBox(width: 12),
@@ -247,7 +351,7 @@ class _SidebarCategoryAddButton extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: Theme.of(context).colorScheme.primary,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
                             fontWeight: FontWeight.w500,
                           ),
                         ),
@@ -258,7 +362,7 @@ class _SidebarCategoryAddButton extends StatelessWidget {
                 : Center(
                     child: Icon(
                       Symbols.add_rounded,
-                      color: Theme.of(context).colorScheme.primary,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                       size: 22,
                     ),
                   ),
@@ -318,12 +422,48 @@ class _AnimatedBottomNav extends StatelessWidget {
         offset: Offset(0, forceHidden ? 1.0 : 0.0),
         duration: const Duration(milliseconds: 200),
         curve: Curves.easeOutCubic,
-        child: AdaptiveBottomNavigation(
-          selectedIndex: selectedIndex,
-          onDestinationSelected: onDestinationSelected,
-          destinations: destinations,
+        child: _StyledBarEdge(
+          child: AdaptiveBottomNavigation(
+            selectedIndex: selectedIndex,
+            onDestinationSelected: onDestinationSelected,
+            destinations: destinations,
+          ),
         ),
       ),
+    );
+  }
+}
+
+/// 底栏的底与分界：有页面背景时垫背景副本；色块风格靠底栏底色区分，
+/// 描边 / 平铺风格底栏与页面同色，在顶边补一道细线。悬浮胶囊浮在内容
+/// 之上，自带玻璃材质与轮廓，整条槽位既不垫底也不画线。
+class _StyledBarEdge extends ConsumerWidget {
+  const _StyledBarEdge({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final floating = ref.watch(
+      preferencesProvider.select((p) => p.bottomNavFloating),
+    );
+    if (floating) return child;
+    // 有页面背景时底栏透明（见主题），垫一层对齐的背景副本挡住下方内容
+    final bar = PageBackgroundScope.isActive(context)
+        ? PageBackdrop(child: child)
+        : child;
+    if (context.themeStyle.surfaces == SurfaceStyle.filled) return bar;
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(
+            color: Theme.of(context).colorScheme.outlineVariant,
+            width: 0.6,
+          ),
+        ),
+      ),
+      child: bar,
     );
   }
 }

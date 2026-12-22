@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../typedef.dart';
 import 'gesture_controller.dart';
@@ -61,27 +61,19 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
   ///whether is sliding page
   bool get isSliding => _isSliding;
 
-  /// 滑动会话 ID，每次新滑动开始时递增。
-  /// 用于防止回弹动画完成时误将新会话的 _isSliding 重置。
-  int _slideSessionId = 0;
-
   Size? _pageSize;
   Size get pageSize => _pageSize ?? context.size!;
 
-  late AnimationController _backAnimationController;
+  late final AnimationController _backAnimationController;
   AnimationController get backAnimationController => _backAnimationController;
   Animation<Offset>? _backOffsetAnimation;
   Animation<Offset>? get backOffsetAnimation => _backOffsetAnimation;
   Animation<double>? _backScaleAnimation;
   Animation<double>? get backScaleAnimation => _backScaleAnimation;
   Offset _offset = Offset.zero;
-  Offset get offset =>
-      _backAnimationController.isAnimating
-          ? _backOffsetAnimation!.value
-          : _offset;
+  Offset get offset => _offset;
   double _scale = 1.0;
-  double get scale =>
-      _backAnimationController.isAnimating ? backScaleAnimation!.value : _scale;
+  double get scale => _scale;
 
   @override
   void initState() {
@@ -95,55 +87,83 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
 
   @override
   void didUpdateWidget(ExtendedImageSlidePage oldWidget) {
-    if (oldWidget.resetPageDuration != widget.resetPageDuration) {
-      _backAnimationController.stop();
-      _backAnimationController.removeListener(_backAnimation);
-      _backAnimationController.dispose();
-      _backAnimationController = AnimationController(
-        vsync: this,
-        duration: widget.resetPageDuration,
-      );
-      _backAnimationController.addListener(_backAnimation);
-    }
     super.didUpdateWidget(oldWidget);
+    _backAnimationController.duration = widget.resetPageDuration;
   }
 
   /// 滑动驱动目标:每 tick 写入 controller,绘制层监听 controller
   /// 重绘 —— 手势状态在 Widget 树之外,树切换不再中断滑动。
   ImageGestureController? _gestureController;
 
-  /// 回弹动画启动时记录的会话 ID
-  int _backAnimationSessionId = -1;
+  @visibleForTesting
+  ImageGestureController? get debugGestureController => _gestureController;
+
+  void _resetControllerSlideSafely(ImageGestureController controller) {
+    if (controller.slideOffset == Offset.zero && controller.slideScale == 1.0) {
+      return;
+    }
+    try {
+      controller.updateSlide(Offset.zero, 1.0);
+    } catch (_) {
+      // 外部可能已先 dispose 控制器；静默忽略避免解绑/销毁期抛错。
+    }
+  }
+
+  /// 子手势视图更换控制器、关闭滑动退出或销毁时解绑，
+  /// 仅当仍指向同一实例时清空，避免误清已切入的新页面控制器；
+  /// 同时复位该控制器上残留的下滑偏移与缩放，避免控制器被复用重挂时卡在旧位姿。
+  void detachGestureController(ImageGestureController controller) {
+    if (!identical(_gestureController, controller)) return;
+    _gestureController = null;
+    if (_backAnimationController.isAnimating) {
+      _backAnimationController.stop();
+    }
+    _resetControllerSlideSafely(controller);
+    if (_isSliding || _offset != Offset.zero || _scale != 1.0) {
+      _isSliding = false;
+      _offset = Offset.zero;
+      _scale = 1.0;
+      if (mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_isSliding) setState(() {});
+        });
+      }
+    }
+  }
 
   void _backAnimation() {
-    if (mounted) {
-      setState(() {
-        // 仅当回弹动画的会话 ID 与当前一致时才重置 _isSliding，
-        // 避免新滑动会话被旧动画误重置。
-        if (_backAnimationController.isCompleted &&
-            _backAnimationSessionId == _slideSessionId) {
-          _isSliding = false;
-        }
-      });
-    }
+    // 启动时 forward(from: 0) 也会同步通知。每次都写入这一帧的
+    // 插值，图片、背景和接手的新拖动便始终读到相同的位置。
+    final completed = _backAnimationController.isCompleted;
+    setState(() {
+      _offset = _backOffsetAnimation?.value ?? _offset;
+      _scale = _backScaleAnimation?.value ?? _scale;
+      if (completed) _isSliding = false;
+    });
     if (widget.slideType == SlideType.onlyImage) {
       _gestureController?.updateSlide(offset, scale);
     }
     widget.onSlidingPage?.call(this);
+    if (completed) {
+      _gestureController = null;
+    }
   }
 
   @override
   void dispose() {
+    final controller = _gestureController;
+    _gestureController = null;
+    if (controller != null) {
+      _resetControllerSlideSafely(controller);
+    }
     _backAnimationController.removeListener(_backAnimation);
     _backAnimationController.dispose();
     super.dispose();
   }
 
   void slide(Offset value, {ImageGestureController? controller}) {
-    // 如果回弹动画正在播放，打断它并从当前动画位置开始新滑动
+    // 上一帧的位移和缩放已写入，新的拖动直接接手。
     if (_backAnimationController.isAnimating) {
-      _offset = _backOffsetAnimation?.value ?? _offset;
-      _scale = _backScaleAnimation?.value ?? _scale;
       _backAnimationController.stop();
     }
     if (controller != null) {
@@ -167,9 +187,6 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
           pageGestureAxis: widget.slideAxis,
         );
 
-    if (!_isSliding) {
-      _slideSessionId++;
-    }
     _isSliding = true;
     if (widget.slideType == SlideType.onlyImage) {
       _gestureController?.updateSlide(_offset, _scale);
@@ -199,6 +216,9 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
         setState(() {
           _isSliding = false;
         });
+        // 保留 _gestureController 引用以维持路由反向退场过渡视觉，
+        // 待退场动画结束、子视图真正解绑（detachGestureController）或本 State dispose 时
+        // 再安全复位控制器的 slideOffset/slideScale 并清空引用，防止复用控制器时残留旧位姿。
         // 黑底不做瞬时透明:保持松手时的透明度,随路由反向过场
         // (FadeTransition)渐隐 —— 与按钮/返回键关闭同一套视觉。
         Navigator.pop(context);
@@ -210,12 +230,9 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
           _backScaleAnimation = _backAnimationController.drive(
             Tween<double>(begin: _scale, end: 1.0),
           );
-          _offset = Offset.zero;
-          _scale = 1.0;
-          _backAnimationSessionId = _slideSessionId;
-          _backAnimationController.reset();
-          _backAnimationController.forward();
+          _backAnimationController.forward(from: 0);
         } else {
+          _gestureController = null;
           setState(() {
             _isSliding = false;
           });
@@ -232,7 +249,7 @@ class ExtendedImageSlidePageState extends State<ExtendedImageSlidePage>
         defaultSlidePageBackgroundHandler(
           offset: offset,
           pageSize: pageSize,
-          color: Theme.of(context).scaffoldBackgroundColor,
+          color: Theme.of(context).colorScheme.surface,
           pageGestureAxis: widget.slideAxis,
         );
 

@@ -126,6 +126,9 @@ extension FilterMethods on TopicDetailNotifier {
     });
     if (!ref.mounted) return;
     state = result;
+    if (result.hasValue && !_isFilteredMode) {
+      _drainDeferredCreatedPosts();
+    }
   }
 
   /// 使用当前 filter 重新加载数据
@@ -151,11 +154,15 @@ extension FilterMethods on TopicDetailNotifier {
     });
     if (!ref.mounted) return;
     state = result;
+    if (result.hasValue && !_isFilteredMode) {
+      _drainDeferredCreatedPosts();
+    }
   }
 
   /// 过滤模式下根据 stream ID 加载更多帖子
   Future<void> _loadMoreByStreamIds() async {
     if (_isLoadMoreFailed) return; // 失败后需手动重试
+    final revision = _postWindowRevision;
     _isLoadingMore = true;
 
     try {
@@ -180,7 +187,9 @@ extension FilterMethods on TopicDetailNotifier {
 
         final nextIds = stream.sublist(
           lastIndex + 1,
-          (lastIndex + 21).clamp(0, stream.length),
+          (lastIndex + 1 + TopicDetailNotifier.postPageSize).clamp(
+            0, stream.length,
+          ),
         );
 
         if (nextIds.isEmpty) {
@@ -193,38 +202,46 @@ extension FilterMethods on TopicDetailNotifier {
           arg.topicId,
           nextIds,
           // 过滤模式下服务端同样不下发推荐话题,靠这一次翻页补
-          includeSuggested: currentDetail.suggestedTopics.isEmpty,
+          includeSuggested: currentDetail.needsFooterTopics,
         );
+        if (!_isCurrentWindow(revision)) return currentDetail;
 
-        final existingIds = currentPosts.map((p) => p.id).toSet();
+        final latestDetail = state.value ?? currentDetail;
+        final latestPosts = latestDetail.postStream.posts;
+        final latestStream = latestDetail.postStream.stream;
+
+        final existingIds = latestPosts.map((p) => p.id).toSet();
         final newPosts = newPostStream.posts
             .where((p) => !existingIds.contains(p.id))
             .toList();
-        final mergedPosts = [...currentPosts, ...newPosts];
+        final mergedPosts = [...latestPosts, ...newPosts];
         final streamPosition = <int, int>{
-          for (var i = 0; i < stream.length; i++) stream[i]: i,
+          for (var i = 0; i < latestStream.length; i++) latestStream[i]: i,
         };
         mergedPosts.sort(
-          (a, b) => (streamPosition[a.id] ?? stream.length).compareTo(
-            streamPosition[b.id] ?? stream.length,
+          (a, b) => (streamPosition[a.id] ?? latestStream.length).compareTo(
+            streamPosition[b.id] ?? latestStream.length,
           ),
         );
 
-        final newLastId = mergedPosts.last.id;
-        final newLastIndex = stream.indexOf(newLastId);
-        _hasMoreAfter = newLastIndex < stream.length - 1;
+        _updateBoundaryState(mergedPosts, latestStream);
 
-        return _withSuggestedCache(currentDetail.copyWith(
-          postStream: PostStream(posts: mergedPosts, stream: stream, gaps: currentDetail.postStream.gaps),
+        return _withSuggestedCache(latestDetail.copyWith(
+          postStream: PostStream(
+            posts: mergedPosts,
+            stream: latestStream,
+            gaps: latestDetail.postStream.gaps,
+          ),
           suggestedTopics: newPostStream.suggestedTopics.isNotEmpty
               ? newPostStream.suggestedTopics
               : null,
           relatedTopics: newPostStream.relatedTopics.isNotEmpty
               ? newPostStream.relatedTopics
               : null,
+          relatedMessages: newPostStream.relatedMessages,
         ));
       });
-      if (!ref.mounted) return;
+      if (!_isCurrentWindow(revision)) return;
       if (result.hasError) {
         // 未发射过 AsyncLoading,state 仍是原 AsyncData,无需恢复
         _isLoadMoreFailed = true;
@@ -232,13 +249,14 @@ extension FilterMethods on TopicDetailNotifier {
         state = result;
       }
     } finally {
-      _isLoadingMore = false;
+      if (_isCurrentWindow(revision)) _isLoadingMore = false;
     }
   }
 
   /// 过滤模式下根据 stream ID 加载更早的帖子
   Future<void> _loadPreviousByStreamIds() async {
     if (_isLoadPreviousFailed) return; // 失败后需手动重试
+    final revision = _postWindowRevision;
     _isLoadingPrevious = true;
 
     try {
@@ -261,7 +279,9 @@ extension FilterMethods on TopicDetailNotifier {
           return currentDetail;
         }
 
-        final start = (firstIndex - 20).clamp(0, firstIndex);
+        final start = (firstIndex - TopicDetailNotifier.postPageSize).clamp(
+          0, firstIndex,
+        );
         final prevIds = stream.sublist(start, firstIndex);
 
         if (prevIds.isEmpty) {
@@ -271,34 +291,37 @@ extension FilterMethods on TopicDetailNotifier {
 
         final service = ref.read(discourseServiceProvider);
         final newPostStream = await service.getPosts(arg.topicId, prevIds);
+        if (!_isCurrentWindow(revision)) return currentDetail;
 
-        final existingIds = currentPosts.map((p) => p.id).toSet();
+        final latestDetail = state.value ?? currentDetail;
+        final latestPosts = latestDetail.postStream.posts;
+        final latestStream = latestDetail.postStream.stream;
+
+        final existingIds = latestPosts.map((p) => p.id).toSet();
         final newPosts = newPostStream.posts
             .where((p) => !existingIds.contains(p.id))
             .toList();
-        final mergedPosts = [...currentPosts, ...newPosts];
+        final mergedPosts = [...latestPosts, ...newPosts];
         final streamPosition = <int, int>{
-          for (var i = 0; i < stream.length; i++) stream[i]: i,
+          for (var i = 0; i < latestStream.length; i++) latestStream[i]: i,
         };
         mergedPosts.sort(
-          (a, b) => (streamPosition[a.id] ?? stream.length).compareTo(
-            streamPosition[b.id] ?? stream.length,
+          (a, b) => (streamPosition[a.id] ?? latestStream.length).compareTo(
+            streamPosition[b.id] ?? latestStream.length,
           ),
         );
 
-        final newFirstId = mergedPosts.first.id;
-        final newFirstIndex = stream.indexOf(newFirstId);
-        _hasMoreBefore = newFirstIndex > 0;
+        _updateBoundaryState(mergedPosts, latestStream);
 
-        return currentDetail.copyWith(
+        return latestDetail.copyWith(
           postStream: PostStream(
             posts: mergedPosts,
-            stream: stream,
-            gaps: currentDetail.postStream.gaps,
+            stream: latestStream,
+            gaps: latestDetail.postStream.gaps,
           ),
         );
       });
-      if (!ref.mounted) return;
+      if (!_isCurrentWindow(revision)) return;
       if (result.hasError) {
         // 未发射过 AsyncLoading,state 仍是原 AsyncData,无需恢复
         _isLoadPreviousFailed = true;
@@ -306,7 +329,7 @@ extension FilterMethods on TopicDetailNotifier {
         state = result;
       }
     } finally {
-      _isLoadingPrevious = false;
+      if (_isCurrentWindow(revision)) _isLoadingPrevious = false;
     }
   }
 }

@@ -5,274 +5,364 @@ import WebKit
 import workmanager_apple
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  // 窗口由 UIScene 持有，不能再从 AppDelegate.window 获取界面。
+  private weak var flutterViewController: FlutterViewController?
+
+  override func application(
+    _ application: UIApplication, open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if PluginFileHandler.shared.open(url) { return true }
+    return super.application(application, open: url, options: options)
+  }
+
+  override func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                   options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+    if options.userActivities.contains(where: { $0.activityType == MiniAppScenes.kind }) {
+      let cfg = UISceneConfiguration(name: "MiniApp", sessionRole: session.role)
+      cfg.delegateClass = MiniAppSceneDelegate.self
+      cfg.storyboard = nil
+      return cfg
+    }
+    return UISceneConfiguration(name: "flutter", sessionRole: session.role)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didDiscardSceneSessions sceneSessions: Set<UISceneSession>
+  ) {
+    // FlutterAppDelegate 父类未实现该 selector，绝不调用 super。
+    MiniAppScenes.shared.didDiscardSceneSessions(sceneSessions)
+  }
+
+  func connectFlutterViewController(_ controller: FlutterViewController) {
+    flutterViewController = controller
+    MiniAppScenes.shared.presenter = { [weak self] in self?.flutterViewController }
+    PublicFileHandler.shared.attach(viewController: controller)
+    LivePhotoHandler.shared.attach(viewController: controller)
+  }
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
-
     // 注册 iOS 后台任务 handler（必须在 didFinishLaunchingWithOptions 返回前调用）
-    WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.fdcflare.notificationPoll", frequency: nil)
-
-    // 注册 cookie 同步 channel，用于将 cookie 写入 HTTPCookieStorage.shared
-    // WKWebView 的 sharedCookiesEnabled 在创建时从 HTTPCookieStorage.shared 读取 cookie
-    if let controller = window?.rootViewController as? FlutterViewController {
-      // 媒体转码通道(音视频压缩到 4MB:AVAssetWriter 硬编,零依赖)
-      MediaTranscodeHandler.shared.register(
-        messenger: controller.binaryMessenger
-      )
-      // 文件导出通道(UIDocumentPicker「另存为」,直接交文件 URL 给系统拷贝,
-      // 不必像 file_picker 那样把整份文件读成 bytes 过 Dart)
-      PublicFileHandler.shared.register(
-        messenger: controller.binaryMessenger,
-        viewController: controller
-      )
-      // 注册代理 CA 证书 channel（原生层 SSL challenge 拦截）
-      let proxyCertChannel = FlutterMethodChannel(
-        name: "com.fluxdo/proxy_cert",
-        binaryMessenger: controller.binaryMessenger
-      )
-      proxyCertChannel.setMethodCallHandler { (call, result) in
-        switch call.method {
-        case "setCaCertPem":
-          guard let pem = call.arguments as? String else {
-            result(false)
-            return
-          }
-          DohProxyCertHandler.shared.setCaCertPem(pem)
-          result(true)
-        case "clear":
-          DohProxyCertHandler.shared.clearCaCert()
-          result(true)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // 注册描述文件安装 channel
-      let profileChannel = FlutterMethodChannel(
-        name: "com.fluxdo/profile_install",
-        binaryMessenger: controller.binaryMessenger
-      )
-      profileChannel.setMethodCallHandler { [weak self] (call, result) in
-        switch call.method {
-        case "installProfile":
-          guard let mobileconfig = call.arguments as? String else {
-            result(FlutterError(code: "INVALID_ARGS", message: "Expected mobileconfig string", details: nil))
-            return
-          }
-          self?.serveMobileconfigViaSafari(mobileconfig) { success in
-            result(success)
-          }
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // 注册浏览器 channel（应用链接解析与启动）
-      let browserChannel = FlutterMethodChannel(
-        name: "com.fdcflare.client/browser",
-        binaryMessenger: controller.binaryMessenger
-      )
-      browserChannel.setMethodCallHandler { (call, result) in
-        switch call.method {
-        case "resolveAppLink":
-          // iOS 无法获取目标应用的名称和图标
-          result(["canResolve": false, "appName": nil, "packageName": nil, "appIcon": nil])
-
-        case "launchAppLink":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let url = URL(string: urlString) else {
-            result(false)
-            return
-          }
-          UIApplication.shared.open(url, options: [:]) { success in
-            result(success)
-          }
-
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      let appIconChannel = FlutterMethodChannel(
-        name: "com.fdcflare.client/app_icon",
-        binaryMessenger: controller.binaryMessenger
-      )
-      appIconChannel.setMethodCallHandler { (call, result) in
-        switch call.method {
-        case "supportsAlternateIcons":
-          if #available(iOS 10.3, *) {
-            result(UIApplication.shared.supportsAlternateIcons)
-          } else {
-            result(false)
-          }
-
-        case "getAlternateIconName":
-          if #available(iOS 10.3, *) {
-            result(UIApplication.shared.alternateIconName)
-          } else {
-            result(nil)
-          }
-
-        case "setAlternateIcon":
-          guard #available(iOS 10.3, *) else {
-            result(FlutterError(code: "UNAVAILABLE", message: "Alternate icons require iOS 10.3+", details: nil))
-            return
-          }
-
-          let args = call.arguments as? [String: Any]
-          let iconName = args?["iconName"] as? String
-          self.setAlternateIcon(iconName, result: result)
-
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      let channel = FlutterMethodChannel(
-        name: "com.fluxdo/cookie_storage",
-        binaryMessenger: controller.binaryMessenger
-      )
-      channel.setMethodCallHandler { [weak self] (call, result) in
-        switch call.method {
-        case "setCookies":
-          guard let args = call.arguments as? [[String: Any?]] else {
-            result(FlutterError(code: "INVALID_ARGS", message: "Expected list of cookie maps", details: nil))
-            return
-          }
-          self?.setCookiesToSharedStorage(args)
-          result(true)
-        case "clearCookies":
-          let url = (call.arguments as? String) ?? ""
-          self?.clearCookiesFromSharedStorage(url: url)
-          result(true)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-
-      // Raw Set-Cookie 写入通道
-      // 用 HTTPCookie.cookies(withResponseHeaderFields:for:) 从原始头构造 cookie
-      // 保留 host-only 等完整语义
-      let rawCookieChannel = FlutterMethodChannel(
-        name: "com.fluxdo/raw_cookie",
-        binaryMessenger: controller.binaryMessenger
-      )
-
-      // Cookie store 变化观察通道 (Phase B)
-      // 注册 WKHTTPCookieStoreObserver, WV 网络层等外部修改 cookie 时
-      // 通知 Dart 端 sweep。internalWriteCount > 0 时 observer 忽略,
-      // 避免我们自己 setCookie/delete 导致 sweep 循环。
-      let cookieObserverChannel = FlutterMethodChannel(
-        name: "com.fluxdo/cookie_observer",
-        binaryMessenger: controller.binaryMessenger
-      )
-      CookieStoreObserverHandler.shared.attach(channel: cookieObserverChannel)
-
-      rawCookieChannel.setMethodCallHandler { (call, result) in
-        switch call.method {
-        case "setRawCookie":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let rawSetCookie = args["rawSetCookie"] as? String,
-                let url = URL(string: urlString) else {
-            result(false)
-            return
-          }
-          let headers = ["Set-Cookie": rawSetCookie]
-          let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
-          guard let cookie = cookies.first else {
-            result(false)
-            return
-          }
-          let writeSharedStorage = args["writeSharedStorage"] as? Bool ?? true
-          CookieStoreObserverHandler.shared.beginInternalWrite()
-          let storage = HTTPCookieStorage.shared
-          if writeSharedStorage {
-            // 同时写入 HTTPCookieStorage.shared，配合 sharedCookiesEnabled
-            // 确保 WKWebView 在创建时即可从 shared storage 读取到 cookie。
-            storage.setCookie(cookie)
-          } else {
-            AppDelegate.deleteSharedCookieIOS(storage: storage, url: url, cookie: cookie)
-          }
-          let store = WKWebsiteDataStore.default().httpCookieStore
-          store.setCookie(cookie) {
-            CookieStoreObserverHandler.shared.endInternalWrite()
-            result(true)
-          }
-
-        // v0.4.0 Cookie 引擎新增原语
-        // 设计依据: docs/cookie-sync-design-v0.4.0.md §5.4
-
-        case "nukeAllVariants":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let name = args["name"] as? String,
-                let pathCandidates = args["pathCandidates"] as? [String],
-                let url = URL(string: urlString) else {
-            result(0)
-            return
-          }
-          let rawDomainCandidates = args["domainCandidates"] as? [Any] ?? []
-          let domainCandidates: [String?] = rawDomainCandidates.map {
-            $0 is NSNull ? nil : ($0 as? String)
-          }
-          AppDelegate.nukeAllVariantsIOS(
-            url: url,
-            name: name,
-            domainCandidates: domainCandidates,
-            pathCandidates: pathCandidates,
-            result: result
-          )
-
-        case "deleteExactCookie":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let name = args["name"] as? String,
-                let path = args["path"] as? String,
-                let url = URL(string: urlString) else {
-            result(false)
-            return
-          }
-          let domain = args["domain"] as? String
-          AppDelegate.deleteExactCookieIOS(
-            url: url,
-            name: name,
-            domain: domain,
-            path: path,
-            result: result
-          )
-
-        case "getAllCookieInfos":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let url = URL(string: urlString) else {
-            result([])
-            return
-          }
-          AppDelegate.getAllCookieInfosIOS(url: url, result: result)
-
-        case "countCookiesByName":
-          guard let args = call.arguments as? [String: Any],
-                let urlString = args["url"] as? String,
-                let name = args["name"] as? String,
-                let url = URL(string: urlString) else {
-            result(0)
-            return
-          }
-          AppDelegate.countCookiesByNameIOS(url: url, name: name, result: result)
-
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
+    WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.fdcflare.notificationPoll")
+    WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.fdcflare.pluginRefresh", earliestBeginInSeconds: 900)
+    WorkmanagerPlugin.setPluginRegistrantCallback { registry in
+      GeneratedPluginRegistrant.register(with: registry)
     }
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FluxdoPluginFileHandler") {
+      PluginFileHandler.shared.register(registrar: registrar)
+    } else {
+      PluginFileHandler.shared.register(messenger: engineBridge.applicationRegistrar.messenger())
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FluxdoLivePhotoHandler") {
+      LivePhotoHandler.shared.register(registrar: registrar)
+    } else {
+      LivePhotoHandler.shared.register(messenger: engineBridge.applicationRegistrar.messenger())
+    }
+    registerNativeChannels(messenger: engineBridge.applicationRegistrar.messenger())
+  }
+
+  private func registerNativeChannels(messenger: FlutterBinaryMessenger) {
+    let systemInfoChannel = FlutterMethodChannel(
+      name: "com.fluxdo/system_info", binaryMessenger: messenger
+    )
+    systemInfoChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "getSafariVersion": result(BrowserIdentity.safariVersion())
+      case "getBrowserIdentity": result(BrowserIdentity.diagnostics())
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
+
+    MiniAppScenes.shared.attach(messenger)
+    PublicFileHandler.shared.register(messenger: messenger)
+    // 媒体转码通道(音视频压缩到 4MB:AVAssetWriter 硬编,零依赖)
+    MediaTranscodeHandler.shared.register(
+      messenger: messenger
+    )
+    // Apple Vision 原生 OCR 通道（神经网络引擎加速，免模型下载）
+    VisionOcrHandler.shared.register(
+      messenger: messenger
+    )
+    // 注册代理 CA 证书 channel（原生层 SSL challenge 拦截）
+    let proxyCertChannel = FlutterMethodChannel(
+      name: "com.fluxdo/proxy_cert",
+      binaryMessenger: messenger
+    )
+    proxyCertChannel.setMethodCallHandler { (call, result) in
+      switch call.method {
+      case "setCaCertPem":
+        guard let pem = call.arguments as? String else {
+          result(false)
+          return
+        }
+        DohProxyCertHandler.shared.setCaCertPem(pem)
+        result(true)
+      case "clear":
+        DohProxyCertHandler.shared.clearCaCert()
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // 注册描述文件安装 channel
+    let profileChannel = FlutterMethodChannel(
+      name: "com.fluxdo/profile_install",
+      binaryMessenger: messenger
+    )
+    profileChannel.setMethodCallHandler { [weak self] (call, result) in
+      switch call.method {
+      case "installProfile":
+        guard let mobileconfig = call.arguments as? String else {
+          result(FlutterError(code: "INVALID_ARGS", message: "Expected mobileconfig string", details: nil))
+          return
+        }
+        self?.serveMobileconfigViaSafari(mobileconfig) { success in
+          result(success)
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // 注册浏览器 channel（应用链接解析与启动）
+    let browserChannel = FlutterMethodChannel(
+      name: "com.fdcflare.client/browser",
+      binaryMessenger: messenger
+    )
+    browserChannel.setMethodCallHandler { (call, result) in
+      switch call.method {
+      case "openNotificationSettings":
+        let target: String
+        if #available(iOS 16.0, *) {
+          target = UIApplication.openNotificationSettingsURLString
+        } else {
+          target = UIApplication.openSettingsURLString
+        }
+        guard let url = URL(string: target) else { result(false); return }
+        UIApplication.shared.open(url, options: [:]) { success in result(success) }
+      case "resolveAppLink":
+        // iOS 无法获取目标应用的名称和图标
+        result(["canResolve": false, "appName": nil, "packageName": nil, "appIcon": nil])
+
+      case "launchAppLink":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let url = URL(string: urlString) else {
+          result(false)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { success in
+          result(success)
+        }
+
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let appIconChannel = FlutterMethodChannel(
+      name: "com.fdcflare.client/app_icon",
+      binaryMessenger: messenger
+    )
+    appIconChannel.setMethodCallHandler { (call, result) in
+      switch call.method {
+      case "supportsAlternateIcons":
+        if #available(iOS 10.3, *) {
+          result(UIApplication.shared.supportsAlternateIcons)
+        } else {
+          result(false)
+        }
+
+      case "getAlternateIconName":
+        if #available(iOS 10.3, *) {
+          result(UIApplication.shared.alternateIconName)
+        } else {
+          result(nil)
+        }
+
+      case "setAlternateIcon":
+        guard #available(iOS 10.3, *) else {
+          result(FlutterError(code: "UNAVAILABLE", message: "Alternate icons require iOS 10.3+", details: nil))
+          return
+        }
+
+        let args = call.arguments as? [String: Any]
+        let iconName = args?["iconName"] as? String
+        self.setAlternateIcon(iconName, result: result)
+
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let channel = FlutterMethodChannel(
+      name: "com.fluxdo/cookie_storage",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { [weak self] (call, result) in
+      switch call.method {
+      case "setCookies":
+        guard let args = call.arguments as? [[String: Any?]] else {
+          result(FlutterError(code: "INVALID_ARGS", message: "Expected list of cookie maps", details: nil))
+          return
+        }
+        self?.setCookiesToSharedStorage(args)
+        result(true)
+      case "clearCookies":
+        let url = (call.arguments as? String) ?? ""
+        self?.clearCookiesFromSharedStorage(url: url)
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+
+    // Raw Set-Cookie 写入通道
+    // 用 HTTPCookie.cookies(withResponseHeaderFields:for:) 从原始头构造 cookie
+    // 保留 host-only 等完整语义
+    let rawCookieChannel = FlutterMethodChannel(
+      name: "com.fluxdo/raw_cookie",
+      binaryMessenger: messenger
+    )
+
+    // Cookie store 变化观察通道 (Phase B)
+    // 注册 WKHTTPCookieStoreObserver, WV 网络层等外部修改 cookie 时
+    // 通知 Dart 端 sweep。internalWriteCount > 0 时 observer 忽略,
+    // 避免我们自己 setCookie/delete 导致 sweep 循环。
+    let cookieObserverChannel = FlutterMethodChannel(
+      name: "com.fluxdo/cookie_observer",
+      binaryMessenger: messenger
+    )
+    CookieStoreObserverHandler.shared.attach(channel: cookieObserverChannel)
+
+    rawCookieChannel.setMethodCallHandler { (call, result) in
+      switch call.method {
+      case "setRawCookie":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let rawSetCookie = args["rawSetCookie"] as? String,
+              let url = URL(string: urlString) else {
+          result(false)
+          return
+        }
+        let headers = ["Set-Cookie": rawSetCookie]
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        guard let cookie = cookies.first else {
+          result(false)
+          return
+        }
+        let writeSharedStorage = args["writeSharedStorage"] as? Bool ?? true
+        CookieStoreObserverHandler.shared.beginInternalWrite()
+        let storage = HTTPCookieStorage.shared
+        if writeSharedStorage {
+          // 同时写入 HTTPCookieStorage.shared，配合 sharedCookiesEnabled
+          // 确保 WKWebView 在创建时即可从 shared storage 读取到 cookie。
+          storage.setCookie(cookie)
+        } else {
+          AppDelegate.deleteSharedCookieIOS(storage: storage, url: url, cookie: cookie)
+        }
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.setCookie(cookie) {
+          CookieStoreObserverHandler.shared.endInternalWrite()
+          result(true)
+        }
+
+      // v0.4.0 Cookie 引擎新增原语
+      // 设计依据: docs/cookie-sync-design-v0.4.0.md §5.4
+
+      case "clearSharedAuthCookieCopies":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let url = URL(string: urlString),
+              let names = args["names"] as? [String] else {
+          result(FlutterError(code: "invalid_arguments", message: "Missing cookie scope", details: nil))
+          return
+        }
+        let authNames = Set(names).intersection(["_t", "_forum_session"])
+        let host = (url.host ?? "").lowercased()
+        let storage = HTTPCookieStorage.shared
+        for cookie in storage.cookies ?? [] where authNames.contains(cookie.name) {
+          let domain = (cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain).lowercased()
+          if host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain)) {
+            storage.deleteCookie(cookie)
+          }
+        }
+        result(nil)
+
+      case "nukeAllVariants":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let name = args["name"] as? String,
+              let pathCandidates = args["pathCandidates"] as? [String],
+              let url = URL(string: urlString) else {
+          result(0)
+          return
+        }
+        let rawDomainCandidates = args["domainCandidates"] as? [Any] ?? []
+        let domainCandidates: [String?] = rawDomainCandidates.map {
+          $0 is NSNull ? nil : ($0 as? String)
+        }
+        AppDelegate.nukeAllVariantsIOS(
+          url: url,
+          name: name,
+          domainCandidates: domainCandidates,
+          pathCandidates: pathCandidates,
+          result: result
+        )
+
+      case "deleteExactCookie":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let name = args["name"] as? String,
+              let path = args["path"] as? String,
+              let url = URL(string: urlString) else {
+          result(false)
+          return
+        }
+        let domain = args["domain"] as? String
+        AppDelegate.deleteExactCookieIOS(
+          url: url,
+          name: name,
+          domain: domain,
+          path: path,
+          result: result
+        )
+
+      case "getAllCookieInfos":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let url = URL(string: urlString) else {
+          result([])
+          return
+        }
+        AppDelegate.getAllCookieInfosIOS(url: url, result: result)
+
+      case "countCookiesByName":
+        guard let args = call.arguments as? [String: Any],
+              let urlString = args["url"] as? String,
+              let name = args["name"] as? String,
+              let url = URL(string: urlString) else {
+          result(0)
+          return
+        }
+        AppDelegate.countCookiesByNameIOS(url: url, name: name, result: result)
+
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 
   private func isRequestedIconApplied(_ iconName: String?) -> Bool {
@@ -498,7 +588,7 @@ import workmanager_apple
         let cookieDomain = (cookie.domain.hasPrefix(".")
           ? String(cookie.domain.dropFirst())
           : cookie.domain).lowercased()
-        return host == cookieDomain || host.hasSuffix("." + cookieDomain)
+        return host == cookieDomain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + cookieDomain))
       }
 
       CookieStoreObserverHandler.shared.beginInternalWrite()
@@ -523,7 +613,7 @@ import workmanager_apple
           let cookieDomain = (cookie.domain.hasPrefix(".")
             ? String(cookie.domain.dropFirst())
             : cookie.domain).lowercased()
-          if host == cookieDomain || host.hasSuffix("." + cookieDomain) {
+          if host == cookieDomain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + cookieDomain)) {
             storage.deleteCookie(cookie)
           }
         }
@@ -595,7 +685,7 @@ import workmanager_apple
         let cookieDomain = (cookie.domain.hasPrefix(".")
           ? String(cookie.domain.dropFirst())
           : cookie.domain).lowercased()
-        return host == cookieDomain || host.hasSuffix("." + cookieDomain)
+        return host == cookieDomain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + cookieDomain))
       }
 
       let infos: [[String: Any?]] = applicable.map { cookie in
@@ -628,7 +718,7 @@ import workmanager_apple
         let cookieDomain = (cookie.domain.hasPrefix(".")
           ? String(cookie.domain.dropFirst())
           : cookie.domain).lowercased()
-        return host == cookieDomain || host.hasSuffix("." + cookieDomain)
+        return host == cookieDomain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + cookieDomain))
       }.count
 
       DispatchQueue.main.async {
@@ -686,7 +776,7 @@ import workmanager_apple
       // 使用 SFSafariViewController 在应用内打开，保持前台运行
       let url = URL(string: "http://127.0.0.1:\(port)/ca.mobileconfig")!
       DispatchQueue.main.async {
-        guard let rootVC = self.window?.rootViewController else {
+        guard let rootVC = self.flutterViewController else {
           completion(false)
           return
         }
@@ -742,9 +832,33 @@ import workmanager_apple
       // 如果超时未提供文件，关闭 SFSafariViewController
       if !served {
         DispatchQueue.main.async {
-          self.window?.rootViewController?.presentedViewController?.dismiss(animated: true)
+          self.flutterViewController?.presentedViewController?.dismiss(animated: true)
         }
       }
+    }
+  }
+}
+
+// 场景连接后再绑定依赖界面的通道，其余生命周期交给 Flutter 转发给插件。
+// 与 AppDelegate 放在同一编译文件中，无需修改 Xcode 工程文件引用。
+class SceneDelegate: FlutterSceneDelegate {
+  override func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+    let remaining = contexts.filter { !PluginFileHandler.shared.open($0.url) }
+    if !remaining.isEmpty { super.scene(scene, openURLContexts: remaining) }
+  }
+
+  override func scene(
+    _ scene: UIScene,
+    willConnectTo session: UISceneSession,
+    options connectionOptions: UIScene.ConnectionOptions
+  ) {
+    for context in connectionOptions.urlContexts {
+      PluginFileHandler.shared.open(context.url)
+    }
+    super.scene(scene, willConnectTo: session, options: connectionOptions)
+    if let controller = window?.rootViewController as? FlutterViewController,
+       let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+      appDelegate.connectFlutterViewController(controller)
     }
   }
 }
@@ -798,5 +912,722 @@ class CookieStoreObserverHandler: NSObject, WKHTTPCookieStoreObserver {
     DispatchQueue.main.async { [weak self] in
       self?.channel?.invokeMethod("onCookiesChanged", arguments: nil)
     }
+  }
+}
+/// iPad 使用独立场景，iPhone 使用独立 Flutter 控制器；两者共享完整客户端运行页。
+private final class MiniAppScenes {
+  static let shared = MiniAppScenes()
+  static let kind = "com.fluxdo.miniapp"
+
+  struct Entry {
+    let appId: String
+    let url: URL
+    let name: String
+    let key: String
+  }
+
+  struct SessionRecord {
+    let appId: String
+    let key: String
+    let session: UISceneSession
+  }
+
+  private struct PendingActivation {
+    let appId: String
+    let key: String
+    let requestId: String
+    /// 若本次是对已存在会话的再次激活，保留原 entry 以便激活被系统拒绝时无损恢复原窗口状态。
+    let previousEntry: Entry?
+    var replies: [FlutterResult]
+  }
+
+  var entries: [String: Entry] = [:]
+  private var sessionsByPersistentId: [String: SessionRecord] = [:]
+  private var sessionIdByAppId: [String: String] = [:]
+  var hosts: [String: MiniAppFlutterHost] = [:]
+  var channel: FlutterMethodChannel?
+  var presenter: (() -> FlutterViewController?)?
+  private let engines = FlutterEngineGroup(name: "mini-app-windows", project: nil)
+  private var pendingByAppId: [String: PendingActivation] = [:]
+  private var dartReady = false
+  private var pendingClosedKeys: [String] = []
+
+  func sessionRecord(forPersistentId persistentId: String) -> SessionRecord? {
+    sessionsByPersistentId[persistentId]
+  }
+
+  func registerSession(_ session: UISceneSession, appId: String, key: String) {
+    let pid = session.persistentIdentifier
+    if let oldPid = sessionIdByAppId[appId], oldPid != pid {
+      sessionsByPersistentId.removeValue(forKey: oldPid)
+    }
+    sessionsByPersistentId[pid] = SessionRecord(appId: appId, key: key, session: session)
+    sessionIdByAppId[appId] = pid
+  }
+
+  func makeHost(
+    _ id: String,
+    expectedKey: String,
+    isSceneHosted: Bool,
+    close: @escaping () -> Void
+  ) -> MiniAppFlutterHost? {
+    guard let entry = entries[id], entry.key == expectedKey else { return nil }
+    let engine = engines.makeEngine(
+      withEntrypoint: "miniAppWindowMain",
+      libraryURI: "package:fluxdo/modules/mini_apps/mini_app_window_app.dart"
+    )
+    GeneratedPluginRegistrant.register(with: engine)
+    let host = MiniAppFlutterHost(
+      engine: engine,
+      id: id,
+      entry: entry,
+      isSceneHosted: isSceneHosted,
+      close: close
+    )
+    hosts[id] = host
+    return host
+  }
+
+  func attach(_ messenger: FlutterBinaryMessenger) {
+    channel?.setMethodCallHandler(nil)
+    dartReady = false
+    let bridge = FlutterMethodChannel(name: "com.fluxdo/mini_app_windows", binaryMessenger: messenger)
+    channel = bridge
+    bridge.setMethodCallHandler { [weak self] call, reply in
+      guard let self = self else { reply(false); return }
+      switch call.method {
+      case "getLaunch":
+        reply(nil)
+      case "ready":
+        self.dartReady = true
+        reply(Array(self.pendingClosedKeys))
+      case "ackClosedKeys":
+        if let keys = call.arguments as? [String], !keys.isEmpty {
+          let acked = Set(keys)
+          self.pendingClosedKeys.removeAll { acked.contains($0) }
+        }
+        reply(nil)
+      case "invalidate":
+        self.invalidateAll()
+        reply(nil)
+      case "open":
+        self.handleOpen(arguments: call.arguments, reply: reply)
+      default:
+        reply(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func invalidateAll() {
+    entries.removeAll()
+    let pendingList = Array(pendingByAppId.values)
+    pendingByAppId.removeAll()
+    for pending in pendingList {
+      pending.replies.forEach { $0(false) }
+    }
+    let currentHosts = Array(hosts.values)
+    hosts.removeAll()
+    let openIds = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+    let sessionsToDestroy = sessionsByPersistentId.values
+      .filter { openIds.contains($0.session.persistentIdentifier) }
+      .map(\.session)
+    sessionsByPersistentId.removeAll()
+    sessionIdByAppId.removeAll()
+    for host in currentHosts {
+      host.revoke()
+    }
+    for session in sessionsToDestroy {
+      UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+    }
+  }
+
+  private func handleOpen(arguments: Any?, reply: @escaping FlutterResult) {
+    guard let args = arguments as? [String: Any],
+          let id = args["id"] as? String,
+          let key = args["key"] as? String, !key.isEmpty,
+          UUID(uuidString: id) != nil,
+          let raw = args["url"] as? String, let url = URL(string: raw),
+          url.scheme == "https", url.host == "idcflare.com", url.user == nil, url.password == nil,
+          url.port == nil, url.path == "/apps/" + id else {
+      reply(FlutterError(code: "INVALID_ENTRY", message: nil, details: nil))
+      return
+    }
+    let name = args["name"] as? String ?? "FluxIDC"
+
+    // 不静默丢弃仍需通知 Dart 的失效 session 映射。
+    pruneMissingSessions(preservingAppId: id, preservingKey: key)
+
+    var preservedExistingEntry: Entry?
+    if let oldEntry = entries[id] {
+      if oldEntry.key != key {
+        finalizeClose(
+          appId: id,
+          expectedKey: oldEntry.key,
+          requestDestruction: true
+        )
+      } else {
+        preservedExistingEntry = oldEntry
+      }
+    }
+    entries[id] = Entry(appId: id, url: url, name: name, key: key)
+
+    if UIApplication.shared.supportsMultipleScenes {
+      if let existingPending = pendingByAppId[id] {
+        if existingPending.key == key {
+          pendingByAppId[id]?.replies.append(reply)
+          return
+        }
+        resolvePending(appId: id, result: false, closing: true)
+      }
+      let requestId = UUID().uuidString
+      pendingByAppId[id] = PendingActivation(
+        appId: id,
+        key: key,
+        requestId: requestId,
+        previousEntry: preservedExistingEntry,
+        replies: [reply]
+      )
+      let activity = NSUserActivity(activityType: Self.kind)
+      activity.userInfo = [
+        "id": id,
+        "key": key,
+        "requestId": requestId,
+      ]
+      let reusableSession = activeSession(forAppId: id, key: key)
+      UIApplication.shared.requestSceneSessionActivation(
+        reusableSession,
+        userActivity: activity,
+        options: nil
+      ) { [weak self] _ in
+        DispatchQueue.main.async {
+          self?.handleActivationError(appId: id, key: key, requestId: requestId)
+        }
+      }
+    } else {
+      presentModal(appId: id, expectedKey: key, expectedRequestId: nil) { [weak self] ok in
+        if (ok as? Bool) != true, let self, self.entries[id]?.key == key {
+          if let previous = preservedExistingEntry {
+            self.entries[id] = previous
+          } else if self.hosts[id] == nil {
+            self.entries.removeValue(forKey: id)
+          }
+        }
+        reply(ok)
+      }
+    }
+  }
+
+  private func activeSession(forAppId appId: String, key: String) -> UISceneSession? {
+    guard let pid = sessionIdByAppId[appId],
+          let record = sessionsByPersistentId[pid],
+          record.key == key,
+          UIApplication.shared.openSessions.contains(where: { $0.persistentIdentifier == pid }) else {
+      return nil
+    }
+    return record.session
+  }
+
+  private func pruneMissingSessions(preservingAppId: String, preservingKey: String) {
+    let openIds = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+    let staleIds = sessionsByPersistentId.keys.filter { !openIds.contains($0) }
+    for pid in staleIds {
+      guard let record = sessionsByPersistentId[pid] else { continue }
+      if record.appId == preservingAppId && record.key == preservingKey {
+        // 本次 open 正要重新激活同一会话，仅清理失效的旧 session 映射与场景 host，不误发 closed。
+        sessionsByPersistentId.removeValue(forKey: pid)
+        if sessionIdByAppId[record.appId] == pid {
+          sessionIdByAppId.removeValue(forKey: record.appId)
+        }
+        if let existingHost = hosts[record.appId],
+           existingHost.entryKey == record.key,
+           existingHost.isSceneHosted {
+          hosts.removeValue(forKey: record.appId)
+        }
+        continue
+      }
+      finalizeClose(
+        appId: record.appId,
+        expectedKey: record.key,
+        expectedSessionId: pid,
+        requestDestruction: false
+      )
+    }
+  }
+
+  private func handleActivationError(appId: String, key: String, requestId: String) {
+    guard let pending = pendingByAppId[appId],
+          pending.key == key,
+          pending.requestId == requestId,
+          entries[appId]?.key == key else {
+      return
+    }
+    // 已有独立场景 host 或已绑定到活跃场景时，绝不把该 controller 拿去模态重复展示，
+    // 由公共 resolvePending 统一回滚 previousEntry 并保持原窗口会话完好存活。
+    if let existingHost = hosts[appId], existingHost.entryKey == key, existingHost.isSceneHosted {
+      resolvePending(appId: appId, result: false, expectedKey: key, expectedRequestId: requestId)
+      return
+    }
+    if activeSession(forAppId: appId, key: key) != nil {
+      resolvePending(appId: appId, result: false, expectedKey: key, expectedRequestId: requestId)
+      return
+    }
+    // 系统拒绝新建场景时回退展示完整模态 Flutter 控制器。
+    presentModal(appId: appId, expectedKey: key, expectedRequestId: requestId) { [weak self] ok in
+      self?.resolvePending(appId: appId, result: ok, expectedKey: key, expectedRequestId: requestId)
+    }
+  }
+
+  private func presentModal(
+    appId: String,
+    expectedKey: String,
+    expectedRequestId: String?,
+    completion: @escaping FlutterResult
+  ) {
+    guard entries[appId]?.key == expectedKey else { completion(false); return }
+    if let expectedRequestId {
+      guard let pending = pendingByAppId[appId],
+            pending.key == expectedKey,
+            pending.requestId == expectedRequestId else {
+        completion(false)
+        return
+      }
+    }
+    guard let presenter = presenter?() else { completion(false); return }
+    if let host = hosts[appId] {
+      if host.isSceneHosted {
+        // 已有独立场景控制器，不得拿去模态重复展示。
+        completion(false)
+        return
+      }
+      if host.entryKey == expectedKey {
+        host.activate()
+        if host.controller.presentingViewController == nil {
+          presenter.present(host.controller, animated: true) { completion(true) }
+        } else {
+          completion(true)
+        }
+        return
+      }
+      finalizeClose(
+        appId: appId,
+        expectedKey: host.entryKey,
+        expectedHost: host,
+        requestDestruction: false
+      )
+    }
+    weak var createdHost: MiniAppFlutterHost?
+    guard let host = makeHost(appId, expectedKey: expectedKey, isSceneHosted: false, close: { [weak self] in
+      self?.finalizeClose(
+        appId: appId,
+        expectedKey: expectedKey,
+        expectedHost: createdHost,
+        requestDestruction: false
+      )
+    }) else {
+      completion(false)
+      return
+    }
+    createdHost = host
+    host.controller.modalPresentationStyle = .fullScreen
+    presenter.present(host.controller, animated: true) { [weak self, weak host] in
+      guard let self, let host,
+            self.entries[appId]?.key == expectedKey,
+            self.hosts[appId] === host else {
+        completion(false)
+        return
+      }
+      completion(true)
+    }
+  }
+
+  /// `willConnectTo` 与 `scene(_:continue:)` 共用的成功结算出口。
+  @discardableResult
+  func completeSceneActivation(
+    appId: String,
+    entryKey: String,
+    requestId: String?,
+    session: UISceneSession,
+    host: MiniAppFlutterHost?
+  ) -> Bool {
+    guard let currentEntry = entries[appId], currentEntry.key == entryKey,
+          let validHost = host, validHost.entryKey == entryKey, validHost.isSceneHosted,
+          hosts[appId] === validHost,
+          let record = sessionsByPersistentId[session.persistentIdentifier],
+          record.appId == appId, record.key == entryKey,
+          sessionIdByAppId[appId] == session.persistentIdentifier else {
+      resolvePending(appId: appId, result: false, expectedKey: entryKey, expectedRequestId: requestId)
+      return false
+    }
+    resolvePending(appId: appId, result: true, expectedKey: entryKey, expectedRequestId: requestId)
+    return true
+  }
+
+  func detachSceneHost(appId: String?, expectedKey: String?, host: MiniAppFlutterHost?) {
+    guard let appId, let expectedKey else { return }
+    if let host, hosts[appId] === host {
+      hosts.removeValue(forKey: appId)
+    }
+    if entries[appId]?.key == expectedKey {
+      channel?.invokeMethod("updated", arguments: appId)
+    }
+  }
+
+  func didDiscardSceneSessions(_ sceneSessions: Set<UISceneSession>) {
+    for session in sceneSessions {
+      let pid = session.persistentIdentifier
+      // 冷启动或无法匹配的旧系统 session 直接忽略，绝不凭 appId 误关新窗。
+      guard let record = sessionsByPersistentId[pid] else { continue }
+      finalizeClose(
+        appId: record.appId,
+        expectedKey: record.key,
+        expectedSessionId: pid,
+        requestDestruction: false
+      )
+    }
+  }
+
+  /// 显式关闭、系统丢弃、激活失败与会话替换共用的身份校验与幂等清理入口。
+  func finalizeClose(
+    appId: String,
+    expectedKey: String,
+    expectedHost: MiniAppFlutterHost? = nil,
+    expectedSessionId: String? = nil,
+    requestDestruction: Bool,
+    sessionToDestroy: UISceneSession? = nil
+  ) {
+    var matchedSession: UISceneSession? = sessionToDestroy
+    var hadTrackedState = false
+    if let pid = expectedSessionId {
+      if let record = sessionsByPersistentId[pid],
+         record.appId == appId, record.key == expectedKey {
+        sessionsByPersistentId.removeValue(forKey: pid)
+        if sessionIdByAppId[appId] == pid {
+          sessionIdByAppId.removeValue(forKey: appId)
+        }
+        matchedSession = matchedSession ?? record.session
+        hadTrackedState = true
+      }
+    } else if let pid = sessionIdByAppId[appId],
+              let record = sessionsByPersistentId[pid],
+              record.key == expectedKey {
+      sessionsByPersistentId.removeValue(forKey: pid)
+      sessionIdByAppId.removeValue(forKey: appId)
+      matchedSession = matchedSession ?? record.session
+      hadTrackedState = true
+    }
+
+    if let currentHost = hosts[appId],
+       currentHost.entryKey == expectedKey,
+       (expectedHost == nil || currentHost === expectedHost) {
+      hosts.removeValue(forKey: appId)
+      hadTrackedState = true
+      if !currentHost.isSceneHosted && currentHost.controller.presentingViewController != nil {
+        currentHost.controller.dismiss(animated: true)
+      }
+    } else if let expectedHost,
+              !expectedHost.isSceneHosted,
+              expectedHost.controller.presentingViewController != nil {
+      expectedHost.controller.dismiss(animated: true)
+    }
+
+    resolvePending(
+      appId: appId,
+      result: false,
+      expectedKey: expectedKey,
+      expectedRequestId: nil,
+      closing: true
+    )
+
+    if entries[appId]?.key == expectedKey {
+      entries.removeValue(forKey: appId)
+      hadTrackedState = true
+      notifyClosed(key: expectedKey)
+    }
+
+    if requestDestruction, hadTrackedState, let session = matchedSession {
+      let pid = session.persistentIdentifier
+      // 已 discard 时不再重复请求 destruction。
+      if UIApplication.shared.openSessions.contains(where: { $0.persistentIdentifier == pid }) {
+        UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+      }
+    }
+  }
+
+  private func notifyClosed(key: String) {
+    if !pendingClosedKeys.contains(key) {
+      pendingClosedKeys.append(key)
+    }
+    guard dartReady, let bridge = channel else { return }
+    bridge.invokeMethod("closed", arguments: ["key": key]) { [weak self] response in
+      guard let self else { return }
+      let isNotImplemented = (response as AnyObject?) === (FlutterMethodNotImplemented as AnyObject)
+      if !(response is FlutterError) && !isNotImplemented {
+        self.pendingClosedKeys.removeAll { $0 == key }
+      }
+    }
+  }
+
+  func resolvePending(
+    appId: String,
+    result: Any?,
+    expectedKey: String? = nil,
+    expectedRequestId: String? = nil,
+    closing: Bool = false
+  ) {
+    guard let pending = pendingByAppId[appId] else { return }
+    if let expectedKey, pending.key != expectedKey { return }
+    if let expectedRequestId, pending.requestId != expectedRequestId { return }
+    // 先移除再处理回滚与遍历回复，避免回调重入重复回复。
+    guard let removed = pendingByAppId.removeValue(forKey: appId) else { return }
+    let succeeded = (result as? Bool) == true
+    // 统一覆盖 errorHandler / completeSceneActivation / willConnectTo / scene(_:continue:) 全部失败出口：
+    // 若窗口未被关闭且当前仍对应同一会话，则恢复既有 previousEntry（新建失败且无活跃 host/session 时清理）。
+    if !succeeded && !closing && entries[appId]?.key == removed.key {
+      if let previousEntry = removed.previousEntry {
+        entries[appId] = previousEntry
+      } else if hosts[appId] == nil && activeSession(forAppId: appId, key: removed.key) == nil {
+        entries.removeValue(forKey: appId)
+      }
+    }
+    removed.replies.forEach { $0(result) }
+  }
+}
+
+private final class MiniAppFlutterHost {
+  let engine: FlutterEngine
+  let controller: FlutterViewController
+  let bridge: FlutterMethodChannel
+  private let controls: FlutterMethodChannel
+  let id: String
+  let entryKey: String
+  let isSceneHosted: Bool
+  private let close: () -> Void
+
+  init(
+    engine: FlutterEngine,
+    id: String,
+    entry: MiniAppScenes.Entry,
+    isSceneHosted: Bool,
+    close: @escaping () -> Void
+  ) {
+    self.engine = engine
+    self.id = id
+    self.entryKey = entry.key
+    self.isSceneHosted = isSceneHosted
+    self.close = close
+    controller = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
+    bridge = FlutterMethodChannel(name: "com.fluxdo/mini_app_windows", binaryMessenger: engine.binaryMessenger)
+    controls = FlutterMethodChannel(name: "com.fluxdo/mini_app_window_controls", binaryMessenger: engine.binaryMessenger)
+    bridge.setMethodCallHandler { [weak self] call, reply in
+      guard self != nil, MiniAppScenes.shared.entries[id]?.key == entry.key,
+            let parent = MiniAppScenes.shared.channel else {
+        reply(FlutterError(code: "SESSION_REVOKED", message: nil, details: nil)); return
+      }
+      if call.method == "getLaunch" { reply(entry.key); return }
+      parent.invokeMethod(call.method, arguments: call.arguments, result: reply)
+      if call.method == "community", let main = MiniAppScenes.shared.presenter?() {
+        if let scene = main.view.window?.windowScene, UIApplication.shared.supportsMultipleScenes {
+          UIApplication.shared.requestSceneSessionActivation(scene.session, userActivity: nil, options: nil, errorHandler: nil)
+        } else { self?.controller.dismiss(animated: true) }
+      }
+    }
+    controls.setMethodCallHandler { call, reply in
+      if call.method == "close" { reply(nil); DispatchQueue.main.async(execute: close) }
+      else { reply(FlutterMethodNotImplemented) }
+    }
+  }
+
+  func activate() {
+    guard let entry = MiniAppScenes.shared.entries[id], entry.key == entryKey else {
+      revoke()
+      return
+    }
+    bridge.invokeMethod("activate", arguments: entry.url.absoluteString)
+  }
+
+  func revoke() {
+    bridge.invokeMethod("revoke", arguments: nil)
+    close()
+  }
+
+  deinit {
+    bridge.setMethodCallHandler(nil)
+    controls.setMethodCallHandler(nil)
+    engine.destroyContext()
+  }
+}
+
+final class MiniAppSceneDelegate: UIResponder, UIWindowSceneDelegate {
+  var window: UIWindow?
+  private var appId: String?
+  private var entryKey: String?
+  private var sessionPersistentId: String?
+  private var host: MiniAppFlutterHost?
+
+  func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+    let activity = options.userActivities.first(where: { $0.activityType == MiniAppScenes.kind })
+    let actId = activity?.userInfo?["id"] as? String
+    let actKey = activity?.userInfo?["key"] as? String
+    let actRequestId = activity?.userInfo?["requestId"] as? String
+    let retained = MiniAppScenes.shared.sessionRecord(forPersistentId: session.persistentIdentifier)
+
+    let resolvedAppId: String
+    let resolvedKey: String
+    let resolvedRequestId: String?
+
+    if let activity {
+      guard activity.activityType == MiniAppScenes.kind,
+            let id = actId, !id.isEmpty,
+            let key = actKey, !key.isEmpty else {
+        if let id = actId {
+          MiniAppScenes.shared.resolvePending(
+            appId: id,
+            result: false,
+            expectedKey: actKey,
+            expectedRequestId: actRequestId
+          )
+        }
+        UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+        return
+      }
+      if let retained, retained.appId != id || retained.key != key {
+        MiniAppScenes.shared.resolvePending(
+          appId: id,
+          result: false,
+          expectedKey: key,
+          expectedRequestId: actRequestId
+        )
+        UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+        return
+      }
+      resolvedAppId = id
+      resolvedKey = key
+      resolvedRequestId = actRequestId
+    } else if let retained {
+      resolvedAppId = retained.appId
+      resolvedKey = retained.key
+      resolvedRequestId = nil
+    } else {
+      UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+      return
+    }
+
+    guard let ws = scene as? UIWindowScene,
+          let entry = MiniAppScenes.shared.entries[resolvedAppId],
+          entry.key == resolvedKey else {
+      MiniAppScenes.shared.resolvePending(
+        appId: resolvedAppId,
+        result: false,
+        expectedKey: resolvedKey,
+        expectedRequestId: resolvedRequestId
+      )
+      UIApplication.shared.requestSceneSessionDestruction(session, options: nil, errorHandler: nil)
+      return
+    }
+
+    let pid = session.persistentIdentifier
+    appId = resolvedAppId
+    entryKey = resolvedKey
+    sessionPersistentId = pid
+    MiniAppScenes.shared.registerSession(session, appId: resolvedAppId, key: resolvedKey)
+
+    weak var createdHost: MiniAppFlutterHost?
+    guard let newHost = MiniAppScenes.shared.makeHost(
+      resolvedAppId,
+      expectedKey: resolvedKey,
+      isSceneHosted: true,
+      close: { [weak self, weak session] in
+        if self?.entryKey == resolvedKey {
+          self?.window?.rootViewController = nil
+          self?.window = nil
+          self?.host = nil
+        }
+        MiniAppScenes.shared.finalizeClose(
+          appId: resolvedAppId,
+          expectedKey: resolvedKey,
+          expectedHost: createdHost,
+          expectedSessionId: pid,
+          requestDestruction: true,
+          sessionToDestroy: session
+        )
+      }
+    ) else {
+      MiniAppScenes.shared.finalizeClose(
+        appId: resolvedAppId,
+        expectedKey: resolvedKey,
+        expectedSessionId: pid,
+        requestDestruction: true,
+        sessionToDestroy: session
+      )
+      return
+    }
+    createdHost = newHost
+    host = newHost
+
+    let window = UIWindow(windowScene: ws)
+    window.rootViewController = newHost.controller
+    self.window = window
+    ws.title = entry.name
+    window.makeKeyAndVisible()
+    MiniAppScenes.shared.completeSceneActivation(
+      appId: resolvedAppId,
+      entryKey: resolvedKey,
+      requestId: resolvedRequestId,
+      session: session,
+      host: newHost
+    )
+  }
+
+  func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+    guard userActivity.activityType == MiniAppScenes.kind else { return }
+    let actId = userActivity.userInfo?["id"] as? String
+    let actKey = userActivity.userInfo?["key"] as? String
+    let actRequestId = userActivity.userInfo?["requestId"] as? String
+
+    guard let ws = scene as? UIWindowScene,
+          let id = actId, !id.isEmpty,
+          let key = actKey, !key.isEmpty,
+          appId == id,
+          entryKey == key,
+          sessionPersistentId == ws.session.persistentIdentifier,
+          let currentHost = host,
+          currentHost.entryKey == key,
+          let entry = MiniAppScenes.shared.entries[id],
+          entry.key == key else {
+      if let id = actId {
+        MiniAppScenes.shared.resolvePending(
+          appId: id,
+          result: false,
+          expectedKey: actKey,
+          expectedRequestId: actRequestId
+        )
+      }
+      return
+    }
+
+    ws.title = entry.name
+    currentHost.activate()
+    MiniAppScenes.shared.completeSceneActivation(
+      appId: id,
+      entryKey: key,
+      requestId: actRequestId,
+      session: ws.session,
+      host: currentHost
+    )
+  }
+
+  func sceneDidEnterBackground(_ scene: UIScene) {
+    if let appId, let entryKey, MiniAppScenes.shared.entries[appId]?.key == entryKey {
+      MiniAppScenes.shared.channel?.invokeMethod("updated", arguments: appId)
+    }
+  }
+
+  func sceneDidDisconnect(_ scene: UIScene) {
+    // 仅释放 window 和 host，保留 entries 与 session 映射以便系统重连或后续 didDiscardSceneSessions 清理。
+    window?.rootViewController = nil
+    window = nil
+    let detachedHost = host
+    host = nil
+    MiniAppScenes.shared.detachSceneHost(appId: appId, expectedKey: entryKey, host: detachedHost)
   }
 }

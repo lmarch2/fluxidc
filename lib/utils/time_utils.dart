@@ -12,26 +12,77 @@ class TimeUtils {
 
   static String _localTimezone = 'UTC';
   static bool _tzInitialized = false;
+  static bool _localTzLoaded = false;
+  static Future<void>? _initFuture;
 
   /// 设备本地 IANA 时区名（如 "Asia/Shanghai"）
   ///
   /// `initialize()` 执行前返回 "UTC"。
   static String get localTimezone => _localTimezone;
 
-  /// 初始化时区数据库和本地时区
+  /// 是否已完成时区数据库按需加载（供测试验证冷启动前未同步解包 TZDB）。
+  @visibleForTesting
+  static bool get isTimezoneInitializedForTesting =>
+      _tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty;
+
+  /// 按需懒加载完整时区数据库（latest_all），首帧前 0ms 阻塞且完整保留任意历史年份 DST 精度。
   ///
-  /// 在 main() 中尽早调用。失败时回退到 UTC，不抛异常。
-  static Future<void> initialize() async {
-    if (_tzInitialized) return;
+  /// 幂等且可重复调用；所有依赖 `tz.*` 的转换方法在调用前均会自动触发本方法。
+  static void ensureTimezoneInitialized() {
+    if (_tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty) return;
     tzdata.initializeTimeZones();
     _tzInitialized = true;
+  }
+
+  /// 仅供测试重置时区数据库初始化标记。
+  @visibleForTesting
+  static void resetTimezoneForTesting() {
+    tz.timeZoneDatabase.clear();
+    _tzInitialized = false;
+    _localTzLoaded = false;
+    _localTimezone = 'UTC';
+    _initFuture = null;
+  }
+
+  /// 校验字符串是否为有效的 IANA 时区名（如 "Asia/Shanghai"、"UTC"）。
+  ///
+  /// 未提前调用 [initialize] 时自动懒加载时区库，避免单测或冷启动早期误判。
+  static bool isValidTimezone(String timezone) {
+    final trimmed = timezone.trim();
+    if (trimmed.isEmpty || RegExp(r'[\s"\r\n\[\]]').hasMatch(trimmed)) {
+      return false;
+    }
+    ensureTimezoneInitialized();
+    try {
+      tz.getLocation(trimmed);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 初始化时区数据库和设备本地时区（single-flight，失败回退 UTC，不抛异常）。
+  ///
+  /// 冷启动阶段应在首帧渲染后异步调用，绝不阻塞 `runApp()` 前首帧绘制。
+  static Future<void> initialize() {
+    if (_localTzLoaded && _tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _initializeInternal();
+  }
+
+  static Future<void> _initializeInternal() async {
+    ensureTimezoneInitialized();
     try {
       final info = await FlutterTimezone.getLocalTimezone();
       final name = info.identifier;
       tz.setLocalLocation(tz.getLocation(name));
       _localTimezone = name;
+      _localTzLoaded = true;
     } catch (e) {
       debugPrint('[TimeUtils] 获取本地时区失败，回退 UTC: $e');
+    } finally {
+      _initFuture = null;
     }
   }
 
@@ -45,6 +96,31 @@ class TimeUtils {
       final utcTime = DateTime.parse(timeString);
       // 转换为本地时间
       return utcTime.toLocal();
+    } catch (e) {
+      // ISO-8601 解不了时再试 HTTP-date（见 [parseHttpDate] 的说明）
+      return parseHttpDate(timeString);
+    }
+  }
+
+  /// 解析 RFC 7231 HTTP-date（形如 `Wed, 21 Oct 2015 07:28:00 GMT`）
+  ///
+  /// Discourse 绝大多数时间字段是 ISO-8601，但少数接口用 Ruby 的 `httpdate`
+  /// 输出（如 MessageBus `/do-not-disturb/:id` 的 `ends_at`）。这种格式
+  /// `DateTime.parse` 直接抛异常 —— 若静默当成 null，勿扰模式会被误判为
+  /// 未开启，照常弹通知。
+  ///
+  /// 返回本地时间（与 [parseUtcTime] 一致）。
+  static DateTime? parseHttpDate(String? timeString) {
+    if (timeString == null || timeString.isEmpty) return null;
+    try {
+      // HTTP-date 固定用英文星期/月份缩写且始终是 GMT，
+      // 锁死 en_US 避免跟随设备区域变化
+      final format = DateFormat('EEE, dd MMM yyyy HH:mm:ss', 'en_US');
+      final trimmed = timeString.trim();
+      final withoutZone = trimmed.endsWith('GMT')
+          ? trimmed.substring(0, trimmed.length - 3).trim()
+          : trimmed;
+      return format.parseUtc(withoutZone).toLocal();
     } catch (e) {
       return null;
     }
@@ -78,6 +154,7 @@ class TimeUtils {
         if (tp.length > 2) second = int.tryParse(tp[2]) ?? 0;
       }
 
+      ensureTimezoneInitialized();
       tz.Location location;
       try {
         location = tz.getLocation(
@@ -99,6 +176,7 @@ class TimeUtils {
   /// 用于多时区预览（如 tooltip 里显示东京、纽约对应时间）。
   static DateTime? convertToZone(DateTime? time, String ianaZone) {
     if (time == null) return null;
+    ensureTimezoneInitialized();
     try {
       final loc = tz.getLocation(ianaZone);
       final tzDt = tz.TZDateTime.from(time, loc);
@@ -128,6 +206,7 @@ class TimeUtils {
     if (a.isEmpty || b.isEmpty) return false;
     if (a == b) return true;
     if (a.contains(b) || b.contains(a)) return true;
+    ensureTimezoneInitialized();
     try {
       final locA = tz.getLocation(a);
       final locB = tz.getLocation(b);

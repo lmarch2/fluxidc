@@ -1,0 +1,96 @@
+{
+  "_comment": "启动 logo 描线动画的单一真源。Flutter 启动页与 Android 原生启动屏都由 tool/gen_splash_motion.dart 从本文件生成，改完执行 mise r splash-motion。时间区间为占总时长的比例；曲线为三次贝塞尔控制点 [x1, y1, x2, y2]。",
+  "durationMs": 1000,
+  "logoSizeDp": 108,
+  "strokeWidthDp": 2.5,
+  "curves": {
+    "stroke": [0.645, 0.045, 0.355, 1.0],
+    "fill": [0.42, 0.0, 0.58, 1.0],
+    "strokeFade": [0.0, 0.0, 0.58, 1.0]
+  },
+  "strokeFade": [0.84, 1.0],
+  "colors": {
+    "background": { "light": "#F8F9FF", "dark": "#111418" },
+    "stroke": { "light": "#1C1C1E", "dark": "#F0F0F3" }
+  },
+  "logos": {
+    "classic": {
+      "viewBox": [0, 0, 1024, 1024],
+      "body": { "cx": 512, "cy": 512, "r": 480 },
+      "shapes": [
+        {
+          "id": "circle",
+          "body": true,
+          "fill": { "light": "#B1161A", "dark": "#B1161A" },
+          "fillPath": "M512,32 A480,480 0 1,1 512,992 A480,480 0 1,1 512,32 Z",
+          "strokePath": "M512,32 A480,480 0 1,1 512,992 A480,480 0 1,1 512,32 Z",
+          "stroke": [0.0, 0.45],
+          "fillIn": [0.45, 0.68]
+        },
+        {
+          "id": "letter_i",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M214,274 L356,274 L356,750 L214,750 Z",
+          "strokePath": "M214,274 L356,274 L356,750 L214,750 Z",
+          "stroke": [0.2, 0.44],
+          "fillIn": [0.54, 0.76]
+        },
+        {
+          "id": "letter_f",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z",
+          "strokePath": "M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z",
+          "stroke": [0.28, 0.56],
+          "fillIn": [0.58, 0.8]
+        },
+        {
+          "id": "dot",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z",
+          "strokePath": "M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z",
+          "stroke": [0.42, 0.68],
+          "fillIn": [0.66, 0.86]
+        }
+      ]
+    },
+    "modern": {
+      "viewBox": [0, 0, 1024, 1024],
+      "body": { "cx": 512, "cy": 512, "r": 480 },
+      "shapes": [
+        {
+          "id": "circle",
+          "body": true,
+          "fill": { "light": "#B1161A", "dark": "#B1161A" },
+          "fillPath": "M512,32 A480,480 0 1,1 512,992 A480,480 0 1,1 512,32 Z",
+          "strokePath": "M512,32 A480,480 0 1,1 512,992 A480,480 0 1,1 512,32 Z",
+          "stroke": [0.0, 0.45],
+          "fillIn": [0.45, 0.68]
+        },
+        {
+          "id": "letter_i",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M214,274 L356,274 L356,750 L214,750 Z",
+          "strokePath": "M214,274 L356,274 L356,750 L214,750 Z",
+          "stroke": [0.2, 0.44],
+          "fillIn": [0.54, 0.76]
+        },
+        {
+          "id": "letter_f",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z",
+          "strokePath": "M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z",
+          "stroke": [0.28, 0.56],
+          "fillIn": [0.58, 0.8]
+        },
+        {
+          "id": "dot",
+          "fill": { "light": "#FFFFFF", "dark": "#FFFFFF" },
+          "fillPath": "M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z",
+          "strokePath": "M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z",
+          "stroke": [0.42, 0.68],
+          "fillIn": [0.66, 0.86]
+        }
+      ]
+    }
+  }
+}

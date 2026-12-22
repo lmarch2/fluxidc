@@ -1,12 +1,21 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:common_ui/common_ui.dart';
 import 'package:ai_model_manager/ai_model_manager.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:image_picker/image_picker.dart';
+
 import '../../../l10n/s.dart';
+import 'ai_chat_message_item.dart'
+    show
+        AiAdaptiveResizeImage,
+        AiBase64ImageCache,
+        AiBase64ImageView,
+        AiImageResizeMode;
 
 /// 输入框 onSend 回调，携带文本和可选附件
 typedef AiChatInputSend = void Function(
@@ -44,6 +53,10 @@ class AiChatInput extends StatefulWidget {
   /// 思考深度按钮（灯泡图标），父级传入
   final Widget? thinkingButton;
 
+  /// 仅供单测注入初始待发送附件以验证预览缩略图缓存与下采样行为。
+  @visibleForTesting
+  final List<AiChatAttachment> debugInitialAttachments;
+
   const AiChatInput({
     super.key,
     required this.isGenerating,
@@ -56,6 +69,7 @@ class AiChatInput extends StatefulWidget {
     this.onToggleImageMode,
     this.modelButton,
     this.thinkingButton,
+    this.debugInitialAttachments = const [],
   });
 
   @override
@@ -79,6 +93,9 @@ class _AiChatInputState extends State<AiChatInput> {
   void initState() {
     super.initState();
     _focusNode = FocusNode(onKeyEvent: _handleKeyEvent);
+    if (widget.debugInitialAttachments.isNotEmpty) {
+      _pendingAttachments.addAll(widget.debugInitialAttachments);
+    }
   }
 
   KeyEventResult _handleKeyEvent(FocusNode _, KeyEvent event) {
@@ -101,11 +118,18 @@ class _AiChatInputState extends State<AiChatInput> {
   void _handleSend() {
     final text = _controller.text.trim();
     if (text.isEmpty && _pendingAttachments.isEmpty) return;
-    final attachments = List<AiChatAttachment>.unmodifiable(_pendingAttachments);
+    final attachments = List<AiChatAttachment>.unmodifiable(
+      _pendingAttachments,
+    );
     widget.onSend(text, attachments);
     _controller.clear();
     setState(_pendingAttachments.clear);
   }
+
+  /// 必须通过 static 方法调用 Isolate.run，避免实例方法闭包隐式捕获
+  /// `_AiChatInputState`（含不可跨 Isolate 发送的控制器/节点字段）。
+  static Future<String> _encodePickedImageBase64InIsolate(Uint8List bytes) =>
+      Isolate.run(() => base64Encode(bytes));
 
   Future<void> _pickImage(ImageSource source) async {
     try {
@@ -117,11 +141,19 @@ class _AiChatInputState extends State<AiChatInput> {
       );
       if (picked == null || !mounted) return;
       final bytes = await File(picked.path).readAsBytes();
+      if (!mounted) return;
+      final encoded = bytes.lengthInBytes >= 64 * 1024
+          ? await _encodePickedImageBase64InIsolate(bytes)
+          : base64Encode(bytes);
+      if (!mounted) return;
+      AiBase64ImageCache.instance.put(encoded, bytes);
       setState(() {
-        _pendingAttachments.add(AiChatAttachment(
-          mimeType: _inferMimeType(picked.path),
-          base64Data: base64Encode(bytes),
-        ));
+        _pendingAttachments.add(
+          AiChatAttachment(
+            mimeType: _inferMimeType(picked.path),
+            base64Data: encoded,
+          ),
+        );
       });
     } catch (_) {
       // 用户取消或权限被拒，静默处理
@@ -145,7 +177,7 @@ class _AiChatInputState extends State<AiChatInput> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final bottomPadding = MediaQuery.of(context).padding.bottom;
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
 
     return Container(
       padding: EdgeInsets.only(
@@ -154,9 +186,11 @@ class _AiChatInputState extends State<AiChatInput> {
         top: 8,
         bottom: 4 + bottomPadding,
       ),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: theme.colorScheme.surfaceContainerLow,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.vertical(top: context.shapes.radius(16)),
+        ),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -191,19 +225,20 @@ class _AiChatInputState extends State<AiChatInput> {
             decoration: InputDecoration(
               hintText: context.l10n.ai_inputHint,
               hintStyle: TextStyle(
-                color: theme.colorScheme.onSurfaceVariant
-                    .withValues(alpha: 0.5),
+                color: theme.colorScheme.onSurfaceVariant.withValues(
+                  alpha: 0.5,
+                ),
               ),
               border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: context.shapes.borderRadius(20),
                 borderSide: BorderSide.none,
               ),
               enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: context.shapes.borderRadius(20),
                 borderSide: BorderSide.none,
               ),
               focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: context.shapes.borderRadius(20),
                 borderSide: BorderSide.none,
               ),
               contentPadding: const EdgeInsets.symmetric(
@@ -266,12 +301,14 @@ class _AiChatInputState extends State<AiChatInput> {
                       style: IconButton.styleFrom(
                         backgroundColor: _canSend
                             ? theme.colorScheme.primary
-                            : theme.colorScheme.onSurface
-                                .withValues(alpha: 0.1),
+                            : theme.colorScheme.onSurface.withValues(
+                                alpha: 0.1,
+                              ),
                         foregroundColor: _canSend
                             ? theme.colorScheme.onPrimary
-                            : theme.colorScheme.onSurfaceVariant
-                                .withValues(alpha: 0.4),
+                            : theme.colorScheme.onSurfaceVariant.withValues(
+                                alpha: 0.4,
+                              ),
                         minimumSize: const Size(36, 36),
                         padding: EdgeInsets.zero,
                       ),
@@ -322,8 +359,8 @@ class _AiChatInputState extends State<AiChatInput> {
                               ? context.l10n.ai_modeBackToChat
                               : context.l10n.ai_modeSwitchToImage,
                           active: widget.isImageMode,
-                          dimmed: !widget.canEnterImageMode &&
-                              !widget.isImageMode,
+                          dimmed:
+                              !widget.canEnterImageMode && !widget.isImageMode,
                           onTap: widget.onToggleImageMode == null
                               ? null
                               : () {
@@ -368,17 +405,21 @@ class _ToolCard extends StatelessWidget {
     final fg = active
         ? theme.colorScheme.onPrimaryContainer
         : (dimmed
-            ? theme.colorScheme.onSurface.withValues(alpha: 0.4)
-            : theme.colorScheme.onSurface);
+              ? theme.colorScheme.onSurface.withValues(alpha: 0.4)
+              : theme.colorScheme.onSurface);
     return Expanded(
       child: SizedBox(
         height: 72,
         child: Material(
           color: baseColor,
-          borderRadius: BorderRadius.circular(14),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(14),
+          ),
           child: InkWell(
             onTap: onTap,
-            borderRadius: BorderRadius.circular(14),
+            customBorder: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(14),
+            ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -417,22 +458,30 @@ class _PendingAttachmentTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: _buildPreview(64),
+        ClipRSuperellipse(
+          borderRadius: context.shapes.borderRadius(6),
+          child: _buildPreview(context, 64),
         ),
         Positioned(
           top: -4,
           right: -4,
           child: Material(
             color: Colors.black54,
-            shape: const CircleBorder(),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(9999),
+            ),
             child: InkWell(
               onTap: onRemove,
-              customBorder: const CircleBorder(),
+              customBorder: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(9999),
+              ),
               child: const Padding(
                 padding: EdgeInsets.all(2),
-                child: Icon(Symbols.close_rounded, size: 12, color: Colors.white),
+                child: Icon(
+                  Symbols.close_rounded,
+                  size: 12,
+                  color: Colors.white,
+                ),
               ),
             ),
           ),
@@ -441,32 +490,50 @@ class _PendingAttachmentTile extends StatelessWidget {
     );
   }
 
-  Widget _buildPreview(double size) {
-    final base64Data = attachment.base64Data;
-    if (base64Data != null && base64Data.isNotEmpty) {
-      try {
-        return Image.memory(
-          base64Decode(base64Data),
+  Widget _buildPreview(BuildContext context, double size) {
+    final targetPx = (size * MediaQuery.devicePixelRatioOf(context))
+        .round()
+        .clamp(1, 4096);
+    final localPath = attachment.localPath;
+    Widget buildLocalOrPlaceholder() {
+      if (localPath != null && localPath.isNotEmpty) {
+        return Image(
+          image: AiAdaptiveResizeImage(
+            FileImage(File(localPath)),
+            targetWidth: targetPx,
+            targetHeight: targetPx,
+            mode: AiImageResizeMode.cover,
+          ),
           width: size,
           height: size,
           fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => _placeholder(size),
         );
-      } catch (_) {/* fall through */}
+      }
+      return _placeholder(size);
     }
-    final localPath = attachment.localPath;
-    if (localPath != null && localPath.isNotEmpty) {
-      return Image.file(
-        File(localPath),
+
+    final base64Data = attachment.base64Data;
+    if (base64Data != null && base64Data.isNotEmpty) {
+      return AiBase64ImageView(
+        base64Data: base64Data,
+        targetWidth: targetPx,
+        targetHeight: targetPx,
+        resizeMode: AiImageResizeMode.cover,
         width: size,
         height: size,
         fit: BoxFit.cover,
+        loadingPlaceholder: _placeholder(size),
+        errorPlaceholder: buildLocalOrPlaceholder(),
       );
     }
-    return Container(
-      width: size,
-      height: size,
-      color: Colors.black12,
-      child: const Icon(Symbols.image_rounded),
-    );
+    return buildLocalOrPlaceholder();
   }
+
+  Widget _placeholder(double size) => Container(
+    width: size,
+    height: size,
+    color: Colors.black12,
+    child: const Icon(Symbols.image_rounded),
+  );
 }

@@ -8,6 +8,7 @@
   "auth_ldcConfirmMessage": "Linux.do Credit 將獲取你的基本信息，是否允許？",
   "auth_ldcConfirmTitle": "授權確認",
   "auth_logSubject": "認證日誌",
+  "auth_loggedOutByServer": "您已被伺服器登出，請重新登錄",
   "auth_loginExpiredRelogin": "登錄已失效，請重新登錄",
   "auth_loginExpiredTitle": "登錄失效",
   "auth_oauthExpired": "{serviceName} 授權已過期",
@@ -63,5 +64,41 @@
   "oauth_noRedirectResponse": "授權服務未返回重定向",
   "onboarding_guestAccess": "遊客訪問",
   "onboarding_networkSettings": "網絡設置",
-  "onboarding_slogan": "真誠 · 友善 · 團結 · 專業"
+  "onboarding_slogan": "真誠 · 友善 · 團結 · 專業",
+  "login_captchaTitle": "登入驗證",
+  "login_captchaCheckbox": "勾選下方的 hCaptcha 即可繼續登入。",
+  "login_captchaSubmitting": "正在登入…",
+  "login_confirmingVerification": "正在驗證…",
+  "captcha_loading": "正在載入驗證…",
+  "captcha_challengeHint": "請完成下方驗證。",
+  "captcha_expired": "驗證已過期，請重新驗證。",
+  "captcha_unavailable": "暫時無法載入驗證，請重試。",
+  "login_identifier": "用戶名稱 / 電郵",
+  "login_password": "密碼",
+  "login_showPassword": "顯示密碼",
+  "login_hidePassword": "隱藏密碼",
+  "login_rememberPassword": "記住密碼",
+  "login_forgotPassword": "忘記密碼？",
+  "login_clearSavedCredentials": "清除儲存的帳號",
+  "login_savedCredentialsCleared": "已清除儲存的帳號密碼",
+  "login_or": "或",
+  "login_browserAuth": "瀏覽器授權登入",
+  "login_otherMethods": "其他方式登入 (OAuth / Passkey / 註冊)",
+  "login_cfIncomplete": "Cloudflare 驗證未完成，請重試",
+  "login_totpHint": "請輸入驗證器 App 顯示的 6 位驗證碼",
+  "login_secondFactorRequired": "此帳號需要兩步驗證",
+  "login_invalidCredentials": "用戶名稱或密碼錯誤",
+  "login_secondFactorFailed": "兩步驗證失敗",
+  "login_notActivated": "帳號未啟用，請到信箱 {email} 完成啟用",
+  "login_notApproved": "帳號尚未通過審核",
+  "login_passwordExpired": "密碼已過期，請用瀏覽器登入重設密碼",
+  "login_networkError": "網絡異常",
+  "login_failed": "登入失敗",
+  "@login_notActivated": {
+    "placeholders": {
+      "email": {
+        "type": "String"
+      }
+    }
+  }
 }

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 
 import '../../../l10n/s.dart';
@@ -74,7 +74,7 @@ import '../../../providers/preferences_provider.dart';
       );
     case ProgressGestureAction.readLater:
       return (
-        icon: Symbols.layers_rounded,
+        icon: Symbols.book_ribbon_rounded,
         label: l.progressGesture_action_readLater,
       );
     case ProgressGestureAction.notification:

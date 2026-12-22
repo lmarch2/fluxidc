@@ -14,6 +14,7 @@ import '../widgets/common/perf_overlay.dart';
 import 'frame_scheduler_probe.dart';
 import 'jank_profiler.dart';
 import 'perf_layer_inventory.dart';
+import 'scroll_frame_probe.dart';
 
 /// 一条掉帧记录(供诊断页展示与导出)
 class JankRecord {
@@ -63,6 +64,8 @@ class DiagEvent {
 /// build/layout/paint 全混在里面(semantics 还在其外);这里把相位拆开,
 /// "build 大帧"才能区分是 widget 构建贵还是排版贵——两者修法完全不同。
 class PhaseSample {
+  ScrollMotion? scroll;
+  String? chunkType;
   int animateUs = 0; // handleBeginFrame:ticker/动画回调
   int drawFrameUs = 0; // WidgetsBinding.drawFrame 整体(build+相位+finalize)
   int layoutUs = 0;
@@ -134,8 +137,29 @@ class FrameJankMonitor {
   static const _maxJankRecords = 500;
   static const _maxEvents = 300;
 
+  /// 按帧号留存的阶段/账单/构建样本数。
+  /// release 模式下 FrameTiming 可能约每秒批量回传，120Hz 下 64 帧不足
+  /// 0.6s 就会冲掉早期慢帧明细；扩到 256 帧（>2s @120Hz）避免丢记录。
+  static const _maxFrameSamples = 256;
+
   static bool _started = false;
   static bool get isRunning => _started;
+
+  static ScrollFrameProbe _scrollProbe = ScrollFrameProbe(onSummary: _logScroll);
+
+  static void _logScroll(String message, int frame, {String tag = 'SCROLL'}) {
+    final phase = _phases[frame];
+    logEvent(tag, [
+      message,
+      if (phase != null && phase.hasData) phase.summaryLine(),
+      ?_buildNotesFor(frame),
+      ?_spanLineFor(frame, phase),
+    ].join('\n'));
+  }
+
+  static void noteScroll(ScrollNotification event) {
+    if (_started) _scrollProbe.observe(event);
+  }
 
   /// 掉帧记录(环形,最新在末尾)
   static final List<JankRecord> jankRecords = [];
@@ -256,6 +280,7 @@ class FrameJankMonitor {
   static void stop() {
     if (!_started) return;
     _started = false;
+    _scrollProbe = ScrollFrameProbe(onSummary: _logScroll);
     SchedulerBinding.instance.removeTimingsCallback(_onTimings);
     _stopStallProbes();
     debugPrint('[JANK] monitor stopped');
@@ -395,7 +420,7 @@ class FrameJankMonitor {
     final frame =
         WidgetsBinding.instance.platformDispatcher.frameData.frameNumber;
     (_spans[frame] ??= []).add((label, micros));
-    if (_spans.length > 64) {
+    if (_spans.length > _maxFrameSamples) {
       int? oldest;
       for (final k in _spans.keys) {
         if (oldest == null || k < oldest) oldest = k;
@@ -405,8 +430,9 @@ class FrameJankMonitor {
   }
 
   /// 本帧 span 账单行:降序 top6 + layout 未覆盖余量。
-  /// [phase] 提供 layout 相位总量时,余量 = layout − Σ(lay: span);
-  /// 余量 >1ms 才展示——它是"埋点盲区"的量化指标。
+  /// [phase] 提供 layout 相位总量时,取 `lay:` 与 `tlay:` 合计的较大值作为
+  /// 已覆盖下界(避免外层 `lay:` 与内层 `tlay:` 嵌套重复相加，也把未包
+  /// PerfSpanBox 入口的 `tlay:miss` 计入覆盖);余量 >1ms 才展示。
   static String? _spanLineFor(int frameNumber, PhaseSample? phase) {
     final spans = _spans[frameNumber];
     if (spans == null || spans.isEmpty) return null;
@@ -419,10 +445,16 @@ class FrameJankMonitor {
     var line = 'spans[$head$more]';
     if (phase != null && phase.layoutUs > 0) {
       var layCovered = 0;
+      var tlayCovered = 0;
       for (final s in spans) {
-        if (s.$1.startsWith('lay:')) layCovered += s.$2;
+        if (s.$1.startsWith('lay:')) {
+          layCovered += s.$2;
+        } else if (s.$1.startsWith('tlay:')) {
+          tlayCovered += s.$2;
+        }
       }
-      final uncovered = phase.layoutUs - layCovered;
+      final covered = layCovered >= tlayCovered ? layCovered : tlayCovered;
+      final uncovered = phase.layoutUs - covered;
       if (uncovered > 1000) {
         line += ' 未覆盖 layout ≈${(uncovered / 1000).toStringAsFixed(1)}ms';
       }
@@ -440,8 +472,9 @@ class FrameJankMonitor {
   /// 监控关闭时返回 null(调用方直通,不计时)。
   static PhaseSample? phaseSlot(int frameNumber) {
     if (!_started) return null;
-    final slot = _phases[frameNumber] ??= PhaseSample();
-    if (_phases.length > 64) {
+    final slot = _phases[frameNumber] ??= (PhaseSample()
+      ..scroll = _scrollProbe.takeMotion(frameNumber));
+    if (_phases.length > _maxFrameSamples) {
       int? oldest;
       for (final k in _phases.keys) {
         if (oldest == null || k < oldest) oldest = k;
@@ -452,12 +485,20 @@ class FrameJankMonitor {
   }
 
   /// 重组件 build 时上报(监控关闭时零开销)
-  static void noteBuild(String key) {
+  static void noteBuild(String key, {String? chunkType}) {
     if (!_started) return;
     final frame =
         WidgetsBinding.instance.platformDispatcher.frameData.frameNumber;
+    final phase = _phases[frame];
+    if (chunkType != null && phase != null && phase.scroll != null) {
+      // 同帧可能构建多个分段。整帧耗时只统计一次，不重复算给各个类型。
+      final previous = phase.chunkType;
+      phase.chunkType = previous == null || previous == chunkType
+          ? chunkType
+          : '混合';
+    }
     (_buildNotes[frame] ??= []).add(key);
-    if (_buildNotes.length > 64) {
+    if (_buildNotes.length > _maxFrameSamples) {
       int? oldest;
       for (final k in _buildNotes.keys) {
         if (oldest == null || k < oldest) oldest = k;
@@ -492,6 +533,7 @@ class FrameJankMonitor {
   }
 
   static void clear() {
+    _scrollProbe = ScrollFrameProbe(onSummary: _logScroll);
     jankRecords.clear();
     events.clear();
     _spans.clear();
@@ -516,6 +558,15 @@ class FrameJankMonitor {
       _frames++;
       sessionFrames++;
       _spinDetect(t);
+      final phase = _phases[t.frameNumber];
+      final gap = _scrollProbe.check(
+        t,
+        phase?.scroll,
+        budgetUs - _budgetSlackUs,
+        chunkType: phase?.chunkType,
+        semanticsUs: phase?.semanticsUs,
+      );
+      if (gap != null) _logScroll(gap, t.frameNumber, tag: 'SCROLL-GAP');
       if (t.buildDuration > _worstBuild) _worstBuild = t.buildDuration;
       if (t.rasterDuration > _worstRaster) _worstRaster = t.rasterDuration;
       if (t.buildDuration > sessionWorstBuild) {
@@ -557,7 +608,6 @@ class FrameJankMonitor {
         // 行3: 队列等待 / build 名单 / imageCache 等短条目(| 分隔)
         // JankProfiler 异步解剖经 appendDetail 追加,不覆盖以上同步账单。
         final lines = <String>[];
-        final phase = _phases[t.frameNumber];
         if (phase != null && phase.hasData) {
           lines.add(phase.summaryLine());
         }
@@ -785,7 +835,7 @@ class FrameJankMonitor {
         name.startsWith('VizCompositor')) {
       return 'webview';
     }
-    if (name.startsWith('Cronet') || name.contains('OkHttp')) return '网络';
+    if (name.startsWith('fluxdo-net') || name.contains('OkHttp')) return '网络';
     if (name.startsWith('mali') ||
         name.startsWith('Adreno') ||
         name.contains('GPU')) {

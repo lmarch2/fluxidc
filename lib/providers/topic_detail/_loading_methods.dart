@@ -4,6 +4,55 @@ part of '../topic_detail_provider.dart';
 
 /// 加载相关方法
 extension LoadingMethods on TopicDetailNotifier {
+  /// 跳转请求确认成功后才替换窗口，保留请求期间可阅读的原内容。
+  void replaceTopicForJump(TopicDetail detail, {bool clearFilters = false}) {
+    _postWindowRevision++;
+    if (clearFilters) {
+      _filter = null;
+      _usernameFilter = null;
+      _filterTopLevelReplies = false;
+    }
+    _isLoadingPrevious = false;
+    _isLoadingMore = false;
+    _isLoadPreviousFailed = false;
+    _isLoadMoreFailed = false;
+    _updateBoundaryState(detail.postStream.posts, detail.postStream.stream);
+    state = AsyncData(_withSuggestedCache(detail));
+    _drainDeferredCreatedPosts();
+  }
+
+  /// 安装跳楼取回的一页。完整帖子流和话题元数据仍以当前详情为准。
+  void replacePostWindow(List<int> postIds, PostStream window) {
+    final current = state.requireValue;
+    final stream = current.postStream;
+    final requested = postIds.toSet();
+    final byId = {
+      for (final post in window.posts)
+        if (requested.contains(post.id)) post.id: post,
+      for (final post in stream.posts)
+        if (requested.contains(post.id)) post.id: post,
+    };
+    final posts = [for (final id in stream.stream) ?byId[id]];
+    _postWindowRevision++;
+    _isLoadingPrevious = false;
+    _isLoadingMore = false;
+    _isLoadPreviousFailed = false;
+    _isLoadMoreFailed = false;
+    _updateBoundaryState(posts, stream.stream);
+    final detail = current.copyWith(
+      postStream: PostStream(
+        posts: posts,
+        stream: stream.stream,
+        gaps: stream.gaps,
+      ),
+      suggestedTopics:
+          window.suggestedTopics.isEmpty ? null : window.suggestedTopics,
+      relatedTopics: window.relatedTopics.isEmpty ? null : window.relatedTopics,
+      relatedMessages: window.relatedMessages,
+    );
+    state = AsyncData(_withSuggestedCache(detail));
+  }
+
   /// 加载更早的帖子（向上滚动）
   Future<void> loadPrevious() async {
     if (_isLoadPreviousFailed) return; // 失败后需手动重试
@@ -13,6 +62,7 @@ extension LoadingMethods on TopicDetailNotifier {
       return;
     }
     if (!_hasMoreBefore || state.isLoading || _isLoadingPrevious) return;
+    final revision = _postWindowRevision;
     _isLoadingPrevious = true;
 
     try {
@@ -42,37 +92,45 @@ extension LoadingMethods on TopicDetailNotifier {
           postNumber: firstPostNumber,
           asc: false,
         );
+        if (!_isCurrentWindow(revision)) return currentDetail;
 
-        final existingIds = currentPosts.map((p) => p.id).toSet();
+        // 请求在途期间底部可能已通过 MessageBus 落地新帖，必须基于最新 state 合并
+        final latestDetail = state.value ?? currentDetail;
+        final latestPosts = latestDetail.postStream.posts;
+        final latestStream = latestDetail.postStream.stream;
+
+        final existingIds = latestPosts.map((p) => p.id).toSet();
         final newPosts = newPostStream.posts
             .where((p) => !existingIds.contains(p.id))
             .toList();
         // asc=false 返回的都是当前首帖之前的数据，只需对本页排序后前插。
         // 不再让每次翻页都把已加载的数百楼重新做一次全量排序。
         newPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
-        final mergedPosts = [...newPosts, ...currentPosts];
+        final mergedPosts = [...newPosts, ...latestPosts];
+        if (newPosts.isNotEmpty &&
+            latestPosts.isNotEmpty &&
+            newPosts.last.postNumber > latestPosts.first.postNumber) {
+          mergedPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
+        }
 
-        final currentStream = currentDetail.postStream.stream;
-        final existingStreamIds = currentStream.toSet();
+        final existingStreamIds = latestStream.toSet();
         final newPostIds = newPosts
             .map((p) => p.id)
             .where((id) => !existingStreamIds.contains(id))
             .toList();
-        final mergedStream = [...newPostIds, ...currentStream];
+        final mergedStream = [...newPostIds, ...latestStream];
 
-        final newFirstId = mergedPosts.first.id;
-        final newFirstIndex = mergedStream.indexOf(newFirstId);
-        _hasMoreBefore = newFirstIndex > 0;
+        _updateBoundaryState(mergedPosts, mergedStream);
 
-        return currentDetail.copyWith(
+        return latestDetail.copyWith(
           postStream: PostStream(
             posts: mergedPosts,
             stream: mergedStream,
-            gaps: currentDetail.postStream.gaps,
+            gaps: latestDetail.postStream.gaps,
           ),
         );
       });
-      if (!ref.mounted) return;
+      if (!_isCurrentWindow(revision)) return;
       if (result.hasError) {
         // 未发射过 AsyncLoading,state 仍是原 AsyncData,无需恢复;
         // 失败重试按钮由 loadPreviousFailedListenable 驱动
@@ -81,7 +139,7 @@ extension LoadingMethods on TopicDetailNotifier {
         state = result;
       }
     } finally {
-      _isLoadingPrevious = false;
+      if (_isCurrentWindow(revision)) _isLoadingPrevious = false;
     }
   }
 
@@ -105,6 +163,7 @@ extension LoadingMethods on TopicDetailNotifier {
       await _loadMoreByStreamIds();
       return;
     }
+    final revision = _postWindowRevision;
     _isLoadingMore = true;
 
     try {
@@ -134,41 +193,55 @@ extension LoadingMethods on TopicDetailNotifier {
           postNumber: lastPostNumber,
           asc: true,
           // 首屏未到末尾时服务端不下发推荐话题,由向下翻页补一次
-          includeSuggested: currentDetail.suggestedTopics.isEmpty,
+          includeSuggested: currentDetail.needsFooterTopics,
         );
+        if (!_isCurrentWindow(revision)) return currentDetail;
 
-        final existingIds = currentPosts.map((p) => p.id).toSet();
+        // 请求在途期间 MessageBus 可能已将新帖 ID 追加到最新 stream，
+        // 必须基于最新 state 合并，避免旧快照覆写抹掉新帖并误置 _hasMoreAfter=false
+        final latestDetail = state.value ?? currentDetail;
+        final latestPosts = latestDetail.postStream.posts;
+        final latestStream = latestDetail.postStream.stream;
+
+        final existingIds = latestPosts.map((p) => p.id).toSet();
         final newPosts = newPostStream.posts
             .where((p) => !existingIds.contains(p.id))
             .toList();
         // asc=true 返回的都是当前末帖之后的数据，只排序新增页后追加。
         // 已加载楼层保持原顺序，翻到 300+ 楼时成本不会持续放大。
         newPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
-        final mergedPosts = [...currentPosts, ...newPosts];
+        final mergedPosts = [...latestPosts, ...newPosts];
+        if (latestPosts.isNotEmpty &&
+            newPosts.isNotEmpty &&
+            newPosts.first.postNumber < latestPosts.last.postNumber) {
+          mergedPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
+        }
 
-        final currentStream = currentDetail.postStream.stream;
-        final existingStreamIds = currentStream.toSet();
+        final existingStreamIds = latestStream.toSet();
         final newPostIds = newPosts
             .map((p) => p.id)
             .where((id) => !existingStreamIds.contains(id))
             .toList();
-        final mergedStream = [...currentStream, ...newPostIds];
+        final mergedStream = [...latestStream, ...newPostIds];
 
-        final newLastId = mergedPosts.last.id;
-        final newLastIndex = mergedStream.indexOf(newLastId);
-        _hasMoreAfter = newLastIndex < mergedStream.length - 1;
+        _updateBoundaryState(mergedPosts, mergedStream);
 
-        return _withSuggestedCache(currentDetail.copyWith(
-          postStream: PostStream(posts: mergedPosts, stream: mergedStream, gaps: currentDetail.postStream.gaps),
+        return _withSuggestedCache(latestDetail.copyWith(
+          postStream: PostStream(
+            posts: mergedPosts,
+            stream: mergedStream,
+            gaps: latestDetail.postStream.gaps,
+          ),
           suggestedTopics: newPostStream.suggestedTopics.isNotEmpty
               ? newPostStream.suggestedTopics
               : null,
           relatedTopics: newPostStream.relatedTopics.isNotEmpty
               ? newPostStream.relatedTopics
               : null,
+          relatedMessages: newPostStream.relatedMessages,
         ));
       });
-      if (!ref.mounted) return;
+      if (!_isCurrentWindow(revision)) return;
       if (result.hasError) {
         // 未发射过 AsyncLoading,state 仍是原 AsyncData,无需恢复
         _isLoadMoreFailed = true;
@@ -176,7 +249,7 @@ extension LoadingMethods on TopicDetailNotifier {
         state = result;
       }
     } finally {
-      _isLoadingMore = false;
+      if (_isCurrentWindow(revision)) _isLoadingMore = false;
     }
   }
 
@@ -190,11 +263,17 @@ extension LoadingMethods on TopicDetailNotifier {
   /// 对齐 Discourse triggerNewPostsInStream：不在底部时只更新 stream，
   /// 在底部时批量加载帖子内容
   void onNewPostCreated(int postId) {
-    if (state.isLoading) return;
     if (_isFilteredMode) return;
 
-    final currentDetail = state.value;
-    if (currentDetail == null) return;
+    if (state.isLoading || state.value == null) {
+      // 首屏加载或整页刷新期间暂存新帖 ID，待新 state 落地后回放去重补拉
+      if (!_deferredCreatedPostIds.contains(postId)) {
+        _deferredCreatedPostIds.add(postId);
+      }
+      return;
+    }
+
+    final currentDetail = state.value!;
 
     final currentStream = currentDetail.postStream.stream;
     if (currentStream.contains(postId)) return; // 已在 stream 中
@@ -274,7 +353,10 @@ extension LoadingMethods on TopicDetailNotifier {
 
       // 只排序新增帖(通常一两条)后追加,不再全量重排已加载的数百楼
       newPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
-      final mergedPosts = [...updatedCurrentPosts, ...newPosts];
+      // 请求发出后可能已经跳离页尾。此时只补帖子流，正文留在当前窗口。
+      final mergedPosts = _hasMoreAfter
+          ? updatedCurrentPosts
+          : [...updatedCurrentPosts, ...newPosts];
 
       // 新帖 id 与内容**同帧**入 stream(onNewPostCreated 底部分支特意
       // 未先入,避免边界判定的幽灵窗口);按楼层号顺序追加
@@ -284,10 +366,6 @@ extension LoadingMethods on TopicDetailNotifier {
       }
 
       _updateBoundaryState(mergedPosts, mergedStream);
-
-      // 新帖落地会在帖子流末尾长出新内容;用户视口停在其下方(推荐区/
-      // 待审块)时属于"锚上方高度变化",武装哨兵做同帧补偿,避免被推跳
-      AnchorGuardSliver.arm();
 
       state = AsyncValue.data(currentDetail.copyWith(
         postStream: PostStream(
@@ -337,11 +415,15 @@ extension LoadingMethods on TopicDetailNotifier {
     });
     if (!ref.mounted) return;
     state = result;
+    if (result.hasValue) {
+      _drainDeferredCreatedPosts();
+    }
   }
 
-  /// 刷新当前话题详情（保持列表可见）
-  Future<void> refreshWithPostNumber(int postNumber) async {
-    if (state.isLoading) return;
+  /// 刷新当前话题详情（保持列表可见），返回是否应用了此次刷新。
+  Future<bool> refreshWithPostNumber(int postNumber) async {
+    if (state.isLoading) return false;
+    final revision = _postWindowRevision;
     _isLoadMoreFailed = false;
     _isLoadPreviousFailed = false;
 
@@ -357,12 +439,17 @@ extension LoadingMethods on TopicDetailNotifier {
         usernameFilters: _usernameFilter,
       );
 
+      if (!_isCurrentWindow(revision)) return detail;
       _updateBoundaryState(detail.postStream.posts, detail.postStream.stream);
 
       return _withSuggestedCache(detail);
     });
-    if (!ref.mounted) return;
+    if (!_isCurrentWindow(revision)) return false;
     state = result;
+    if (result.hasValue) {
+      _drainDeferredCreatedPosts();
+    }
+    return result.hasValue;
   }
 
   /// 加载指定楼层的帖子（用于跳转）
@@ -384,30 +471,33 @@ extension LoadingMethods on TopicDetailNotifier {
         postNumber: postNumber,
       );
 
-      final existingIds = currentPosts.map((p) => p.id).toSet();
+      if (!ref.mounted) return -1;
+      final latestDetail = state.value ?? currentDetail;
+      final latestPosts = latestDetail.postStream.posts;
+
+      final existingIds = latestPosts.map((p) => p.id).toSet();
       final newPosts = newDetail.postStream.posts
           .where((p) => !existingIds.contains(p.id))
           .toList();
-      final mergedPosts = [...currentPosts, ...newPosts];
+      final mergedPosts = [...latestPosts, ...newPosts];
       mergedPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
 
-      final currentStream = currentDetail.postStream.stream;
+      final latestStream = latestDetail.postStream.stream;
       final newStream = newDetail.postStream.stream;
-      final existingStreamIds = currentStream.toSet();
+      final existingStreamIds = latestStream.toSet();
       final newStreamIds = newStream
           .where((id) => !existingStreamIds.contains(id))
           .toList();
-      final mergedStream = [...currentStream, ...newStreamIds];
+      final mergedStream = [...latestStream, ...newStreamIds];
 
       _updateBoundaryState(mergedPosts, mergedStream);
 
-      if (!ref.mounted) return -1;
       state = AsyncValue.data(
-        currentDetail.copyWith(
+        latestDetail.copyWith(
           postStream: PostStream(
             posts: mergedPosts,
             stream: mergedStream,
-            gaps: currentDetail.postStream.gaps,
+            gaps: latestDetail.postStream.gaps,
           ),
         ),
       );

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:isolate';
 import 'dart:ui' as ui;
 
@@ -7,37 +8,34 @@ import 'package:flutter/painting.dart';
 import 'package:native_animated_image/native_animated_image.dart'
     show NativeAnimatedImageFfi, NativeAnimatedImageException;
 
+import '../utils/image_format.dart';
+import '../utils/scroll_busy_signal.dart';
+import 'android_avif_decoder.dart';
+import 'app_logger.dart';
 import 'avif_image_provider.dart';
 import 'blob_image_cache.dart';
+import 'dio_http_client.dart';
+import 'sticker_thumbnail_source.dart';
 
 // 与 native_animated_image 内部定义的错误码保持一致(Rust 端 ERR_UNSUPPORTED = -2),
 // dart 端没单独 export 这个常量,我们直接复用数字 — 这是 stable FFI contract。
 const int _kErrUnsupported = -2;
 
-/// 按 magic bytes 判断是不是 AVIF(ISO BMFF `ftyp` box,brand avif/avis/mif1/msf1)。
+/// 按 magic bytes 判断是不是 AVIF(见 [bytesLookLikeAvif])。
 ///
 /// 必须用 magic 而不是 URL 后缀分流:Discourse / CDN 可能给 `.gif` `.webp` 后缀
 /// 的 URL 实际内容是 AVIF,这种情况 URL 分流会让 AVIF bytes 进 Rust pipeline,
 /// 内部 magic bytes dispatch 会送到 zenavif (rav1d-safe),触发 ARM SIMD panic
 /// (mc_arm.rs:5905)整个 app crash。
-bool _bytesLookLikeAvif(Uint8List bytes) {
-  if (bytes.length < 12) return false;
-  // 'ftyp' at offset 4
-  if (bytes[4] != 0x66 || bytes[5] != 0x74 || bytes[6] != 0x79 || bytes[7] != 0x70) {
-    return false;
-  }
-  // brand at 8..12: avif | avis | mif1 | msf1
-  final b8 = bytes[8], b9 = bytes[9], b10 = bytes[10], b11 = bytes[11];
-  // 'avif'
-  if (b8 == 0x61 && b9 == 0x76 && b10 == 0x69 && b11 == 0x66) return true;
-  // 'avis'
-  if (b8 == 0x61 && b9 == 0x76 && b10 == 0x69 && b11 == 0x73) return true;
-  // 'mif1'
-  if (b8 == 0x6D && b9 == 0x69 && b10 == 0x66 && b11 == 0x31) return true;
-  // 'msf1'
-  if (b8 == 0x6D && b9 == 0x73 && b10 == 0x66 && b11 == 0x31) return true;
-  return false;
-}
+bool _bytesLookLikeAvif(Uint8List bytes) => bytesLookLikeAvif(bytes);
+
+bool _bytesLookLikePngOrJpeg(Uint8List bytes) =>
+    bytes.length >= 4 &&
+    ((bytes[0] == 0x89 &&
+            bytes[1] == 0x50 &&
+            bytes[2] == 0x4E &&
+            bytes[3] == 0x47) ||
+        (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF));
 
 /// 通用 sticker thumbnail provider — 单帧解码 + 缩放 + PNG cache。
 ///
@@ -53,14 +51,28 @@ bool _bytesLookLikeAvif(Uint8List bytes) {
 ///
 /// 完整动画解码(长按预览 / 大图查看)**不**走这个 provider —
 /// 那是另一套路径,见 [AvifImageProvider] 和 `NativeAnimatedImageProvider`。
-class StickerThumbnailProvider
-    extends ImageProvider<StickerThumbnailProvider> {
+class StickerThumbnailProvider extends ImageProvider<StickerThumbnailProvider> {
   const StickerThumbnailProvider(
     this.url, {
     required this.targetSize,
+    this.displayUrl,
     this.scale = 1.0,
     this.bucket = BlobImageCache.stickerOriginalBucket,
-  });
+    this.priority = DownloadPriority.normal,
+  }) : _keyGeneration = null;
+
+  const StickerThumbnailProvider._key(
+    this.url,
+    this.targetSize,
+    this.displayUrl,
+    this.scale,
+    this.bucket,
+    this.priority,
+    this._keyGeneration,
+  );
+
+  final DownloadPriority priority;
+  final int? _keyGeneration;
 
   /// 主动 cancel 所有 in-flight thumbnail decode。
   ///
@@ -74,6 +86,10 @@ class StickerThumbnailProvider
 
   final String url;
 
+  /// 市场条目的展示地址;与 [url] 不同时优先用它取缩略图源
+  /// (见 [StickerThumbnailSource])。缩略图缓存仍以 [url] 为键。
+  final String? displayUrl;
+
   /// 缩略图目标像素尺寸(长边)。首次解码后缩放到这个尺寸再存 PNG。
   final int targetSize;
 
@@ -82,8 +98,15 @@ class StickerThumbnailProvider
   /// 原文件所在 blob bucket(贴纸默认 stickerOriginal)。
   final String bucket;
 
-  /// URL 是否走得通这个 provider(AVIF / GIF / animated WebP / APNG)。
-  /// 静态图(PNG/JPEG)和其它格式应该走 `CachedNetworkImageProvider`。
+  /// 是否交给这个 provider 出缩略图。
+  ///
+  /// 贴纸 bucket 的任何格式都走这里:市场里的 JPEG/PNG 同样是 2000px 级
+  /// 原图,也要经 [StickerThumbnailSource] 取小图。其它 bucket 只接动态格式
+  /// (AVIF / GIF / animated WebP / APNG),静态图走 `BlobImageProvider`。
+  static bool handles(String url, String bucket) =>
+      bucket == BlobImageCache.stickerOriginalBucket || supports(url);
+
+  /// URL 是否是动态格式(AVIF / GIF / animated WebP / APNG)。
   static bool supports(String url) {
     try {
       final path = Uri.parse(url).path.toLowerCase();
@@ -100,147 +123,68 @@ class StickerThumbnailProvider
     }
   }
 
-  /// 批量预热缩略图缓存(sticker 面板打开时一次性 30 张这种场景)。
+  /// 批量预热与可见请求共用首帧任务，下载及各后端仍各自限流。
   ///
-  /// 关键优化:把 30 个 `Isolate.run` 调用换成 chunked batch(默认 8 张一组),
-  /// spawn 开销从 30× 摊到 ~4×。每个 chunk 之前调一次 [shouldContinue],
-  /// 用户切组 / 关 panel 时立即停下后续 chunk,避免无效 CPU。
-  ///
-  /// 已在 cache 或正在解的 URL 自动跳过,主 isolate 只做轻量 IO + ui.Image 创建。
+  /// [displayUrls] 与 [urls] 按下标对应(可省略)。
   static Future<void> precacheBatch(
     List<String> urls, {
     required int targetSize,
+    List<String?>? displayUrls,
     String bucket = BlobImageCache.stickerOriginalBucket,
     bool Function()? shouldContinue,
   }) async {
-    // 全程流水线:每张图「下载 → magic 分流 → 解码 → 写缩略图」独立
-    // 链式推进,不再是"全部下载完才开始解码"的两段式 —— 旧形态下载
-    // 串行(30 张 × 数百 ms = 十几秒)且总时长 = 下载总和 + 解码总和;
-    // 现在下载并发由 sticker 通道(3 槽)限,解码并发由 AVIF(4)/
-    // 非 AVIF worker pool 各自限,总时长 ≈ max(下载, 解码)。
-    //
-    // 分流关键不变:用**实际 magic bytes** 而不是 URL 后缀。CDN 给的
-    // .gif/.webp URL 实际内容可能是 AVIF,后缀分流会让 AVIF bytes 进
-    // Rust → crash。
-    //
-    // shouldContinue 在每张的下载前与解码前各检查一次,切组/关 panel
-    // 后在途任务自然收敛(已发起的单张下载/解码不可中断,跑完即停)。
-    Future<void> one(String url) async {
-      if (!supports(url)) return;
-      final thumbKey = _thumbnailCacheKey(url, targetSize);
-      if (_knownThumbnailKeys.contains(thumbKey)) return;
-      if (_pendingThumbnailTasks.containsKey(thumbKey)) return;
-      if (shouldContinue != null && !shouldContinue()) return;
-
-      try {
-        final cachedBytes = await _readCachedThumbnailBytes(thumbKey);
-        if (cachedBytes != null) return;
-
-        final bytes = await BlobImageCache.fetch(bucket, url);
-        if (shouldContinue != null && !shouldContinue()) return;
-
-        if (_bytesLookLikeAvif(bytes)) {
-          // AVIF → precache(_pendingThumbnailTasks 去重,与 grid 现场
-          // 解码互不重复;_avifSemaphore(4) 限流)
-          await precache(url, targetSize: targetSize, bucket: bucket);
-        } else {
-          // 非 AVIF → Rust worker pool(池内并发限流)
-          final reply = await _DecoderWorkerPool.instance.decode(bytes);
-          if (reply == null) return;
-          if (shouldContinue != null && !shouldContinue()) return;
-          await _writeThumbnailFromRustOrFallback(
-            url: url,
-            bytes: bytes,
-            reply: reply,
+    await Future.wait([
+      for (var i = 0; i < urls.length; i++)
+        if (shouldContinue == null || shouldContinue())
+          precache(
+            urls[i],
             targetSize: targetSize,
-          );
-        }
-      } on _ThumbnailCancelled {
-        // 面板关闭触发的取消,静默
-      } catch (e) {
-        debugPrint('[StickerThumbnail] prefetch failed $url: $e');
-      }
-    }
-
-    await Future.wait([for (final url in urls) one(url)]);
+            displayUrl: displayUrls?[i],
+            bucket: bucket,
+            shouldContinue: shouldContinue,
+          ),
+    ]);
   }
 
-  static Future<void> _writeThumbnailFromRustOrFallback({
-    required String url,
-    required Uint8List bytes,
-    required _DecodeReply reply,
-    required int targetSize,
-  }) async {
-    ui.Image? srcImage;
-    try {
-      if (reply.rgba != null) {
-        srcImage = await _rgbaToUiImage(reply.rgba!, reply.width, reply.height);
-      } else if (reply.unsupported) {
-        // Rust 不识别 → Flutter codec(静态 webp / png / jpeg)
-        try {
-          srcImage = await _decodeFirstFrameViaFlutterCodec(bytes);
-        } catch (e) {
-          debugPrint('[StickerThumbnail] both decoders failed $url: $e');
-          return;
-        }
-      } else {
-        // decode error or cancelled
-        return;
-      }
-      final displayImage =
-          (srcImage.width > targetSize || srcImage.height > targetSize)
-              ? await _resize(srcImage, targetSize)
-              : srcImage;
-      await _cacheThumbnail(
-        _thumbnailCacheKey(url, targetSize),
-        displayImage,
-      );
-      _knownThumbnailKeys.add(_thumbnailCacheKey(url, targetSize));
-      if (displayImage != srcImage) displayImage.dispose();
-    } finally {
-      srcImage?.dispose();
-    }
-  }
-
-  /// 单 URL 预热(已 cache 立即 short-circuit;in-flight 等同一个 future)。
-  ///
-  /// 用于用户实际访问 + 没命中 batch prefetch 的 cache miss 路径。
+  /// 预热等待首帧而非写盘；后台缓存自行持有图像。
   static Future<void> precache(
     String url, {
     required int targetSize,
+    String? displayUrl,
     String bucket = BlobImageCache.stickerOriginalBucket,
+    bool Function()? shouldContinue,
   }) async {
-    if (!supports(url)) return;
-
-    final thumbKey = _thumbnailCacheKey(url, targetSize);
-    if (_knownThumbnailKeys.contains(thumbKey)) return;
-
-    final cachedBytes = await _readCachedThumbnailBytes(thumbKey);
-    if (cachedBytes != null) return;
-
-    final pending = _pendingThumbnailTasks[thumbKey];
-    if (pending != null) {
-      await pending;
-      return;
-    }
-
-    final task = _warmThumbnail(
-      bucket: bucket,
-      url: url,
-      targetSize: targetSize,
-      thumbKey: thumbKey,
-    );
-    _pendingThumbnailTasks[thumbKey] = task;
+    if (!handles(url, bucket)) return;
     try {
-      await task;
-    } finally {
-      _pendingThumbnailTasks.remove(thumbKey);
+      final image = await _acquireThumbnail(
+        bucket: bucket,
+        url: url,
+        displayUrl: displayUrl,
+        targetSize: targetSize,
+        shouldContinue: shouldContinue,
+        visible: false,
+      );
+      image.dispose();
+    } on _ThumbnailCancelled {
+      // 预热取消不影响调用方。
+    } catch (e) {
+      debugPrint('[StickerThumbnail] prefetch failed $url: $e');
     }
   }
 
   @override
   Future<StickerThumbnailProvider> obtainKey(ImageConfiguration configuration) {
-    return SynchronousFuture<StickerThumbnailProvider>(this);
+    return SynchronousFuture<StickerThumbnailProvider>(
+      StickerThumbnailProvider._key(
+        url,
+        targetSize,
+        displayUrl,
+        scale,
+        bucket,
+        priority,
+        _thumbnailGeneration,
+      ),
+    );
   }
 
   @override
@@ -263,33 +207,23 @@ class StickerThumbnailProvider
   }
 
   Future<ImageInfo> _loadThumbnail(StickerThumbnailProvider key) async {
-    final thumbKey = _thumbnailCacheKey(key.url, key.targetSize);
-
-    // 快速路径:PNG 缓存命中 → Flutter 内置 PNG codec(毫秒级)
-    final cachedBytes = await _readCachedThumbnailBytes(thumbKey);
-    if (cachedBytes != null) {
-      return _decodeThumbnailBytes(cachedBytes, key.scale);
-    }
-
-    // 首次解码走预热,避免重复
-    await precache(
-      key.url,
-      targetSize: key.targetSize,
-      bucket: key.bucket,
-    );
-    final warmedBytes = await _readCachedThumbnailBytes(thumbKey);
-    if (warmedBytes != null) {
-      return _decodeThumbnailBytes(warmedBytes, key.scale);
-    }
-
-    // 缓存写入失败兜底:现场解 + 显示,不让用户看到空白
-    final displayImage = await _decodeFirstFrameImage(
+    final generation = _thumbnailGeneration;
+    Future<ui.Image> acquire() => _acquireThumbnail(
       bucket: key.bucket,
       url: key.url,
+      displayUrl: key.displayUrl,
       targetSize: key.targetSize,
+      priority: key.priority,
     );
-    unawaited(_cacheThumbnail(thumbKey, displayImage));
-    return ImageInfo(image: displayImage, scale: key.scale);
+    ui.Image image;
+    try {
+      image = await acquire();
+    } on _ThumbnailCancelled {
+      // 共享预热的 shouldContinue 可以单独取消；可见请求在同代重试一次。
+      if (generation != _thumbnailGeneration) rethrow;
+      image = await acquire();
+    }
+    return ImageInfo(image: image, scale: key.scale);
   }
 
   @override
@@ -297,13 +231,25 @@ class StickerThumbnailProvider
     if (identical(this, other)) return true;
     return other is StickerThumbnailProvider &&
         other.url == url &&
+        other.displayUrl == displayUrl &&
         other.bucket == bucket &&
         other.targetSize == targetSize &&
-        other.scale == scale;
+        other.scale == scale &&
+        other.priority == priority &&
+        other._keyGeneration == _keyGeneration;
   }
 
   @override
-  int get hashCode => Object.hash(url, bucket, targetSize, scale);
+  int get hashCode =>
+      Object.hash(
+        url,
+        displayUrl,
+        bucket,
+        targetSize,
+        scale,
+        priority,
+        _keyGeneration,
+      );
 
   @override
   String toString() =>
@@ -319,7 +265,12 @@ class StickerThumbnailProvider
 /// (配合 [AvifImageProvider.decodeFirstFrame] 单帧解码,每张就一次,
 /// 毫秒级)。早期"method channel 全帧 marshal 阻塞主线程必须限 1 并发"
 /// 的约束已不存在,放开到 4 让首开 30 张 AVIF 从串行 3-9s 变成秒级。
-final _avifSemaphore = _Semaphore(4);
+///
+/// Android 走原生 libavif 通道(每张单线程),同时只解 2 张:AV1 解码吃 CPU,
+/// 留出核给 UI / 光栅线程,一屏几十张冷图时滚动不至于被挤掉帧。
+final _avifSemaphore = _Semaphore(
+  !kIsWeb && defaultTargetPlatform == TargetPlatform.android ? 2 : 4,
+);
 
 /// 非 AVIF (GIF / WebP / APNG) 解码并发。decode 走 `_DecoderWorkerPool`
 /// (long-lived worker isolate)在后台串行,主 isolate 只做轻量 ui.Image
@@ -328,11 +279,7 @@ final _avifSemaphore = _Semaphore(4);
 /// 关键:跟 AVIF 用**独立** semaphore,AVIF 慢不会阻塞 GIF/WebP/APNG 解码。
 final _nonAvifSemaphore = _Semaphore(8);
 
-/// in-flight prefetch task,去重避免重复解
-final _pendingThumbnailTasks = <String, Future<void>>{};
-
-/// 已知 PNG cache 命中(进程级 in-memory 索引,跳过磁盘查询)
-final _knownThumbnailKeys = <String>{};
+final _thumbnailFrames = StickerThumbnailFirstFrameLoader();
 
 /// 生成号 — 每次 [StickerThumbnailProvider.cancelInflight] 调用 ++,
 /// `_decodeFirstFrameImage` 内部 await 链的多个检查点都 captures 起始号,
@@ -348,6 +295,7 @@ int _thumbnailGeneration = 0;
 /// `_decodeFirstFrameImage` 内部检查 generation,mismatch 即 throw 退出。
 void _bumpThumbnailGeneration() {
   _thumbnailGeneration++;
+  _thumbnailFrames.cancel();
 }
 
 class _ThumbnailCancelled implements Exception {
@@ -369,65 +317,228 @@ Future<Uint8List?> _readCachedThumbnailBytes(String thumbKey) async {
     thumbKey,
   );
   if (bytes == null) return null;
-  _knownThumbnailKeys.add(thumbKey);
   return bytes;
 }
 
-Future<ImageInfo> _decodeThumbnailBytes(
-  Uint8List bytes,
-  double scale,
-) async {
-  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-  final codec = await ui.instantiateImageCodecFromBuffer(buffer);
-  final frame = await codec.getNextFrame();
-  codec.dispose();
-  return ImageInfo(image: frame.image, scale: scale);
-}
+/// 首帧共享器：每个消费者独占 clone，任务只在解码或写盘期间保留原图。
+/// 注入解码和缓存操作，测试无需网络、磁盘或原生 AVIF 插件。
+@visibleForTesting
+class StickerThumbnailFirstFrameLoader {
+  final _tasks = <String, _SharedThumbnailFrame>{};
+  int _generation = 0;
 
-Future<void> _warmThumbnail({
-  required String bucket,
-  required String url,
-  required int targetSize,
-  required String thumbKey,
-}) async {
-  ui.Image? displayImage;
-  try {
-    displayImage = await _decodeFirstFrameImage(
-      bucket: bucket,
-      url: url,
-      targetSize: targetSize,
-    );
-    await _cacheThumbnail(thumbKey, displayImage);
-    _knownThumbnailKeys.add(thumbKey);
-  } finally {
-    displayImage?.dispose();
+  void cancel() {
+    _generation++;
+    // 旧任务自行收敛；新一代绝不加入旧任务。
+    _tasks.clear();
+  }
+
+  Future<ui.Image> load(
+    String key, {
+    required Future<ui.Image> Function() decode,
+    required Future<void> Function(ui.Image) cache,
+    DownloadPriority priority = DownloadPriority.normal,
+    bool visible = true,
+    bool Function()? shouldContinue,
+  }) async {
+    final generation = _generation;
+    final task = _tasks.putIfAbsent(key, _SharedThumbnailFrame.new);
+    if (priority == DownloadPriority.high) task.priority = priority;
+    task.hasVisibleRequest |= visible;
+    task.users++;
+    void release() {
+      if (task.users != 0 || task.writing) return;
+      if (identical(_tasks[key], task)) _tasks.remove(key);
+      task.image?.dispose();
+      task.image = null;
+    }
+
+    task.future ??= (() async {
+      final image = await decode();
+      if (generation != _generation ||
+          (!task.hasVisibleRequest && shouldContinue != null && !shouldContinue())) {
+        image.dispose();
+        throw const _ThumbnailCancelled();
+      }
+      task.image = image;
+      // 写盘持有独立句柄，UI dispose 不会影响编码。
+      final cacheImage = image.clone();
+      task.writing = true;
+      unawaited(
+        (() async {
+          try {
+            await cache(cacheImage);
+          } catch (_) {
+            // 缓存失败不重解原文件，也不影响首帧。
+          } finally {
+            cacheImage.dispose();
+            task.writing = false;
+            release();
+          }
+        })(),
+      );
+      return image;
+    })();
+    try {
+      final image = await task.future!;
+      if (generation != _generation) throw const _ThumbnailCancelled();
+      return image.clone();
+    } finally {
+      task.users--;
+      release();
+    }
   }
 }
+
+class _SharedThumbnailFrame {
+  Future<ui.Image>? future;
+  ui.Image? image;
+  int users = 0;
+  bool writing = false;
+  bool hasVisibleRequest = false;
+  DownloadPriority priority = DownloadPriority.normal;
+}
+
+Future<ui.Image> _acquireThumbnail({
+  required String bucket,
+  required String url,
+  String? displayUrl,
+  required int targetSize,
+  bool Function()? shouldContinue,
+  DownloadPriority priority = DownloadPriority.normal,
+  bool visible = true,
+}) {
+  final generation = _thumbnailGeneration;
+  final thumbKey = _thumbnailCacheKey(url, targetSize);
+  final taskKey = '$bucket:$thumbKey';
+  if (priority == DownloadPriority.high) {
+    BlobImageCache.bump(bucket, url);
+    if (bucket == BlobImageCache.stickerOriginalBucket) {
+      StickerThumbnailSource.bump(url, displayUrl, targetSize);
+    }
+  }
+  var cold = false;
+  Uint8List? coldEncoded;
+  _SharedThumbnailFrame? sharedTask;
+  bool canContinue() =>
+      (sharedTask?.hasVisibleRequest ?? visible) ||
+      shouldContinue == null || shouldContinue();
+  void checkCancel() {
+    if (generation != _thumbnailGeneration || !canContinue()) {
+      throw const _ThumbnailCancelled();
+    }
+  }
+
+  return _thumbnailFrames.load(
+    taskKey,
+    priority: priority,
+    visible: visible,
+    shouldContinue: shouldContinue,
+    decode: () async {
+      sharedTask = _thumbnailFrames._tasks[taskKey]!;
+      checkCancel();
+      final bytes = await _readCachedThumbnailBytes(thumbKey);
+      checkCancel();
+      if (bytes != null) return _decodeFirstFrameViaFlutterCodec(bytes);
+      cold = true;
+      final result = await _decodeFirstFrameImage(
+        bucket: bucket,
+        url: url,
+        displayUrl: displayUrl,
+        targetSize: targetSize,
+        shouldContinue: canContinue,
+        priority: () => sharedTask!.priority,
+      );
+      coldEncoded = result.encoded;
+      return result.image;
+    },
+    cache: (image) async {
+      if (!cold) return;
+      final encoded = coldEncoded;
+      if (encoded != null) {
+        // 手里已有编码好的小图,原样写盘:不碰 GPU、不重新编码
+        await BlobImageCache.write(
+          BlobImageCache.stickerThumbBucket,
+          thumbKey,
+          encoded,
+        );
+      } else {
+        // 只能把纹理从 GPU 读回再编码 PNG:放到滚动停下后一张张做
+        await _deferredThumbnailWrites.enqueue(
+          () => _cacheThumbnail(thumbKey, image),
+        );
+      }
+    },
+  );
+}
+
+/// 冷路径解码结果:图像 + 可原样写进缩略图缓存的已编码小图。
+///
+/// [encoded] 为空时只能把纹理从 GPU 读回再编码 PNG(要占光栅线程)。
+class _ColdThumbnail {
+  const _ColdThumbnail(this.image, this.encoded);
+  final ui.Image image;
+  final Uint8List? encoded;
+}
+
+/// 源字节本身就是合格缩略图(不超过目标尺寸的非 AVIF 小文件,例如缩放
+/// 代理返回的 WebP)时直接当缓存,超过这个大小宁可重新编码。
+const int _maxDirectCacheBytes = 96 * 1024;
 
 /// 从 cache 拿 bytes → backend dispatch 解第一帧 → 必要时缩放到 targetSize。
 ///
 /// 用 magic bytes 决定走 AVIF semaphore 还是非 AVIF semaphore。两者**独立**
 /// 限流,AVIF 慢不阻塞 GIF/WebP/APNG。
-Future<ui.Image> _decodeFirstFrameImage({
+Future<_ColdThumbnail> _decodeFirstFrameImage({
   required String bucket,
   required String url,
+  String? displayUrl,
   required int targetSize,
+  bool Function()? shouldContinue,
+  required DownloadPriority Function() priority,
 }) async {
   final startGen = _thumbnailGeneration;
   void checkCancel() {
-    if (_thumbnailGeneration != startGen) throw const _ThumbnailCancelled();
+    if (_thumbnailGeneration != startGen ||
+        (shouldContinue != null && !shouldContinue())) {
+      throw const _ThumbnailCancelled();
+    }
   }
 
   // 先把 bytes 拉出来,根据 magic 选 semaphore(不能用 URL 后缀 — CDN 可能
   // 给 `.gif/.webp` 后缀但实际是 AVIF)。bytes 读取本身是 IO async,不占
-  // semaphore 配额。
-  final bytes = await BlobImageCache.fetch(bucket, url);
+  // semaphore 配额。贴纸走缩略图取源链路(缩放代理 / 动画首帧),其它
+  // bucket 照旧取原文件。
+  final stopwatch = Stopwatch()..start();
+  final fetched = bucket == BlobImageCache.stickerOriginalBucket
+      ? await StickerThumbnailSource.fetchWithSource(
+          bucket: bucket,
+          url: url,
+          displayUrl: displayUrl,
+          targetSize: targetSize,
+          priority: priority,
+        )
+      : (
+          bytes: await BlobImageCache.fetch(bucket, url, priority: priority()),
+          source: 'original',
+        );
+  final bytes = fetched.bytes;
+  final fetchMs = stopwatch.elapsedMilliseconds;
   checkCancel();
 
   final isAvif = _bytesLookLikeAvif(bytes);
   final semaphore = isAvif ? _avifSemaphore : _nonAvifSemaphore;
+  var decoder = isAvif ? 'avif' : 'generic';
+  void report() => _reportSlowThumbnail(
+    url: url,
+    source: fetched.source,
+    decoder: decoder,
+    bytes: bytes.length,
+    fetchMs: fetchMs,
+    totalMs: stopwatch.elapsedMilliseconds,
+  );
 
-  await semaphore.acquire();
+  await semaphore.acquire(priority: priority);
   // 拿到 semaphore 槽后再检查 — 关 panel 后排队中的任务在这里立即
   // release 槽 + abort,不再发起新的解码;已经在跑的解码跑完即停。
   try {
@@ -437,19 +548,118 @@ Future<ui.Image> _decodeFirstFrameImage({
     rethrow;
   }
   ui.Image srcImage;
+  Uint8List? encoded;
+  var sourceExceedsTarget = true;
   try {
-    srcImage = await _decodeFirstFrame(url, bytes, targetSize: targetSize);
+    // Android 上 AVIF 由原生 libavif 在后台线程解成目标尺寸的 PNG:不让
+    // UI 线程等 IO 线程,也省掉之后从 GPU 读回编码;解不了再走老路。
+    final png = isAvif && AndroidAvifDecoder.isAvailable
+        ? await AndroidAvifDecoder.decodePng(bytes, maxDim: targetSize)
+        : null;
+    if (png != null) {
+      decoder = 'androidAvif';
+      encoded = png.png;
+      srcImage = await _decodeFirstFrameViaFlutterCodec(png.png);
+    } else {
+      (srcImage, sourceExceedsTarget) = await _decodeFirstFrame(
+        url,
+        bytes,
+        targetSize: targetSize,
+      );
+    }
   } finally {
     semaphore.release();
   }
-  checkCancel();
-
-  if (srcImage.width > targetSize || srcImage.height > targetSize) {
-    final resized = await _resize(srcImage, targetSize);
+  try {
+    checkCancel();
+    if (srcImage.width > targetSize || srcImage.height > targetSize) {
+      final resized = await _resize(srcImage, targetSize);
+      srcImage.dispose();
+      srcImage = resized;
+      checkCancel();
+    } else if (encoded == null &&
+        !isAvif &&
+        !sourceExceedsTarget &&
+        bytes.length <= _maxDirectCacheBytes) {
+      // 源文件本身就是合格的小图(例如缩放代理的 WebP),原样当缓存
+      encoded = bytes;
+    }
+    report();
+    return _ColdThumbnail(srcImage, encoded);
+  } catch (_) {
     srcImage.dispose();
-    return resized;
+    rethrow;
   }
-  return srcImage;
+}
+
+/// 冷加载慢(或开了详细日志)时记录取图来源与各段耗时,用于定位卡顿。
+/// 只记域名与数值,不记录完整地址。
+void _reportSlowThumbnail({
+  required String url,
+  required String source,
+  required String decoder,
+  required int bytes,
+  required int fetchMs,
+  required int totalMs,
+}) {
+  if (totalMs < 1000 && !AppLogger.verboseNotifier.value) return;
+  AppLogger.info(
+    '表情缩略图冷加载耗时',
+    tag: 'StickerThumb',
+    fields: {
+      'host': Uri.tryParse(url)?.host,
+      'source': source,
+      'decoder': decoder,
+      'bytes': bytes,
+      'fetchMs': fetchMs,
+      'decodeMs': totalMs - fetchMs,
+      'totalMs': totalMs,
+    },
+  );
+}
+
+/// 需要从 GPU 读回再编码的缩略图缓存写入:滚动中不做(读回要占光栅线程),
+/// 停下后一次一张。只是推迟落盘,不影响显示;积压过多时丢掉最早的
+/// (下次再冷加载即可)。
+final _deferredThumbnailWrites = _DeferredWriteQueue();
+
+class _DeferredWriteQueue {
+  static const int _maxPending = 60;
+  static const Duration _busyPoll = Duration(milliseconds: 300);
+
+  final _queue = Queue<(Future<void> Function(), Completer<void>)>();
+  bool _running = false;
+
+  Future<void> enqueue(Future<void> Function() write) {
+    final done = Completer<void>();
+    if (_queue.length >= _maxPending) _queue.removeFirst().$2.complete();
+    _queue.add((write, done));
+    unawaited(_pump());
+    return done.future;
+  }
+
+  Future<void> _pump() async {
+    if (_running) return;
+    _running = true;
+    try {
+      while (_queue.isNotEmpty) {
+        while (ScrollBusySignal.isBusy) {
+          await Future<void>.delayed(_busyPoll);
+        }
+        if (_queue.isEmpty) break;
+        final (write, done) = _queue.removeFirst();
+        try {
+          await write();
+        } catch (_) {
+          // 缓存写入失败不影响显示
+        } finally {
+          done.complete();
+        }
+      }
+    } finally {
+      _running = false;
+    }
+  }
 }
 
 /// 解第一帧。按**实际 magic bytes** dispatch backend:
@@ -461,14 +671,29 @@ Future<ui.Image> _decodeFirstFrameImage({
 ///   isolate),解码在 background isolate 串行,**主线程零 spawn 开销**。
 ///
 /// - **其它 / 静态格式**:worker 返 unsupported → Flutter 内置 codec fallback。
-Future<ui.Image> _decodeFirstFrame(
+///
+/// 返回首帧以及**源图**是否超过 [targetSize](解码期缩小后的图本身看不出
+/// 来,决定源文件能否原样当缓存要用它)。
+Future<(ui.Image, bool)> _decodeFirstFrame(
   String url,
   Uint8List bytes, {
-  int? targetSize,
+  required int targetSize,
 }) async {
+  bool exceeds(int w, int h) => w > targetSize || h > targetSize;
   // 必须按 magic 判,不能信 URL 后缀(CDN 可能给 .webp/.gif 后缀但实际是 AVIF)
   if (_bytesLookLikeAvif(bytes)) {
-    return _decodeAvifFirstFrame(bytes, url, targetSize: targetSize);
+    final image = await _decodeAvifFirstFrame(
+      bytes,
+      url,
+      targetSize: targetSize,
+    );
+    // AVIF 源文件从不原样当缓存,是否超限无所谓
+    return (image, true);
+  }
+  // PNG / JPEG 必然是静态首帧(APNG 的默认图就是首帧),worker 只会回
+  // unsupported,白走一趟 isolate 往返:直接交给引擎解码并在解码期缩小。
+  if (_bytesLookLikePngOrJpeg(bytes)) {
+    return _decodeFirstFrameViaFlutterCodecSized(bytes, targetSize);
   }
 
   final reply = await _DecoderWorkerPool.instance.decode(bytes);
@@ -476,12 +701,18 @@ Future<ui.Image> _decodeFirstFrame(
     throw StateError('decode cancelled: $url');
   }
   if (reply.unsupported) {
-    return _decodeFirstFrameViaFlutterCodec(bytes);
+    return _decodeFirstFrameViaFlutterCodecSized(bytes, targetSize);
   }
   if (reply.rgba == null) {
     throw StateError('decode failed: $url (${reply.error})');
   }
-  return _rgbaToUiImage(reply.rgba!, reply.width, reply.height);
+  final image = await _rgbaToUiImage(
+    reply.rgba!,
+    reply.width,
+    reply.height,
+    maxDim: targetSize,
+  );
+  return (image, exceeds(reply.width, reply.height));
 }
 
 Future<ui.Image> _decodeAvifFirstFrame(
@@ -497,18 +728,70 @@ Future<ui.Image> _decodeAvifFirstFrame(
 
 /// Flutter 内置 codec fallback:Rust pipeline 不识别的格式走这条
 /// (主要是静态 webp / png / jpeg)。只取第一帧,丢弃多余 codec 资源。
-Future<ui.Image> _decodeFirstFrameViaFlutterCodec(Uint8List bytes) async {
+///
+/// 给了 [targetSize] 时按长边 decode-time 降采样:市场里的 JPEG 多是
+/// 2000px 级,先全尺寸解码再缩放既费内存又慢。descriptor 在 codec 存活期
+/// 不能 dispose(codec 引用 generator),与引擎 `instantiateImageCodecWithSize`
+/// 一样只释放 buffer。
+Future<ui.Image> _decodeFirstFrameViaFlutterCodec(
+  Uint8List bytes, {
+  int? targetSize,
+}) async => (await _decodeViaFlutterCodec(bytes, targetSize)).$1;
+
+Future<(ui.Image, bool)> _decodeFirstFrameViaFlutterCodecSized(
+  Uint8List bytes,
+  int targetSize,
+) => _decodeViaFlutterCodec(bytes, targetSize);
+
+/// 返回首帧以及源图是否超过 [targetSize]。
+Future<(ui.Image, bool)> _decodeViaFlutterCodec(
+  Uint8List bytes,
+  int? targetSize,
+) async {
   final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-  final codec = await ui.instantiateImageCodecFromBuffer(buffer);
+  final descriptor = await ui.ImageDescriptor.encoded(buffer);
+  buffer.dispose();
+  int? targetWidth;
+  int? targetHeight;
+  if (targetSize != null &&
+      (descriptor.width > targetSize || descriptor.height > targetSize)) {
+    if (descriptor.width >= descriptor.height) {
+      targetWidth = targetSize;
+    } else {
+      targetHeight = targetSize;
+    }
+  }
+  final codec = await descriptor.instantiateCodec(
+    targetWidth: targetWidth,
+    targetHeight: targetHeight,
+  );
   try {
     final frame = await codec.getNextFrame();
-    return frame.image;
+    return (frame.image, targetWidth != null || targetHeight != null);
   } finally {
     codec.dispose();
   }
 }
 
-Future<ui.Image> _rgbaToUiImage(Uint8List rgba, int width, int height) {
+/// RGBA → ui.Image;给了 [maxDim] 时按长边在解码期缩小(引擎在后台线程
+/// 缩放),不再全尺寸建纹理后走 [_resize] 在光栅线程重画。
+Future<ui.Image> _rgbaToUiImage(
+  Uint8List rgba,
+  int width,
+  int height, {
+  int? maxDim,
+}) {
+  int? targetWidth;
+  int? targetHeight;
+  if (maxDim != null && (width > maxDim || height > maxDim)) {
+    if (width >= height) {
+      targetWidth = maxDim;
+      targetHeight = (height * maxDim / width).round().clamp(1, maxDim);
+    } else {
+      targetHeight = maxDim;
+      targetWidth = (width * maxDim / height).round().clamp(1, maxDim);
+    }
+  }
   final completer = Completer<ui.Image>();
   ui.decodeImageFromPixels(
     rgba,
@@ -516,6 +799,8 @@ Future<ui.Image> _rgbaToUiImage(Uint8List rgba, int width, int height) {
     height,
     ui.PixelFormat.rgba8888,
     (image) => completer.complete(image),
+    targetWidth: targetWidth,
+    targetHeight: targetHeight,
   );
   return completer.future;
 }
@@ -564,21 +849,26 @@ class _Semaphore {
 
   final int maxCount;
   int _current = 0;
-  final _queue = <Completer<void>>[];
+  final _queue =
+      <({Completer<void> ready, DownloadPriority Function() priority})>[];
 
-  Future<void> acquire() {
+  Future<void> acquire({required DownloadPriority Function() priority}) {
     if (_current < maxCount) {
       _current++;
       return SynchronousFuture(null);
     }
     final c = Completer<void>();
-    _queue.add(c);
+    _queue.add((ready: c, priority: priority));
     return c.future;
   }
 
   void release() {
     if (_queue.isNotEmpty) {
-      _queue.removeAt(0).complete();
+      // 入队后仍动态读取共享任务优先级，高优可见请求能提升预热队列项。
+      final high = _queue.indexWhere(
+        (item) => item.priority() == DownloadPriority.high,
+      );
+      _queue.removeAt(high < 0 ? 0 : high).ready.complete();
     } else {
       _current--;
     }

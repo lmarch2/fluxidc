@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 
 class MobileTopicWorkspaceAppBar extends StatelessWidget
@@ -72,7 +73,7 @@ class MobileTopicWorkspaceAppBar extends StatelessWidget
 /// 手机端工作区"已打开 N 个"数字方框按钮。
 ///
 /// 视觉：26×26 圆角 8 方框，弱化 outlineVariant border 配 surfaceContainerHigh
-/// 背景；数字变化时通过 [AnimatedSwitcher] 做 fade + scale 过渡。
+/// 背景；数字变化时通过 [BlurReplaceSwitcher] 做柔焦缩放过渡。
 class MobileWorkspaceCountButton extends StatelessWidget {
   const MobileWorkspaceCountButton({
     super.key,
@@ -98,28 +99,23 @@ class MobileWorkspaceCountButton extends StatelessWidget {
       visualDensity: VisualDensity.compact,
       icon: DecoratedBox(
         key: badgeKey,
-        decoration: BoxDecoration(
+        decoration: ShapeDecoration(
           color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.9),
-          border: Border.all(
-            color: colorScheme.outlineVariant.withValues(alpha: 0.6),
-            width: 1,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(8),
+            side: BorderSide(
+              color: colorScheme.outlineVariant.withValues(alpha: 0.6),
+              width: 1,
+            ),
           ),
-          borderRadius: BorderRadius.circular(8),
         ),
         child: SizedBox(
           width: 26,
           height: 26,
           child: Center(
-            child: AnimatedSwitcher(
+            child: BlurReplaceSwitcher(
+              preset: BlurTransitionPreset.micro,
               duration: const Duration(milliseconds: 180),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              transitionBuilder: (child, animation) {
-                return FadeTransition(
-                  opacity: animation,
-                  child: ScaleTransition(scale: animation, child: child),
-                );
-              },
               child: Text(
                 count.toString(),
                 key: ValueKey<int>(count),

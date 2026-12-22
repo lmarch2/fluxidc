@@ -1,12 +1,23 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_submission_snapshot.dart';
+
+import '../widgets/markdown_editor/uploads/upload_task_labels.dart';
+import '../widgets/markdown_editor/composer_chrome.dart';
+import '../widgets/markdown_editor/composer_header_actions.dart';
+import '../utils/platform_utils.dart';
+
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxdo/widgets/common/error_view.dart';
-import 'package:fluxdo/widgets/common/progressive_top_blur.dart';
+import 'package:fluxdo/widgets/common/top_fade_scrim.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_page_chrome.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_shortcuts.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_close_confirmation.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_switch_fade.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_workbench.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_view_mode_switcher.dart';
 import 'package:fluxdo/widgets/markdown_editor/markdown_editor.dart';
 import 'package:fluxdo/widgets/markdown_editor/rich_composer/rich_composer_editor.dart';
 import 'package:fluxdo/models/category.dart';
@@ -21,6 +32,7 @@ import 'package:fluxdo/widgets/common/character_counts_overlay.dart';
 import 'package:fluxdo/services/toast_service.dart';
 import 'package:fluxdo/widgets/markdown_editor/markdown_renderer.dart';
 import 'package:fluxdo/widgets/topic/topic_editor_helpers.dart';
+
 import '../l10n/s.dart';
 
 /// 编辑话题结果
@@ -60,11 +72,42 @@ class EditTopicPage extends ConsumerStatefulWidget {
 
 class _EditTopicPageState extends ConsumerState<EditTopicPage> {
   final _formKey = GlobalKey<FormState>();
+  final _chrome = ComposerChromeController();
+  double get _topChromeInset =>
+      TopFadeScrim.barHeightFor(context) +
+      (PlatformUtils.isDesktop &&
+              MediaQuery.sizeOf(context).width <
+                  ComposerPageGrid.expandedWidth &&
+              !_isPrivateMessage
+          ? 56
+          : 0);
+
   final _titleController = TextEditingController();
   final _contentController = TextEditingController();
-  final _contentFocusNode = FocusNode();
+  late final Listenable _popScopeListenable = Listenable.merge([
+    _titleController,
+    _contentController,
+  ]);
+  // 双模编辑器标题与正文均各自持有独立 FocusNode：
+  // 切换瞬间新节点从 false→true 触发焦点回调打开 IME 连接，无缝顶替保活客户端。
+  final _richTitleFocusNode = FocusNode(debugLabel: 'EditTopicRichTitleFocus');
+  final _sourceTitleFocusNode = FocusNode(
+    debugLabel: 'EditTopicSourceTitleFocus',
+  );
+  final _richFocusNode = FocusNode(debugLabel: 'EditTopicRichFocus');
+  final _sourceFocusNode = FocusNode(debugLabel: 'EditTopicSourceFocus');
+  FocusNode get _contentFocusNode =>
+      (ref.read(preferencesProvider).useRichComposer && !_richFallback)
+      ? _richFocusNode
+      : _sourceFocusNode;
   final _editorKey = GlobalKey<MarkdownEditorState>();
   final _richKey = GlobalKey<RichComposerEditorState>();
+  final _switchTransition = ComposerSwitchTransitionController();
+  double? _pendingSwitchScrollFraction;
+  double? _pendingSwitchHeldKeyboardHeight;
+  bool _pendingFocusAfterSwitch = false;
+  bool _pendingTitleFocusAfterSwitch = false;
+  int? _pendingSwitchToken;
 
   Category? _selectedCategory;
   List<String> _selectedTags = [];
@@ -75,8 +118,58 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
   /// 富文本降级态(导入门禁不过/用户主动切源码;可经工具栏切回)。
   bool _richFallback = false;
+  bool _pendingRichSwitch = false;
+  bool _allowClose = false;
+  bool _closePending = false;
 
-  final PageController _pageController = PageController();
+  Future<void> _closeWithCurrentContent(dynamic result) async {
+    if (_closePending || _allowClose) return;
+    _closePending = true;
+    try {
+      if (!_isSubmitting) {
+        final ready = _richKey.currentState?.prepareToClose() ?? true;
+        if (!ready || _hasUnsavedChanges) {
+          final discard = await confirmComposerDiscard(
+            context,
+            synchronizationFailed: !ready,
+          );
+          if (!mounted || !discard) return;
+          _richKey.currentState?.prepareForDocumentReplacement();
+        }
+      }
+      if (!mounted) return;
+      setState(() => _allowClose = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).pop(result);
+      });
+    } finally {
+      _closePending = false;
+    }
+  }
+
+  bool get _hasUnsavedChanges =>
+      (_canEditMetadata &&
+          (_titleController.text.trim() != _originalTitle ||
+              (!_isPrivateMessage &&
+                  ((_selectedCategory != null &&
+                          _selectedCategory!.id != _originalCategoryId) ||
+                      !_listEquals(_selectedTags, _originalTags ?? []))))) ||
+      (_canEditContent && _contentController.text != (_originalContent ?? ''));
+
+  /// 富文本未就绪或导出失败时，绝不能消费 controller 中的旧镜像。
+  bool _flushRichContent() {
+    final rich = _richKey.currentState;
+    final ready = rich != null
+        ? rich.flushToController()
+        : (_showPreview ||
+              _richFallback ||
+              !ref.read(preferencesProvider).useRichComposer);
+    if (!ready) {
+      ToastService.showError(S.current.composer_syncFailed);
+    }
+    return ready;
+  }
+
   int _contentLength = 0;
 
   // 首贴（可能从 widget 传入，也可能异步加载）
@@ -190,11 +283,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
   @override
   void dispose() {
-    _pageController.dispose();
+    _switchTransition.dispose();
+    _chrome.dispose();
     _titleController.dispose();
     _titleController.removeListener(_updateTitleLength);
     _contentController.dispose();
-    _contentFocusNode.dispose();
+    _richTitleFocusNode.dispose();
+    _sourceTitleFocusNode.dispose();
+    _richFocusNode.dispose();
+    _sourceFocusNode.dispose();
     super.dispose();
   }
 
@@ -231,27 +328,167 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     _refreshMinContentLength();
   }
 
-  void _togglePreview() {
-    if (_showPreview) {
-      _pageController.animateToPage(
-        0,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeInOut,
-      );
-    } else {
-      _pageController.animateToPage(
-        1,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeInOut,
-      );
-      FocusScope.of(context).unfocus();
+  /// 当前视图档位（富文本/源码/预览）。见 create_topic_page 同名注释。
+  ComposerViewMode get _viewMode {
+    if (_showPreview) return ComposerViewMode.preview;
+    final rich = ref.read(preferencesProvider).useRichComposer;
+    return (rich && !_richFallback)
+        ? ComposerViewMode.rich
+        : ComposerViewMode.source;
+  }
+
+  bool get _hasPendingUploads =>
+      (_editorKey.currentState?.hasPendingUploads ?? false) ||
+      (_richKey.currentState?.hasPendingUploads ?? false);
+
+  void _setViewMode(ComposerViewMode next) {
+    if (next == _viewMode) return;
+    if (next == ComposerViewMode.preview) {
+      _togglePreview();
+      return;
+    }
+    final currentEditorMode =
+        (ref.read(preferencesProvider).useRichComposer && !_richFallback)
+        ? ComposerViewMode.rich
+        : ComposerViewMode.source;
+    final switchingEditor = next != currentEditorMode;
+    if (switchingEditor && _hasPendingUploads) {
+      ToastService.showInfo(context.l10n.editorUploads_pendingSwitchMode);
+      return;
+    }
+    final hadFocus = _richFocusNode.hasFocus || _sourceFocusNode.hasFocus;
+    final hadTitleFocus =
+        _richTitleFocusNode.hasFocus || _sourceTitleFocusNode.hasFocus;
+    if (!_flushRichContent()) return;
+    _editorKey.currentState?.closeEmojiPanel();
+    _richKey.currentState?.closeEmojiPanel();
+    final waitingRich = switchingEditor && next == ComposerViewMode.rich;
+    if (switchingEditor) {
+      _pendingSwitchScrollFraction = currentEditorMode == ComposerViewMode.rich
+          ? _richKey.currentState?.scrollFraction
+          : _editorKey.currentState?.scrollFraction;
+      final currentKeyboard = MediaQuery.viewInsetsOf(context).bottom;
+      final keepKeyboardAlive =
+          !PlatformUtils.isDesktop &&
+          (hadFocus || hadTitleFocus) &&
+          currentKeyboard > 0;
+      _pendingSwitchHeldKeyboardHeight = keepKeyboardAlive
+          ? currentKeyboard
+          : null;
+      _pendingFocusAfterSwitch = hadFocus;
+      _pendingTitleFocusAfterSwitch = hadTitleFocus;
+      if (!_showPreview) {
+        _pendingSwitchToken = _switchTransition.captureBeforeSwitch(
+          waitForReady: waitingRich,
+          keepKeyboardAlive: keepKeyboardAlive,
+        );
+      } else {
+        _pendingSwitchToken = null;
+        _switchTransition.cancelPending();
+      }
+    }
+    setState(() {
+      _showPreview = false;
+      _pendingRichSwitch = next == ComposerViewMode.rich;
+      _richFallback = next == ComposerViewMode.source;
+    });
+    if ((hadFocus || hadTitleFocus) && !waitingRich) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final restoreBody = _pendingFocusAfterSwitch;
+        final restoreTitle = _pendingTitleFocusAfterSwitch;
+        _pendingFocusAfterSwitch = false;
+        _pendingTitleFocusAfterSwitch = false;
+        if (restoreTitle && !_sourceTitleFocusNode.hasFocus) {
+          _sourceTitleFocusNode.requestFocus();
+        } else if (restoreBody && !_sourceFocusNode.hasFocus) {
+          _sourceFocusNode.requestFocus();
+        }
+      });
     }
   }
 
+  void _handleRichEditorReady() {
+    final token = _pendingSwitchToken;
+    _pendingSwitchToken = null;
+    _switchTransition.markReady(token);
+    final restoreBody = _pendingFocusAfterSwitch;
+    final restoreTitle = _pendingTitleFocusAfterSwitch;
+    _pendingFocusAfterSwitch = false;
+    _pendingTitleFocusAfterSwitch = false;
+    if (!mounted) return;
+    if (restoreTitle && !_richTitleFocusNode.hasFocus) {
+      _richTitleFocusNode.requestFocus();
+    } else if (restoreBody && !_richFocusNode.hasFocus) {
+      _richFocusNode.requestFocus();
+    }
+  }
+
+  bool _previewHadFocus = false;
+
+  void _togglePreview() {
+    final leaving = _showPreview;
+    if (!leaving) {
+      _switchTransition.cancelPending();
+      _pendingSwitchToken = null;
+      _previewHadFocus = _contentFocusNode.hasFocus;
+      if (!_flushRichContent()) return;
+      _editorKey.currentState?.closeEmojiPanel();
+      _richKey.currentState?.closeEmojiPanel();
+      FocusScope.of(context).unfocus();
+    }
+    setState(() => _showPreview = !leaving);
+    if (leaving && _previewHadFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _editorKey.currentState?.resumeEditing();
+        _richKey.currentState?.resumeEditing();
+      });
+    }
+  }
+
+  void _showQuickPanel() {
+    if (_showPreview) _togglePreview();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _editorKey.currentState?.showQuickPanel();
+      _richKey.currentState?.showQuickPanel();
+    });
+  }
+
+  List<Object?> _submissionValues() => [
+    _contentController.text,
+    _titleController.text,
+    _selectedCategory?.id,
+    ..._selectedTags,
+  ];
+
+  bool _submissionPending = false;
+
   Future<void> _submit() async {
+    if (_submissionPending || _isSubmitting || _closePending || _allowClose) {
+      return;
+    }
+    _submissionPending = true;
+    try {
+      await _submitChecked();
+    } finally {
+      _submissionPending = false;
+    }
+  }
+
+  Future<void> _submitChecked() async {
+    if (_hasPendingUploads) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(UploadTaskLabels.of(context).pendingSubmit)),
+      );
+      return;
+    }
+
     // 富文本模式:镜像 debounce 窗口内提交也不丢内容,先强制序列化
-    _richKey.currentState?.flushToController();
-    if (!_formKey.currentState!.validate()) {
+    if (!_flushRichContent()) return;
+    final approved = ComposerSubmissionSnapshot(_submissionValues());
+    if (_formKey.currentState?.validate() != true) {
       // 预览模式下验证错误不可见，切回编辑模式并提示
       if (_showPreview) {
         _togglePreview();
@@ -274,6 +511,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
             isPrivateMessage: _isPrivateMessage,
             isPmWithNonHumanUser: widget.topicDetail.pmWithNonHumanUser,
           );
+      if (!mounted || _closePending || _allowClose) return;
       final contentText = _contentController.text.trim();
       if (contentText.isEmpty) {
         if (_showPreview) _togglePreview();
@@ -309,6 +547,13 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
       return;
     }
 
+    if (!mounted || _closePending || _allowClose) return;
+    if (!approved.verify(
+      synchronize: _flushRichContent,
+      read: _submissionValues,
+    )) {
+      return;
+    }
     setState(() => _isSubmitting = true);
 
     try {
@@ -341,6 +586,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
         );
       }
 
+      // 元数据请求也可能等待网络；正文写入前不能发送等待期间的旧快照。
+      if (!mounted || _allowClose) return;
+      if (!approved.verify(
+        synchronize: _flushRichContent,
+        read: _submissionValues,
+      )) {
+        return;
+      }
+
       // 更新首贴内容（如果有变化且有权限）
       Post? updatedPost;
       if (contentChanged && _firstPost != null) {
@@ -350,7 +604,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
         );
       }
 
-      if (!mounted) return;
+      if (!mounted || _allowClose) return;
 
       // 返回编辑结果
       Navigator.of(context).pop(
@@ -380,6 +634,25 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     return true;
   }
 
+  Widget? _buildPageMetadata(
+    List<Category> categories,
+    bool canTagTopics,
+    AsyncValue<List<String>> tagsAsync,
+  ) {
+    if (_isPrivateMessage) return null;
+    return ComposerMetaBar(
+      category: _selectedCategory,
+      categories: categories,
+      onCategorySelected: _onCategorySelected,
+      showTags: canTagTopics,
+      selectedTags: _selectedTags,
+      allTags: tagsAsync.value ?? const [],
+      onTagsChanged: (tags) => setState(() => _selectedTags = tags),
+      enabled: _canEditMetadata && !_isSubmitting,
+      floating: true,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final categoriesAsync = ref.watch(categoriesProvider);
@@ -392,57 +665,119 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
         ? (ref.watch(minPmTitleLengthProvider).value ?? 2)
         : (ref.watch(minTopicTitleLengthProvider).value ?? 15);
 
-    final page = PopScope(
-      canPop: !_showEmojiPanel,
+    final desktop = PlatformUtils.isDesktop;
+    // 顶栏与正文的布局网格
+    final grid = ComposerPageGrid.of(context);
+    final inlineProperties = desktop && grid.expanded;
+    final metadata = _buildPageMetadata(
+      categoriesAsync.value ?? const [],
+      canTagTopics,
+      tagsAsync,
+    );
+    final richActive =
+        _canEditContent &&
+        ref.watch(preferencesProvider).useRichComposer &&
+        !_richFallback &&
+        !_showPreview;
+    final page = ReactivePopScope<dynamic>(
+      listenable: _popScopeListenable,
+      // 非富文本且无未保存改动时同步放行，支持 Android 预测式返回；
+      // 标题/正文一有变化同帧同步翻回 false，杜绝未保存修改丢失。
+      canPop: () =>
+          (_allowClose || (!richActive && !_hasUnsavedChanges)) &&
+          !_showEmojiPanel,
       onPopInvokedWithResult: (bool didPop, dynamic result) async {
         if (didPop) return;
+        if (!_showEmojiPanel) {
+          _closeWithCurrentContent(result);
+          return;
+        }
         _editorKey.currentState?.closeEmojiPanel();
         _richKey.currentState?.closeEmojiPanel();
       },
       child: Scaffold(
-        resizeToAvoidBottomInset: false,
-        // 顶栏渐变模糊(创建页同款):AppBar 纯透明只承载功能件,
-        // 模糊/遮罩由 body Stack 顶部的 ProgressiveTopBlur 提供
+        // 仅编辑话题属性时没有底部编辑工具栏，由 Scaffold 避让键盘。
+        resizeToAvoidBottomInset: !_canEditContent,
+        // 顶栏渐隐(创建页同款):AppBar 纯透明只承载功能件,
+        // 遮罩由 body Stack 顶部的 TopFadeScrim 提供
         extendBodyBehindAppBar: true,
-        appBar: AppBar(
-          title: Text(
-            _isPrivateMessage
-                ? context.l10n.editTopic_editPm
-                : context.l10n.editTopic_editTopic,
-          ),
-          backgroundColor: Colors.transparent,
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          scrolledUnderElevation: 0,
-          // 透明背景下 Material 推导不出状态栏图标亮暗(会给成浅色
-          // 图标,浅色主题下隐形),按主题显式指定
-          systemOverlayStyle: theme.brightness == Brightness.dark
-              ? SystemUiOverlayStyle.light
-              : SystemUiOverlayStyle.dark,
-          actions: [
-            Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: FilledButton(
-                onPressed: (_isSubmitting || _isLoadingContent)
-                    ? null
-                    : _submit,
-                style: FilledButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+        appBar: ComposerAutoHideAppBar(
+          child: AppBar(
+            centerTitle: false, // 同 create_topic_page：窄屏标题让位给右侧功能件
+            // 返回键与标题按网格定位（ComposerPageGrid）
+            automaticallyImplyLeading: false,
+            leading: grid.leading,
+            leadingWidth: grid.leadingWidth,
+            titleSpacing: grid.titleSpacing,
+            title: Row(
+              children: [
+                Flexible(
+                  child: ComposerBarTitle(
+                    child: Text(
+                      _isPrivateMessage
+                          ? context.l10n.editTopic_editPm
+                          : context.l10n.editTopic_editTopic,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ),
-                child: _isSubmitting
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : Text(context.l10n.common_save),
-              ),
+                if (inlineProperties && metadata != null) ...[
+                  const SizedBox(width: 20),
+                  Flexible(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 390),
+                      child: TextFieldTapRegion(child: metadata),
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ],
+            bottom: desktop && !inlineProperties && metadata != null
+                ? PreferredSize(
+                    preferredSize: const Size.fromHeight(56),
+                    child: Padding(
+                      // 与标题、正文同一条左边
+                      padding: EdgeInsets.fromLTRB(
+                        grid.contentStart,
+                        0,
+                        grid.end,
+                        12,
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextFieldTapRegion(child: metadata),
+                      ),
+                    ),
+                  )
+                : null,
+            backgroundColor: Colors.transparent,
+            surfaceTintColor: Colors.transparent,
+            elevation: 0,
+            scrolledUnderElevation: 0,
+            // 透明背景下 Material 推导不出状态栏图标亮暗(会给成浅色
+            // 图标,浅色主题下隐形),按主题显式指定
+            systemOverlayStyle: ComposerAutoHideAppBar.overlayStyle(
+              theme.brightness,
+            ),
+            actions: [
+              ComposerHeaderActions(
+                availableWidth:
+                    MediaQuery.sizeOf(context).width -
+                    MediaQuery.paddingOf(context).horizontal,
+                floating: true,
+                endInset: grid.end,
+                submitLabel: context.l10n.common_save,
+                submitIcon: Symbols.check_rounded,
+                onSubmit: (_isSubmitting || _isLoadingContent) ? null : _submit,
+                submitting: _isSubmitting,
+                previewing: _showPreview,
+                onTogglePreview:
+                    !_isSubmitting && !_isLoadingContent && _canEditContent
+                    ? _togglePreview
+                    : null,
+              ),
+            ],
+          ),
         ),
         body: Stack(
           children: [
@@ -463,14 +798,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                       onRetry: () => ref.invalidate(categoriesProvider),
                     ),
                   ),
-            // 顶栏渐变模糊:内容从透明 AppBar 下滚过,模糊+遮罩自上
-            // 而下消散到全透明(尾巴伸出 AppBar 下缘 36pt)
+            // 顶栏渐隐:内容从透明 AppBar 下滚过,遮罩自上而下渐隐到
+            // 全透明(尾巴伸出 AppBar 下缘)
             Positioned(
               top: 0,
               left: 0,
               right: 0,
-              child: ProgressiveTopBlur(
-                height: ProgressiveTopBlur.heightFor(context),
+              child: ComposerTopFade(
+                height: _topChromeInset + TopFadeScrim.tail,
+                statusBarHeight: MediaQuery.viewPaddingOf(context).top,
               ),
             ),
           ],
@@ -482,12 +818,18 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     // 标题/标签输入框时同样生效;守卫与保存按钮一致。
     return CallbackShortcuts(
       bindings: {
+        for (final activator in composerQuickPanelActivators())
+          activator: _showQuickPanel,
         for (final activator in composerSubmitActivators())
           activator: () {
             if (!_isSubmitting && !_isLoadingContent) _submit();
           },
       },
-      child: page,
+      child: ComposerChromeScope(
+        controller: _chrome,
+        topInset: _topChromeInset,
+        child: page,
+      ),
     );
   }
 
@@ -503,13 +845,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     }
 
     // 标题输入(编辑分支 header 与无权限分支共用)
-    Widget buildTitleField() {
+    Widget buildTitleField({FocusNode? titleFocusNode}) {
       // 标题字数提示悬浮在输入框右下角(与正文同一套做法):
       // 不占布局空间,标题为空或已达标时完全不出现
       return Stack(
         children: [
           TextFormField(
             controller: _titleController,
+            focusNode: titleFocusNode,
+            autofocus: _pendingTitleFocusAfterSwitch,
             enabled: _canEditMetadata,
             decoration: InputDecoration(
               hintText: context.l10n.createTopic_titleHint,
@@ -519,13 +863,12 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                 ),
                 fontWeight: FontWeight.normal,
               ),
-              border: InputBorder.none,
               contentPadding: EdgeInsets.zero,
               isDense: true,
-            ),
+            ).withoutBorder(),
             style: theme.textTheme.headlineSmall?.copyWith(
-              fontWeight: FontWeight.w900,
-              letterSpacing: -0.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0,
               color: _canEditMetadata
                   ? null
                   : theme.colorScheme.onSurfaceVariant,
@@ -533,13 +876,12 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
             maxLines: null,
             maxLength: 200,
             // 计数改用悬浮层(见下方 Stack),这里不占位
-            buildCounter:
-                (
-                  context, {
-                  required currentLength,
-                  required isFocused,
-                  maxLength,
-                }) => null,
+            buildCounter: (
+              context, {
+              required currentLength,
+              required isFocused,
+              maxLength,
+            }) => null,
             validator: _canEditMetadata
                 ? (value) {
                     if (value == null || value.trim().isEmpty) {
@@ -627,12 +969,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
     // 滚动头部(编辑分支):透明 AppBar 避让 + 标题。写作流只留
     // 标题+正文,分类/标签/字数在底部 ComposerMetaBar 常驻
-    Widget buildComposerHeader() {
-      // 含消散尾巴:初始态标题不被渐变层遮,滚动时才进消散区
-      final topInset = ProgressiveTopBlur.heightFor(context);
-      return Padding(
-        padding: EdgeInsets.fromLTRB(20, topInset + 10, 20, 0),
-        child: buildTitleField(),
+    Widget buildComposerHeader({required FocusNode titleFocusNode}) {
+      // 首屏让出顶栏;渐隐遮罩只在内容滚到栏下时出现
+      final topInset = _topChromeInset;
+      return ComposerReadingPadding(
+        vertical: EdgeInsets.only(
+          top: topInset + ComposerChromeScope.contentGap,
+          bottom: 16,
+        ),
+        child: buildTitleField(titleFocusNode: titleFocusNode),
       );
     }
 
@@ -653,15 +998,16 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
     // 如果没有内容编辑权限，不需要 PageView，直接显示表单 + 渲染后的内容
     if (!_canEditContent) {
+      final safePadding = MediaQuery.paddingOf(context);
       return Form(
         key: _formKey,
         child: ListView(
           padding: EdgeInsets.fromLTRB(
-            20,
-            // 透明 AppBar+消散尾巴避让
-            ProgressiveTopBlur.heightFor(context) + 16,
-            20,
-            16,
+            20 + safePadding.left,
+            // 透明 AppBar 避让
+            _topChromeInset + ComposerChromeScope.contentGap,
+            20 + safePadding.right,
+            16 + safePadding.bottom,
           ),
           children: [
             buildMetadataSection(),
@@ -673,118 +1019,140 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
       );
     }
 
-    // 有内容编辑权限时，使用 PageView 支持编辑/预览切换
+    // 编辑器常驻，预览覆盖显示，避免卸载撤销历史。
     return Stack(
       children: [
         Column(
           children: [
             Expanded(
-              child: PageView(
-                controller: _pageController,
-                allowImplicitScrolling: true,
-                onPageChanged: (index) {
-                  setState(() {
-                    _showPreview = index == 1;
-                  });
-                  if (_showPreview) {
-                    FocusScope.of(context).unfocus();
-                    _editorKey.currentState?.closeEmojiPanel();
-                    _richKey.currentState?.closeEmojiPanel();
-                  }
-                },
-                children: [
-                  // Page 0: 编辑模式 —— 标题/标签/字数打包为 header
-                  // 注入编辑器滚动流,与正文同滚(创建页同款)。
-                  // ComposerSwitchFade 无并存直切+淡入:防双模并存 IME
-                  // 交接竞态(说明见 create_topic_page 同位注释)
-                  Form(
-                    key: _formKey,
-                    child: ComposerSwitchFade(
-                      child:
-                          (ref.watch(preferencesProvider).useRichComposer &&
-                              !_richFallback)
-                          ? (_isLoadingContent
-                                ? const SizedBox.shrink()
-                                : RichComposerEditor(
-                                    key: _richKey,
-                                    header: buildComposerHeader(),
-                                    metaBar: buildMetaBar(),
-                                    bodyOverlay: CharacterCountsOverlay(
-                                      length: _contentLength,
-                                      minimumLength: _minContentLength,
-                                    ),
-                                    controller: _contentController,
-                                    focusNode: _contentFocusNode,
-                                    hintText:
-                                        context.l10n.createTopic_contentHint,
-                                    emojiPanelHeight: 350,
-                                    onEmojiPanelChanged: (show) {
-                                      setState(() => _showEmojiPanel = show);
-                                    },
-                                    mentionDataSource: (term) => ref
-                                        .read(discourseServiceProvider)
-                                        .searchUsers(
-                                          term: term,
-                                          categoryId: _selectedCategory?.id,
-                                          includeGroups: !_isPrivateMessage,
-                                        ),
-                                    onFallbackToPlain: () {
-                                      if (mounted) {
-                                        setState(() => _richFallback = true);
-                                      }
-                                    },
-                                    onSwitchToSource: () {
-                                      if (mounted) {
-                                        setState(() => _richFallback = true);
-                                      }
-                                    },
-                                  ))
-                          : MarkdownEditor(
-                              key: _editorKey,
-                              header: buildComposerHeader(),
-                              metaBar: buildMetaBar(),
-                              bodyOverlay: CharacterCountsOverlay(
-                                length: _contentLength,
-                                minimumLength: _minContentLength,
-                              ),
-                              controller: _contentController,
-                              focusNode: _contentFocusNode,
-                              hintText: context.l10n.createTopic_contentHint,
-                              expands: true,
-                              emojiPanelHeight: 350,
-                              onTogglePreview: _togglePreview,
-                              isPreview: _showPreview,
-                              onEmojiPanelChanged: (show) {
-                                setState(() => _showEmojiPanel = show);
-                              },
-                              onSwitchToRich:
-                                  ref.watch(preferencesProvider).useRichComposer
-                                  ? () {
-                                      if (mounted) {
-                                        setState(() => _richFallback = false);
-                                      }
-                                    }
-                                  : null,
-                              mentionDataSource: (term) => ref
-                                  .read(discourseServiceProvider)
-                                  .searchUsers(
-                                    term: term,
-                                    categoryId: _selectedCategory?.id,
-                                    includeGroups: !_isPrivateMessage,
+              child: ComposerPreviewPane(
+                previewing: _showPreview,
+                editor: Form(
+                  key: _formKey,
+                  child: ComposerSwitchFade(
+                    controller: _switchTransition,
+                    child:
+                        (ref.watch(preferencesProvider).useRichComposer &&
+                            !_richFallback)
+                        ? (_isLoadingContent
+                              ? const SizedBox.shrink()
+                              : RichComposerEditor(
+                                  key: _richKey,
+                                  autofocus: !_pendingTitleFocusAfterSwitch,
+                                  initialScrollFraction:
+                                      _pendingSwitchScrollFraction,
+                                  initialHeldKeyboardHeight:
+                                      _pendingSwitchHeldKeyboardHeight,
+                                  onReady: _handleRichEditorReady,
+                                  onSwitchToSource: () =>
+                                      _setViewMode(ComposerViewMode.source),
+                                  header: buildComposerHeader(
+                                    titleFocusNode: _richTitleFocusNode,
                                   ),
+                                  metaBar: PlatformUtils.isDesktop
+                                      ? null
+                                      : buildMetaBar(),
+                                  bodyOverlay: CharacterCountsOverlay(
+                                    length: _contentLength,
+                                    minimumLength: _minContentLength,
+                                  ),
+                                  controller: _contentController,
+                                  focusNode: _richFocusNode,
+                                  hintText:
+                                      context.l10n.createTopic_contentHint,
+                                  emojiPanelHeight: 350,
+                                  onEmojiPanelChanged: (show) {
+                                    setState(() => _showEmojiPanel = show);
+                                  },
+                                  mentionDataSource: (term) => ref
+                                      .read(discourseServiceProvider)
+                                      .searchUsers(
+                                        term: term,
+                                        categoryId: _selectedCategory?.id,
+                                        includeGroups: !_isPrivateMessage,
+                                      ),
+                                  onFallbackToPlain: () {
+                                    if (!mounted) return;
+                                    final token = _pendingSwitchToken;
+                                    _pendingSwitchToken = null;
+                                    _switchTransition.markReady(token);
+                                    final restoreFocus =
+                                        _pendingFocusAfterSwitch;
+                                    final restoreTitle =
+                                        _pendingTitleFocusAfterSwitch;
+                                    _pendingFocusAfterSwitch = false;
+                                    _pendingTitleFocusAfterSwitch = false;
+                                    final notify = _pendingRichSwitch;
+                                    _pendingRichSwitch = false;
+                                    setState(() => _richFallback = true);
+                                    if (restoreTitle || restoreFocus) {
+                                      WidgetsBinding.instance
+                                          .addPostFrameCallback((_) {
+                                            if (!mounted) return;
+                                            if (restoreTitle) {
+                                              _sourceTitleFocusNode
+                                                  .requestFocus();
+                                            } else {
+                                              _sourceFocusNode.requestFocus();
+                                            }
+                                          });
+                                    }
+                                    if (notify) {
+                                      ToastService.showInfo(
+                                        S.current.composer_richSwitchFailed,
+                                      );
+                                    }
+                                  },
+                                  // 模式切换由编辑台承载。
+                                ))
+                        : MarkdownEditor(
+                            key: _editorKey,
+                            autofocus:
+                                _pendingFocusAfterSwitch &&
+                                !_pendingTitleFocusAfterSwitch,
+                            initialScrollFraction: _pendingSwitchScrollFraction,
+                            initialHeldKeyboardHeight:
+                                _pendingSwitchHeldKeyboardHeight,
+                            onSwitchToRich:
+                                ref.watch(preferencesProvider).useRichComposer
+                                ? () => _setViewMode(ComposerViewMode.rich)
+                                : null,
+                            header: buildComposerHeader(
+                              titleFocusNode: _sourceTitleFocusNode,
                             ),
-                    ),
+                            metaBar: PlatformUtils.isDesktop
+                                ? null
+                                : buildMetaBar(),
+                            bodyOverlay: CharacterCountsOverlay(
+                              length: _contentLength,
+                              minimumLength: _minContentLength,
+                            ),
+                            controller: _contentController,
+                            focusNode: _sourceFocusNode,
+                            hintText: context.l10n.createTopic_contentHint,
+                            expands: true,
+                            emojiPanelHeight: 350,
+                            // 预览入口由顶部承载。
+                            showPreviewButton: false,
+                            onEmojiPanelChanged: (show) {
+                              setState(() => _showEmojiPanel = show);
+                            },
+                            mentionDataSource: (term) => ref
+                                .read(discourseServiceProvider)
+                                .searchUsers(
+                                  term: term,
+                                  categoryId: _selectedCategory?.id,
+                                  includeGroups: !_isPrivateMessage,
+                                ),
+                          ),
                   ),
-
-                  // Page 1: 预览模式
-                  SingleChildScrollView(
-                    padding: EdgeInsets.fromLTRB(
-                      24,
-                      // 透明 AppBar+消散尾巴避让
-                      ProgressiveTopBlur.heightFor(context) + 16,
-                      24,
-                      MediaQuery.paddingOf(context).bottom + 80,
-                    ),
+                ),
+                preview: SingleChildScrollView(
+                  padding: EdgeInsets.only(
+                    top: _topChromeInset + ComposerChromeScope.contentGap,
+                    bottom: MediaQuery.paddingOf(context).bottom + 80,
+                  ),
+                  child: ComposerReadingPadding(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -793,8 +1161,8 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                               ? context.l10n.createTopic_noTitle
                               : _titleController.text,
                           style: theme.textTheme.headlineSmall?.copyWith(
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: -0.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0,
                           ),
                         ),
                         const SizedBox(height: 16),
@@ -826,37 +1194,31 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                         else
                           MarkdownBody(
                             data: _contentController.text,
-                            onImageScaleChanged: (image, scale) {
-                              final next = applyImageScaleToRaw(
-                                _contentController.text,
-                                image,
-                                scale,
-                              );
-                              if (next != null) {
-                                _contentController.text = next;
-                                setState(() {});
-                              }
-                            },
+                            // 富文本通过图片菜单修改尺寸；直接改 raw 会使语义镜像失效。
+                            onImageScaleChanged:
+                                ref.read(preferencesProvider).useRichComposer &&
+                                    !_richFallback
+                                ? null
+                                : (image, scale) {
+                                    final next = applyImageScaleToRaw(
+                                      _contentController.text,
+                                      image,
+                                      scale,
+                                    );
+                                    if (next != null) {
+                                      _contentController.text = next;
+                                      setState(() {});
+                                    }
+                                  },
                           ),
                       ],
                     ),
                   ),
-                ],
+                ),
               ),
             ),
           ],
         ),
-        // 预览模式下的退出预览按钮
-        if (_showPreview)
-          Positioned(
-            right: 16,
-            bottom: MediaQuery.paddingOf(context).bottom + 16,
-            child: FloatingActionButton.small(
-              onPressed: _togglePreview,
-              tooltip: context.l10n.common_exitPreview,
-              child: const Icon(Symbols.edit_rounded),
-            ),
-          ),
       ],
     );
   }

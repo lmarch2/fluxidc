@@ -1,11 +1,17 @@
 import 'dart:math' as math;
 
+import 'package:common_ui/common_ui.dart';
 import 'package:flutter/foundation.dart' show listEquals;
-import 'package:flutter/material.dart';
+import 'package:fluxdo_render/fluxdo_render.dart' show RenderStateSlot;
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
+
 import '../../../../models/topic.dart';
+
 import 'package:dio/dio.dart';
+
 import '../../../../services/app_error_handler.dart';
+import '../../../../services/auth_session.dart';
 import '../../../../services/discourse/discourse_service.dart';
 import '../../../../utils/time_utils.dart';
 import '../../../../l10n/s.dart';
@@ -13,13 +19,25 @@ import '../../../../l10n/s.dart';
 /// 构建投票块
 Widget buildPoll({
   required BuildContext context,
+  String? nodeId,
   required ThemeData theme,
   required dynamic element,
   required Post post,
 }) {
   final pollTitle = _extractPollTitle(element);
   final pollName = element.attributes['data-poll-name'] ?? 'poll';
-  final poll = post.polls?.firstWhere((p) => p.name == pollName, orElse: () => Poll(id: 0, name: pollName, type: 'regular', status: 'open', results: 'always', options: [], voters: 0));
+  final poll = post.polls?.firstWhere(
+    (p) => p.name == pollName,
+    orElse: () => Poll(
+      id: 0,
+      name: pollName,
+      type: 'regular',
+      status: 'open',
+      results: 'always',
+      options: [],
+      voters: 0,
+    ),
+  );
 
   if (poll == null || poll.options.isEmpty) {
     return const SizedBox.shrink();
@@ -28,6 +46,7 @@ Widget buildPoll({
   final userVotes = post.pollsVotes?[pollName] ?? [];
 
   return _PollWidget(
+    nodeId: nodeId,
     poll: poll,
     title: pollTitle,
     post: post,
@@ -123,13 +142,15 @@ Widget buildPollStaticPreview({
   final scheme = theme.colorScheme;
   return Container(
     margin: const EdgeInsets.symmetric(vertical: 12),
-    decoration: BoxDecoration(
+    decoration: ShapeDecoration(
       color: scheme.surfaceContainerHighest.withValues(alpha: 0.2),
-      border: Border.all(
-        color: scheme.outline.withValues(alpha: 0.3),
-        width: 1,
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(8),
+        side: BorderSide(
+          color: scheme.outline.withValues(alpha: 0.3),
+          width: 1,
+        ),
       ),
-      borderRadius: BorderRadius.circular(8),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -141,11 +162,12 @@ Widget buildPollStaticPreview({
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: ShapeDecoration(
                   color: scheme.primaryContainer.withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(10),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(10),
+                  ),
                 ),
                 child: Text(
                   typeLabel,
@@ -180,13 +202,17 @@ Widget buildPollStaticPreview({
                     padding: EdgeInsets.only(top: i == 0 ? 0 : 8),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
-                      decoration: BoxDecoration(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: ShapeDecoration(
                         color: scheme.surface,
-                        border: Border.all(
-                          color: scheme.outline.withValues(alpha: 0.2),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: context.shapes.borderRadius(6),
+                          side: BorderSide(
+                            color: scheme.outline.withValues(alpha: 0.2),
+                          ),
                         ),
-                        borderRadius: BorderRadius.circular(6),
                       ),
                       child: Row(
                         children: [
@@ -271,7 +297,9 @@ String _textWithEmojiAlt(dynamic el) {
 }
 
 String? _extractPollTitle(dynamic element) {
-  final attributeTitle = element.attributes['data-poll-question'] ?? element.attributes['data-poll-title'];
+  final attributeTitle =
+      element.attributes['data-poll-question'] ??
+      element.attributes['data-poll-title'];
   if (attributeTitle is String && attributeTitle.trim().isNotEmpty) {
     return attributeTitle.trim();
   }
@@ -296,6 +324,7 @@ String? _extractPollTitle(dynamic element) {
 }
 
 class _PollWidget extends StatefulWidget {
+  final String? nodeId;
   final Poll poll;
   final String? title;
   final Post post;
@@ -304,6 +333,7 @@ class _PollWidget extends StatefulWidget {
   final Function(Poll, List<String>) onPollUpdated;
 
   const _PollWidget({
+    required this.nodeId,
     required this.poll,
     this.title,
     required this.post,
@@ -317,8 +347,13 @@ class _PollWidget extends StatefulWidget {
 }
 
 class _PollWidgetState extends State<_PollWidget> {
+  static final _view =
+      RenderStateSlot<({bool results, bool percentage, Set<String> hidden})>();
+  static final _draft =
+      RenderStateSlot<({List<String> submitted, List<String> selected})>();
   late Poll _poll;
-  late List<String> _userVotes;
+  late List<String> _submittedVotes;
+  late List<String> _selected;
   late bool _showResults;
   bool _isVoting = false;
   bool _showPercentage = true; // true: 百分比, false: 计数
@@ -331,12 +366,45 @@ class _PollWidgetState extends State<_PollWidget> {
   void initState() {
     super.initState();
     _poll = widget.poll;
-    _userVotes = List.from(widget.userVotes);
+    _submittedVotes = List.unmodifiable(widget.userVotes);
+    _selected = List.of(_submittedVotes);
     _showResults = _shouldShowResults();
+    final id = widget.nodeId;
+    if (id == null) return;
+    final view = _view.read(context, id);
+    if (view != null) {
+      _showPercentage = view.percentage;
+      for (var i = 0; i < _poll.options.length; i++) {
+        if (view.hidden.contains(_poll.options[i].id)) _pieHidden.add(i);
+      }
+      // 服务端当前的结果可见性与关闭状态优先。
+      if (_canToggleResults) _showResults = view.results;
+    }
+    // 未提交的勾选只影响选项，不作为已投票的依据。
+    final draft = _draft.read(context, id);
+    if (draft == null) return;
+    if (_isMultiple &&
+        _poll.status == 'open' &&
+        listEquals(draft.submitted, _submittedVotes)) {
+      final valid = _poll.options.map((option) => option.id).toSet();
+      _selected = draft.selected.where(valid.contains).toList();
+    } else {
+      _draft.write(context, id, null);
+    }
+  }
+
+  void _saveView() {
+    final id = widget.nodeId;
+    if (id == null) return;
+    _view.write(context, id, (
+      results: _showResults,
+      percentage: _showPercentage,
+      hidden: Set.unmodifiable(_pieHidden.map((i) => _poll.options[i].id)),
+    ));
   }
 
   bool _shouldShowResults() {
-    final hasVoted = _userVotes.isNotEmpty;
+    final hasVoted = _submittedVotes.isNotEmpty;
     final isClosed = _poll.status == 'closed';
 
     // 如果是 on_close 且未关闭，不显示结果
@@ -355,98 +423,59 @@ class _PollWidgetState extends State<_PollWidget> {
 
   bool get _isMultiple => _poll.type == 'multiple';
 
-  Future<void> _vote(String optionId) async {
+  bool get _canToggleResults =>
+      _poll.status == 'open' &&
+      (_poll.results == 'always' || _shouldShowResults());
+
+  void _vote(String optionId) {
     if (_poll.status == 'closed' || _isVoting) return;
-
-    setState(() => _isVoting = true);
-
-    try {
-      // 多选：切换选项
-      List<String> votesToSubmit;
-      if (_isMultiple) {
-        if (_userVotes.contains(optionId)) {
-          _userVotes.remove(optionId);
-        } else {
-          _userVotes.add(optionId);
-        }
-        votesToSubmit = List.from(_userVotes);
-        setState(() {});
-        return; // 多选不立即提交
-      } else {
-        // 单选：直接提交
-        votesToSubmit = [optionId];
-      }
-
-      final result = await DiscourseService().votePoll(
-        postId: widget.post.id,
-        pollName: _poll.name,
-        options: votesToSubmit,
-      );
-
-      if (result != null && mounted) {
-        setState(() {
-          _poll = result;
-          _userVotes = votesToSubmit;
-          _showResults = _shouldShowResults();
-        });
-        widget.onPollUpdated(result, votesToSubmit);
-      }
-    } on DioException catch (_) {
-      // 网络错误已由 ErrorInterceptor 处理
-    } catch (e, s) {
-      AppErrorHandler.handleUnexpected(e, s);
-    } finally {
-      if (mounted) setState(() => _isVoting = false);
+    if (!_isMultiple) {
+      _submit([optionId]);
+      return;
+    }
+    setState(() {
+      if (!_selected.remove(optionId)) _selected.add(optionId);
+    });
+    final id = widget.nodeId;
+    if (id != null) {
+      _draft.write(context, id, (
+        submitted: _submittedVotes,
+        selected: List.unmodifiable(_selected),
+      ));
     }
   }
 
-  Future<void> _submitMultipleVote() async {
-    if (_userVotes.isEmpty || _isVoting) return;
-
+  Future<void> _submit(List<String> votes) async {
+    if (_poll.status == 'closed' || _isVoting) return;
+    final generation = AuthSession().generation;
+    final updatePost = widget.onPollUpdated;
     setState(() => _isVoting = true);
 
     try {
-      final result = await DiscourseService().votePoll(
-        postId: widget.post.id,
-        pollName: _poll.name,
-        options: _userVotes,
-      );
-
-      if (result != null && mounted) {
-        setState(() {
-          _poll = result;
-          _showResults = _shouldShowResults();
-        });
-        widget.onPollUpdated(result, _userVotes);
-      }
-    } on DioException catch (_) {
-      // 网络错误已由 ErrorInterceptor 处理
-    } catch (e, s) {
-      AppErrorHandler.handleUnexpected(e, s);
-    } finally {
-      if (mounted) setState(() => _isVoting = false);
-    }
-  }
-
-  Future<void> _removeVote() async {
-    if (_isVoting) return;
-
-    setState(() => _isVoting = true);
-
-    try {
-      final result = await DiscourseService().removeVote(
-        postId: widget.post.id,
-        pollName: _poll.name,
-      );
-
-      if (result != null && mounted) {
-        setState(() {
-          _poll = result;
-          _userVotes = [];
-          _showResults = _shouldShowResults();
-        });
-        widget.onPollUpdated(result, []);
-      }
+      final result = votes.isEmpty
+          ? await DiscourseService().removeVote(
+              postId: widget.post.id,
+              pollName: _poll.name,
+            )
+          : await DiscourseService().votePoll(
+              postId: widget.post.id,
+              pollName: _poll.name,
+              options: votes,
+            );
+      if (result == null || !AuthSession().isValid(generation)) return;
+      // 请求期间滚出缓存区，已提交的结果仍应落到原帖。
+      updatePost(result, votes);
+      if (!mounted) return;
+      setState(() {
+        _poll = result;
+        _submittedVotes = List.unmodifiable(votes);
+        _selected = List.of(votes);
+        _showResults = _shouldShowResults();
+        _pieHidden.clear();
+      });
+      final id = widget.nodeId;
+      if (id != null) _draft.write(context, id, null);
+      _saveView();
     } on DioException catch (_) {
       // 网络错误已由 ErrorInterceptor 处理
     } catch (e, s) {
@@ -460,17 +489,19 @@ class _PollWidgetState extends State<_PollWidget> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isClosed = _poll.status == 'closed';
-    final hasVoted = _userVotes.isNotEmpty;
+    final hasVoted = _submittedVotes.isNotEmpty;
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 12),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.2),
-        border: Border.all(
-          color: theme.colorScheme.outline.withValues(alpha: 0.3),
-          width: 1,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(8),
+          side: BorderSide(
+            color: theme.colorScheme.outline.withValues(alpha: 0.3),
+            width: 1,
+          ),
         ),
-        borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -485,10 +516,7 @@ class _PollWidgetState extends State<_PollWidget> {
                 ),
               ),
             ),
-          if (_showResults)
-            _buildResults(theme)
-          else
-            _buildOptions(theme),
+          if (_showResults) _buildResults(theme) else _buildOptions(theme),
 
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -524,9 +552,9 @@ class _PollWidgetState extends State<_PollWidget> {
                 ],
                 const Spacer(),
                 // 多选投票按钮
-                if (_isMultiple && !_showResults && _userVotes.isNotEmpty)
+                if (_isMultiple && !_showResults && _selected.isNotEmpty)
                   TextButton(
-                    onPressed: _submitMultipleVote,
+                    onPressed: () => _submit(_selected),
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       minimumSize: const Size(0, 32),
@@ -543,7 +571,7 @@ class _PollWidgetState extends State<_PollWidget> {
                 // 撤销投票按钮
                 if (!isClosed && hasVoted && !_showResults && !_isMultiple)
                   TextButton(
-                    onPressed: _removeVote,
+                    onPressed: () => _submit(const []),
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       minimumSize: const Size(0, 32),
@@ -558,26 +586,35 @@ class _PollWidgetState extends State<_PollWidget> {
                 // 切换显示模式按钮
                 if (_showResults && _poll.voters > 0)
                   TextButton(
-                    onPressed: () => setState(() => _showPercentage = !_showPercentage),
+                    onPressed: () {
+                      setState(() => _showPercentage = !_showPercentage);
+                      _saveView();
+                    },
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       minimumSize: const Size(0, 32),
                     ),
                     child: Text(
-                      _showPercentage ? S.current.poll_count : S.current.poll_percentage,
+                      _showPercentage
+                          ? S.current.poll_count
+                          : S.current.poll_percentage,
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
-                // 投票/查看结果切换按钮 - 当 results 为 always 或者用户已投票时显示
-                if (!isClosed && (hasVoted || _poll.results == 'always'))
+                if (_canToggleResults)
                   TextButton(
-                    onPressed: () => setState(() => _showResults = !_showResults),
+                    onPressed: () {
+                      setState(() => _showResults = !_showResults);
+                      _saveView();
+                    },
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       minimumSize: const Size(0, 32),
                     ),
                     child: Text(
-                      _showResults ? S.current.poll_vote : S.current.poll_viewResults,
+                      _showResults
+                          ? S.current.poll_vote
+                          : S.current.poll_viewResults,
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
@@ -598,33 +635,43 @@ class _PollWidgetState extends State<_PollWidget> {
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
         final option = _poll.options[index];
-        final isUserVoted = _userVotes.contains(option.id);
+        final isUserVoted = _selected.contains(option.id);
 
         return InkWell(
           onTap: _isVoting ? null : () => _vote(option.id),
-          borderRadius: BorderRadius.circular(6),
+          customBorder: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(6),
+          ),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
+            decoration: ShapeDecoration(
               color: isUserVoted
                   ? theme.colorScheme.primaryContainer.withValues(alpha: 0.3)
                   : theme.colorScheme.surface,
-              border: Border.all(
-                color: isUserVoted
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.outline.withValues(alpha: 0.2),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(6),
+                side: BorderSide(
+                  color: isUserVoted
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.outline.withValues(alpha: 0.2),
+                ),
               ),
-              borderRadius: BorderRadius.circular(6),
             ),
             child: Row(
               children: [
                 // 单选/多选图标
                 Icon(
                   _isMultiple
-                      ? (isUserVoted ? Symbols.check_box_rounded : Symbols.check_box_outline_blank_rounded)
-                      : (isUserVoted ? Symbols.radio_button_checked_rounded : Symbols.radio_button_unchecked_rounded),
+                      ? (isUserVoted
+                            ? Symbols.check_box_rounded
+                            : Symbols.check_box_outline_blank_rounded)
+                      : (isUserVoted
+                            ? Symbols.radio_button_checked_rounded
+                            : Symbols.radio_button_unchecked_rounded),
                   size: 20,
-                  color: isUserVoted ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
+                  color: isUserVoted
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -698,13 +745,16 @@ class _PollWidgetState extends State<_PollWidget> {
 
   Widget _buildPieLegendItem(ThemeData theme, int index, Color color) {
     final option = _poll.options[index];
-    final isUserVoted = _userVotes.contains(option.id);
+    final isUserVoted = _submittedVotes.contains(option.id);
     final hidden = _pieHidden.contains(index);
     return InkWell(
-      borderRadius: BorderRadius.circular(6),
+      customBorder: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(6),
+      ),
       onTap: () => setState(() {
         // chart.js toggleDataVisibility 同款:点图例切换该项参与绘制
         if (!_pieHidden.remove(index)) _pieHidden.add(index);
+        _saveView();
       }),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
@@ -717,13 +767,16 @@ class _PollWidgetState extends State<_PollWidget> {
               Container(
                 width: 12,
                 height: 12,
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: color,
-                  borderRadius: BorderRadius.circular(3),
-                  border: Border.all(
-                    color:
-                        theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
-                    width: 0.5,
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(3),
+                    side: BorderSide(
+                      color: theme.colorScheme.outlineVariant.withValues(
+                        alpha: 0.6,
+                      ),
+                      width: 0.5,
+                    ),
                   ),
                 ),
               ),
@@ -732,7 +785,7 @@ class _PollWidgetState extends State<_PollWidget> {
                 Icon(
                   Symbols.check_circle_rounded,
                   size: 14,
-                  color: theme.colorScheme.primary,
+                  color: context.emphasis.selected,
                 ),
                 const SizedBox(width: 2),
               ],
@@ -792,21 +845,25 @@ class _PollWidgetState extends State<_PollWidget> {
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
         final option = _poll.options[index];
-        final percentage = _poll.voters > 0 ? (option.votes / _poll.voters * 100) : 0.0;
-        final isUserVoted = _userVotes.contains(option.id);
+        final percentage = _poll.voters > 0
+            ? (option.votes / _poll.voters * 100)
+            : 0.0;
+        final isUserVoted = _submittedVotes.contains(option.id);
 
         return Container(
           padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: isUserVoted
                 ? theme.colorScheme.primaryContainer.withValues(alpha: 0.3)
                 : theme.colorScheme.surface,
-            border: Border.all(
-              color: isUserVoted
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.outline.withValues(alpha: 0.2),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(6),
+              side: BorderSide(
+                color: isUserVoted
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.outline.withValues(alpha: 0.2),
+              ),
             ),
-            borderRadius: BorderRadius.circular(6),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -820,7 +877,7 @@ class _PollWidgetState extends State<_PollWidget> {
                           Icon(
                             Symbols.check_circle_rounded,
                             size: 16,
-                            color: theme.colorScheme.primary,
+                            color: context.emphasis.selected,
                           ),
                           const SizedBox(width: 6),
                         ],
@@ -848,14 +905,16 @@ class _PollWidgetState extends State<_PollWidget> {
                 ],
               ),
               const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(2),
+              ClipRSuperellipse(
+                borderRadius: context.shapes.borderRadius(2),
                 child: LinearProgressIndicator(
                   value: percentage / 100,
                   minHeight: 4,
                   backgroundColor: theme.colorScheme.surfaceContainerHighest,
                   valueColor: AlwaysStoppedAnimation(
-                    isUserVoted ? theme.colorScheme.primary : theme.colorScheme.primary.withValues(alpha: 0.6),
+                    isUserVoted
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.primary.withValues(alpha: 0.6),
                   ),
                 ),
               ),
@@ -959,9 +1018,11 @@ class _PieChartInteractiveState extends State<_PieChartInteractive> {
         : '';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: Colors.black.withValues(alpha: 0.8),
-        borderRadius: BorderRadius.circular(6),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(6),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1014,6 +1075,7 @@ class _PieChartInteractiveState extends State<_PieChartInteractive> {
     tipLeft = tipLeft.clamp(-20.0, _size - 60);
     tipTop = tipTop.clamp(-20.0, _size - 30);
     return MouseRegion(
+      cursor: _hovered == null ? MouseCursor.defer : SystemMouseCursors.click,
       onHover: (e) {
         final local = _toLocal(e.position);
         final hit = _hitTest(local);
@@ -1062,9 +1124,7 @@ class _PieChartInteractiveState extends State<_PieChartInteractive> {
                 Positioned(
                   left: tipLeft,
                   top: tipTop,
-                  child: IgnorePointer(
-                    child: _tooltip(theme, active, total),
-                  ),
+                  child: IgnorePointer(child: _tooltip(theme, active, total)),
                 ),
             ],
           ),

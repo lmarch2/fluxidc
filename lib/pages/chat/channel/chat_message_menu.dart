@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,6 +17,7 @@ import '../../../utils/time_utils.dart';
 import '../../../widgets/common/smart_avatar.dart';
 import '../../../widgets/common/app_bottom_sheet.dart';
 import '../../../widgets/markdown_editor/emoji_picker.dart';
+
 import 'package:common_ui/common_ui.dart';
 
 /// 菜单动作(对齐网页版 chat-message-interactor 的 secondaryActions)
@@ -147,7 +148,7 @@ Future<String?> showChatEmojiPicker(
       ),
     );
   }
-  return showDialog<String>(
+  return showInteractionDialog<String>(
     context: context,
     builder: (dialogContext) => Dialog(
       clipBehavior: Clip.antiAlias,
@@ -179,7 +180,7 @@ Future<ChatMessageMenuResult?> showChatMessageActionsOverlay({
 }) {
   HapticFeedback.mediumImpact();
   return Navigator.of(context, rootNavigator: true).push<ChatMessageMenuResult>(
-    PageRouteBuilder(
+    InteractionPageRouteBuilder(
       opaque: false,
       barrierColor: Colors.transparent,
       transitionDuration: const Duration(milliseconds: 320),
@@ -196,7 +197,7 @@ Future<ChatMessageMenuResult?> showChatMessageActionsOverlay({
   );
 }
 
-class _MessageActionsOverlay extends StatelessWidget {
+class _MessageActionsOverlay extends StatefulWidget {
   final Animation<double> animation;
   final Rect bubbleRect;
   final WidgetBuilder bubbleBuilder;
@@ -213,8 +214,79 @@ class _MessageActionsOverlay extends StatelessWidget {
     required this.quickReactions,
   });
 
+  @override
+  State<_MessageActionsOverlay> createState() => _MessageActionsOverlayState();
+}
+
+class _MessageActionsOverlayState extends State<_MessageActionsOverlay> {
+  late CurvedAnimation _moveT;
+  late CurvedAnimation _barScaleT;
+  late CurvedAnimation _barFadeT;
+  late CurvedAnimation _menuScaleT;
+  late CurvedAnimation _menuFadeT;
+
+  @override
+  void initState() {
+    super.initState();
+    _initCurves();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MessageActionsOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _disposeCurves();
+      _initCurves();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposeCurves();
+    super.dispose();
+  }
+
+  void _initCurves() {
+    // 编排:只有消息在飞(被拎到聚光灯下),条/菜单在簇位原地长出
+    // ——条 15% 起弹(easeOutBack 回弹),菜单 22% 跟进;退场全员
+    // easeIn 快收,消息飞回原位与列表衔接
+    _moveT = CurvedAnimation(
+      parent: widget.animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _barScaleT = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.15, 0.85, curve: Curves.easeOutBack),
+      reverseCurve: Curves.easeInCubic,
+    );
+    _barFadeT = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.15, 0.50, curve: Curves.easeOut),
+      reverseCurve: Curves.easeInCubic,
+    );
+    _menuScaleT = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.22, 1.0, curve: Curves.easeOutBack),
+      reverseCurve: Curves.easeInCubic,
+    );
+    _menuFadeT = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.22, 0.60, curve: Curves.easeOut),
+      reverseCurve: Curves.easeInCubic,
+    );
+  }
+
+  void _disposeCurves() {
+    _moveT.dispose();
+    _barScaleT.dispose();
+    _barFadeT.dispose();
+    _menuScaleT.dispose();
+    _menuFadeT.dispose();
+  }
+
   List<ChatMenuItemSpec> _menuItems(BuildContext context) =>
-      buildChatMenuItems(context, caps: caps, includeCopyText: true);
+      buildChatMenuItems(context, caps: widget.caps, includeCopyText: true);
 
   @override
   Widget build(BuildContext context) {
@@ -254,6 +326,7 @@ class _MessageActionsOverlay extends StatelessWidget {
     // 最小需求扩,封顶屏宽;宽度随飞行插值,第 0 帧仍与列表对齐
     const headerHeight = 40.0;
     const headerMinWidth = 232.0;
+    final bubbleRect = widget.bubbleRect;
     final targetWidth = math.min(
       screen.width - edge * 2,
       math.max(bubbleRect.width, headerMinWidth),
@@ -294,42 +367,13 @@ class _MessageActionsOverlay extends StatelessWidget {
     // 未被 clamp 时 startTop == cardTop,消息原地不动,只有头部长出
     final startTop = bubbleRect.top - headerHeight;
 
-    // 编排:只有消息在飞(被拎到聚光灯下),条/菜单在簇位原地长出
-    // ——条 15% 起弹(easeOutBack 回弹),菜单 22% 跟进;退场全员
-    // easeIn 快收,消息飞回原位与列表衔接
-    final moveT = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    final barScaleT = CurvedAnimation(
-      parent: animation,
-      curve: const Interval(0.15, 0.85, curve: Curves.easeOutBack),
-      reverseCurve: Curves.easeInCubic,
-    );
-    final barFadeT = CurvedAnimation(
-      parent: animation,
-      curve: const Interval(0.15, 0.50, curve: Curves.easeOut),
-      reverseCurve: Curves.easeInCubic,
-    );
-    final menuScaleT = CurvedAnimation(
-      parent: animation,
-      curve: const Interval(0.22, 1.0, curve: Curves.easeOutBack),
-      reverseCurve: Curves.easeInCubic,
-    );
-    final menuFadeT = CurvedAnimation(
-      parent: animation,
-      curve: const Interval(0.22, 0.60, curve: Curves.easeOut),
-      reverseCurve: Curves.easeInCubic,
-    );
-
     return AnimatedBuilder(
-      animation: animation,
+      animation: widget.animation,
       // 副本内容只构建一次:builder 每帧重建 _buildBubbleCore(markdown/
       // emoji 渲染)会让副本闪烁。child 跨帧复用,每帧只更新外围装饰。
-      child: bubbleBuilder(context),
+      child: widget.bubbleBuilder(context),
       builder: (context, child) {
-        final t = moveT.value;
+        final t = _moveT.value;
         final left = bubbleRect.left + (targetLeft - bubbleRect.left) * t;
         final top = startTop + (cardTop - startTop) * t;
         final width = bubbleRect.width + (targetWidth - bubbleRect.width) * t;
@@ -356,9 +400,8 @@ class _MessageActionsOverlay extends StatelessWidget {
               width: width,
               child: IgnorePointer(
                 child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(16),
-                    boxShadow: [
+                  decoration: ShapeDecoration(
+                    shadows: [
                       if (t > 0)
                         BoxShadow(
                           color: Colors.black.withValues(alpha: 0.25 * t),
@@ -366,9 +409,12 @@ class _MessageActionsOverlay extends StatelessWidget {
                           offset: Offset(0, 8 * t),
                         ),
                     ],
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: context.shapes.borderRadius(16),
+                    ),
                   ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
+                  child: ClipRSuperellipse(
+                    borderRadius: context.shapes.borderRadius(16),
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         color: theme.colorScheme.surfaceContainerHigh
@@ -401,19 +447,26 @@ class _MessageActionsOverlay extends StatelessWidget {
                                     child: Row(
                                       children: [
                                         SmartAvatar(
-                                          imageUrl: message.user?.getAvatarUrl(
-                                            size: 64,
-                                          ),
+                                          imageUrl: widget.message.user
+                                              ?.getAvatarUrl(size: 64),
                                           radius: 11,
-                                          fallbackText: message.user?.username,
+                                          fallbackText:
+                                              widget.message.user?.username,
                                         ),
                                         const SizedBox(width: 8),
                                         Flexible(
                                           child: Text(
-                                            message.user?.name?.isNotEmpty ==
+                                            widget
+                                                        .message
+                                                        .user
+                                                        ?.name
+                                                        ?.isNotEmpty ==
                                                     true
-                                                ? message.user!.name!
-                                                : (message.user?.username ??
+                                                ? widget.message.user!.name!
+                                                : (widget
+                                                          .message
+                                                          .user
+                                                          ?.username ??
                                                       ''),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
@@ -426,7 +479,7 @@ class _MessageActionsOverlay extends StatelessWidget {
                                         const SizedBox(width: 8),
                                         Text(
                                           TimeUtils.formatDetailTime(
-                                            message.createdAt,
+                                            widget.message.createdAt,
                                           ),
                                           maxLines: 1,
                                           style: theme.textTheme.labelSmall
@@ -455,15 +508,15 @@ class _MessageActionsOverlay extends StatelessWidget {
               left: targetLeft,
               top: barTop,
               child: Transform.scale(
-                scale: 0.92 + 0.08 * barScaleT.value,
+                scale: 0.92 + 0.08 * _barScaleT.value,
                 alignment: Alignment.bottomLeft,
                 child: Opacity(
-                  opacity: barFadeT.value.clamp(0.0, 1.0),
+                  opacity: _barFadeT.value.clamp(0.0, 1.0),
                   child: _ReactionBar(
-                    message: message,
-                    quickReactions: quickReactions,
+                    message: widget.message,
+                    quickReactions: widget.quickReactions,
                     maxWidth: barMaxWidth,
-                    progress: animation.value,
+                    progress: widget.animation.value,
                     onSelect: (emoji) => Navigator.pop(context, (null, emoji)),
                     onMore: () async {
                       final selected = await showChatEmojiPicker(
@@ -483,10 +536,10 @@ class _MessageActionsOverlay extends StatelessWidget {
               left: menuLeft,
               top: menuTop,
               child: Transform.scale(
-                scale: 0.94 + 0.06 * menuScaleT.value,
+                scale: 0.94 + 0.06 * _menuScaleT.value,
                 alignment: Alignment.topLeft,
                 child: Opacity(
-                  opacity: menuFadeT.value.clamp(0.0, 1.0),
+                  opacity: _menuFadeT.value.clamp(0.0, 1.0),
                   child: _buildMenuCards(
                     context,
                     theme,
@@ -554,8 +607,8 @@ class _MessageActionsOverlay extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerHigh,
       elevation: 8,
       shadowColor: Colors.black.withValues(alpha: 0.25),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(18),
         side: BorderSide(
           color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
           width: 0.5,
@@ -648,7 +701,8 @@ class _ReactionBar extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerHigh,
       elevation: 8,
       shadowColor: Colors.black.withValues(alpha: 0.25),
-      shape: StadiumBorder(
+      shape: RoundedSuperellipseBorder(
+        borderRadius: BorderRadius.all(context.shapes.radius(9999)),
         side: BorderSide(
           color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
           width: 0.5,
@@ -678,7 +732,7 @@ class _ReactionBar extends StatelessWidget {
                 quickReactions.length,
                 InkWell(
                   onTap: onMore,
-                  customBorder: const CircleBorder(),
+                  customBorder: context.shapes.circle(),
                   child: Padding(
                     padding: const EdgeInsets.all(6),
                     child: Icon(
@@ -714,13 +768,13 @@ class _ReactionBarButton extends StatelessWidget {
     final url = EmojiHandler().getEmojiUrl(emoji);
     return InkWell(
       onTap: onTap,
-      customBorder: const CircleBorder(),
+      customBorder: context.shapes.circle(),
       child: Container(
         padding: const EdgeInsets.all(7),
         decoration: reacted
-            ? BoxDecoration(
+            ? ShapeDecoration(
                 color: theme.colorScheme.primaryContainer,
-                shape: BoxShape.circle,
+                shape: context.shapes.circle(),
               )
             : null,
         child: url.isEmpty
@@ -830,7 +884,7 @@ class _ReactionRowEntryState extends State<_ReactionRowEntry> {
                 Navigator.pop(context, (null, selected));
               }
             },
-            customBorder: const CircleBorder(),
+            customBorder: context.shapes.circle(),
             child: Padding(
               padding: const EdgeInsets.all(7),
               child: Icon(

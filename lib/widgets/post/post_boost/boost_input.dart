@@ -1,12 +1,18 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../../l10n/s.dart';
 import '../../../models/emoji.dart';
 import '../../../utils/emoji_shortcodes.dart';
 import '../../../utils/dialog_utils.dart';
 import '../../../utils/platform_utils.dart';
-import '../../common/emoji_text.dart';
+import '../../common/emoji_text_editing_controller.dart';
+import '../../markdown_editor/composer_panel_height.dart';
 import '../../markdown_editor/emoji_picker.dart';
 
 /// Boost 输入框的提交结果。
@@ -43,44 +49,14 @@ class _BoostInputSheet extends ConsumerStatefulWidget {
   ConsumerState<_BoostInputSheet> createState() => _BoostInputSheetState();
 }
 
-class _BoostTextEditingController extends TextEditingController {
-  @override
-  TextSpan buildTextSpan({
-    required BuildContext context,
-    TextStyle? style,
-    required bool withComposing,
-  }) {
-    final hasEmojiShortcode = emojiShortcodeRegex.hasMatch(text);
-    final hasComposingRegion =
-        withComposing &&
-        value.composing.isValid &&
-        !value.composing.isCollapsed;
-
-    if (!hasEmojiShortcode || hasComposingRegion) {
-      return super.buildTextSpan(
-        context: context,
-        style: style,
-        withComposing: withComposing,
-      );
-    }
-
-    return TextSpan(
-      style: style,
-      children: EmojiText.buildEmojiSpans(
-        context,
-        text,
-        style,
-        preserveSourceLength: true,
-      ),
-    );
-  }
-}
-
 class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
-  final _controller = _BoostTextEditingController();
+  final _controller = EmojiTextEditingController();
   final _focusNode = FocusNode();
   // 默认展开表情面板，避免浮层过小
   bool _showEmojiPanel = true;
+  bool _returningToKeyboard = false;
+  double? _lastKeyboardHeight;
+  Timer? _keyboardReturnTimer;
   bool _normalizingSelection = false;
 
   static const int _maxVisibleLength = 16;
@@ -93,6 +69,7 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
 
   @override
   void dispose() {
+    _keyboardReturnTimer?.cancel();
     _controller.removeListener(_normalizeSelectionIfNeeded);
     _controller.dispose();
     _focusNode.dispose();
@@ -169,13 +146,63 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
     }
   }
 
-  void _toggleEmojiPanel() {
+  double _emojiPanelHeight(double safeBottom) => resolveComposerPanelHeight(
+    keyboardHeight: _lastKeyboardHeight ?? 0,
+    fallbackHeight: 280 + safeBottom,
+    safeBottom: safeBottom,
+  );
+
+  void _finishKeyboardReturn() {
+    _keyboardReturnTimer?.cancel();
+    _keyboardReturnTimer = null;
+    if (mounted && _returningToKeyboard) {
+      setState(() => _returningToKeyboard = false);
+    }
+  }
+
+  void _switchToKeyboard() {
+    if (!_showEmojiPanel) return;
+    _keyboardReturnTimer?.cancel();
+    final view = View.of(context);
+    final safeBottom = view.viewPadding.bottom / view.devicePixelRatio;
+    final currentInset = view.viewInsets.bottom / view.devicePixelRatio;
+    final panelHeight = _emojiPanelHeight(safeBottom);
+    final shouldHold =
+        PlatformUtils.isMobile &&
+        currentInset < panelHeight - 1 &&
+        (_lastKeyboardHeight == null ||
+            _lastKeyboardHeight == 0 ||
+            isComposerDockedKeyboardHeight(_lastKeyboardHeight!));
     setState(() {
-      _showEmojiPanel = !_showEmojiPanel;
-      if (_showEmojiPanel) {
-        _focusNode.unfocus();
-      } else {
+      _showEmojiPanel = false;
+      _returningToKeyboard = shouldHold;
+    });
+    _focusNode.requestFocus();
+    if (shouldHold) {
+      _keyboardReturnTimer = Timer(
+        const Duration(milliseconds: 900),
+        _finishKeyboardReturn,
+      );
+    }
+  }
+
+  void _toggleEmojiPanel() {
+    if (_showEmojiPanel) {
+      _switchToKeyboard();
+      return;
+    }
+    _keyboardReturnTimer?.cancel();
+    _keyboardReturnTimer = null;
+    setState(() {
+      _showEmojiPanel = true;
+      _returningToKeyboard = false;
+      if (PlatformUtils.isMobile) {
+        final view = View.of(context);
+        final inset = view.viewInsets.bottom / view.devicePixelRatio;
+        if (inset > 0) _lastKeyboardHeight = inset;
         _focusNode.requestFocus();
+      } else {
+        _focusNode.unfocus();
       }
     });
   }
@@ -183,12 +210,15 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
+    final panelHeight = _emojiPanelHeight(safeBottom);
     final visibleLength = _visibleLength;
     final isReplyIntent = visibleLength > _maxVisibleLength;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: _showEmojiPanel ? 0 : bottomInset),
+    return _BoostKeyboardPadding(
+      showEmojiPanel: _showEmojiPanel,
+      heldHeight: _returningToKeyboard ? panelHeight : null,
+      onHandoffComplete: _returningToKeyboard ? _finishKeyboardReturn : null,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -197,9 +227,11 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
           Container(
             width: 36,
             height: 4,
-            decoration: BoxDecoration(
+            decoration: ShapeDecoration(
               color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.3),
-              borderRadius: BorderRadius.circular(2),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(2),
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -222,50 +254,51 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
                 ),
                 // 输入框
                 Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    inputFormatters: const [EmojiShortcodeDeleteFormatter()],
-                    style: theme.textTheme.bodyMedium,
-                    textInputAction: TextInputAction.send,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      filled: true,
-                      fillColor: theme.colorScheme.surfaceContainerHighest
-                          .withValues(alpha: 0.4),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(20),
-                        borderSide: BorderSide.none,
-                      ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        vertical: 10,
-                        horizontal: 16,
-                      ),
-                      hintText: context.l10n.boost_placeholder,
-                      hintStyle: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant.withValues(
-                          alpha: 0.5,
+                  child: InputFieldShell(
+                    radius: 20,
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.4,
+                    ),
+                    child: TextField(
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      readOnly: _showEmojiPanel && PlatformUtils.isMobile,
+                      showCursor: true,
+                      inputFormatters: const [EmojiShortcodeDeleteFormatter()],
+                      style: theme.textTheme.bodyMedium,
+                      textInputAction: TextInputAction.send,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          vertical: 10,
+                          horizontal: 16,
+                        ),
+                        hintText: context.l10n.boost_placeholder,
+                        hintStyle: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant.withValues(
+                            alpha: 0.5,
+                          ),
+                        ),
+                        counterText: '',
+                        suffixText: '$visibleLength/$_maxVisibleLength',
+                        suffixStyle: theme.textTheme.labelSmall?.copyWith(
+                          color: isReplyIntent
+                              ? theme.colorScheme.error
+                              : theme.colorScheme.onSurfaceVariant.withValues(
+                                  alpha: 0.5,
+                                ),
                         ),
                       ),
-                      counterText: '',
-                      suffixText: '$visibleLength/$_maxVisibleLength',
-                      suffixStyle: theme.textTheme.labelSmall?.copyWith(
-                        color: isReplyIntent
-                            ? theme.colorScheme.error
-                            : theme.colorScheme.onSurfaceVariant.withValues(
-                                alpha: 0.5,
-                              ),
-                      ),
+                      onChanged: (_) => setState(() {}),
+                      onSubmitted: (_) => _handleSubmit(),
+                      onTap: () {
+                        // 移动端：点击输入框时收起表情面板（让虚拟键盘无缝接管）
+                        // 桌面端：保持表情面板，因为没有虚拟键盘来填充空间
+                        if (_showEmojiPanel && PlatformUtils.isMobile) {
+                          _switchToKeyboard();
+                        }
+                      },
                     ),
-                    onChanged: (_) => setState(() {}),
-                    onSubmitted: (_) => _handleSubmit(),
-                    onTap: () {
-                      // 移动端：点击输入框时收起表情面板（让虚拟键盘接管）
-                      // 桌面端：保持表情面板，因为没有虚拟键盘来填充空间
-                      if (_showEmojiPanel && PlatformUtils.isMobile) {
-                        setState(() => _showEmojiPanel = false);
-                      }
-                    },
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -296,14 +329,13 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
           // Emoji 面板(bottomPadding 给底部安全区 + 悬浮退格键留空)
           if (_showEmojiPanel)
             SizedBox(
-              height: 280 + MediaQuery.of(context).padding.bottom,
+              height: panelHeight,
               child: Stack(
                 children: [
                   EmojiPicker(
-                    onEmojiSelected: (emoji) => _insertEmoji(emoji),
+                    onEmojiSelected: _insertEmoji,
                     bottomPadding:
-                        MediaQuery.of(context).padding.bottom +
-                        (PlatformUtils.isMobile ? 48 : 0),
+                        safeBottom + (PlatformUtils.isMobile ? 48 : 0),
                   ),
                   // 悬浮退格键,仅移动端(面板打开时软键盘收起,没有
                   // 它就无法删除;桌面端焦点常驻输入框,物理退格直接
@@ -311,13 +343,17 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
                   if (PlatformUtils.isMobile)
                     Positioned(
                       right: 12,
-                      bottom: MediaQuery.of(context).padding.bottom + 8,
+                      bottom: safeBottom + 8,
                       child: Material(
                         color: theme.colorScheme.surfaceContainerHighest,
-                        shape: const CircleBorder(),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: context.shapes.borderRadius(9999),
+                        ),
                         elevation: 1,
                         child: InkWell(
-                          customBorder: const CircleBorder(),
+                          customBorder: RoundedSuperellipseBorder(
+                            borderRadius: context.shapes.borderRadius(9999),
+                          ),
                           onTap: _controller.text.isEmpty
                               ? null
                               : _deleteBackward,
@@ -345,12 +381,49 @@ class _BoostInputSheetState extends ConsumerState<_BoostInputSheet> {
                 ],
               ),
             ),
-
-          // 底部安全区(面板打开时安全区已计入面板高度)
-          if (!_showEmojiPanel)
-            SizedBox(height: MediaQuery.of(context).padding.bottom),
         ],
       ),
+    );
+  }
+}
+
+/// 键盘高度只驱动浮层外侧的留白，输入框与表情网格无需逐帧重建；
+/// 表情切回键盘期间按 [heldHeight] 托住高度，直到系统软键盘到达或超时释放。
+class _BoostKeyboardPadding extends StatelessWidget {
+  const _BoostKeyboardPadding({
+    required this.showEmojiPanel,
+    required this.child,
+    this.heldHeight,
+    this.onHandoffComplete,
+  });
+
+  final bool showEmojiPanel;
+  final double? heldHeight;
+  final VoidCallback? onHandoffComplete;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (showEmojiPanel) {
+      // 保持 Padding 树结构恒定，避免切回键盘时 reparent 销毁 EditableTextState 丢失输入连接。
+      return Padding(padding: EdgeInsets.zero, child: child);
+    }
+    final inset = MediaQuery.viewInsetsOf(context).bottom;
+    final actualBottom = inset + MediaQuery.paddingOf(context).bottom;
+    if (heldHeight != null &&
+        inset >= heldHeight! - 1 &&
+        onHandoffComplete != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => onHandoffComplete?.call(),
+      );
+    }
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: heldHeight != null
+            ? math.max(heldHeight!, actualBottom)
+            : actualBottom,
+      ),
+      child: child,
     );
   }
 }

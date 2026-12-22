@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// 设置项分组
@@ -11,11 +11,15 @@ class SettingsGroup {
   /// 对于自定义布局的 section（如主题色网格、图标选择器），设为 false。
   final bool wrapInCard;
 
+  /// 可选的分组操作，例如在「主题」标题同行打开完整画廊。
+  final Widget? trailing;
+
   const SettingsGroup({
     required this.title,
     required this.icon,
     required this.items,
     this.wrapInCard = true,
+    this.trailing,
   });
 }
 
@@ -30,11 +34,7 @@ sealed class SettingsModel {
   /// 搜索副标题
   final String? subtitle;
 
-  const SettingsModel({
-    required this.id,
-    required this.title,
-    this.subtitle,
-  });
+  const SettingsModel({required this.id, required this.title, this.subtitle});
 
   /// 搜索匹配
   bool matchesQuery(String query) {
@@ -61,6 +61,11 @@ final class SwitchModel extends SettingsModel {
   /// 「富文本编辑器」开启才有意义,前置关闭时展示无意义)。null = 恒显示。
   final bool Function(WidgetRef ref)? enabledWhen;
 
+  /// 动态副标题:需要根据运行时状态变化时使用(如渲染兼容模式在
+  /// 检测到崩溃后追加「建议开启」)。返回非 null 时覆盖 [subtitle];
+  /// 不提供时行为与以前完全一致。
+  final String? Function(WidgetRef ref)? subtitleBuilder;
+
   const SwitchModel({
     required super.id,
     required super.title,
@@ -69,6 +74,7 @@ final class SwitchModel extends SettingsModel {
     required this.getValue,
     required this.onChanged,
     this.enabledWhen,
+    this.subtitleBuilder,
   });
 
   @override
@@ -166,10 +172,8 @@ final class PlatformConditionalModel extends SettingsModel {
   final SettingsModel inner;
   final bool Function() condition;
 
-  PlatformConditionalModel({
-    required this.inner,
-    required this.condition,
-  }) : super(id: inner.id, title: inner.title, subtitle: inner.subtitle);
+  PlatformConditionalModel({required this.inner, required this.condition})
+    : super(id: inner.id, title: inner.title, subtitle: inner.subtitle);
 
   bool get shouldShow => condition();
 

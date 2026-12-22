@@ -14,10 +14,28 @@
 //   6. 例外：社区数据驱动的 badge/tag/category 图标继续走 font_awesome。
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import 'icon_painters.dart';
+
+/// Material Symbols 全局轴默认：fill=0 走线框，weight/grade/opticalSize
+/// 给出与现有视觉匹配的中性值。状态类图标需在使用处显式传 `fill: 1`。
+const appIconThemeDefaults = IconThemeData(
+  size: 24,
+  fill: 0,
+  weight: 400,
+  grade: 0,
+  opticalSize: 24,
+);
+
+/// 段落中的 Material Symbols 与 Icon 使用同一组可变字体轴。
+List<FontVariation> appIconFontVariations(IconThemeData theme) => [
+  if (theme.fill != null) FontVariation('FILL', theme.fill!),
+  if (theme.weight != null) FontVariation('wght', theme.weight!),
+  if (theme.grade != null) FontVariation('GRAD', theme.grade!),
+  if (theme.opticalSize != null) FontVariation('opsz', theme.opticalSize!),
+];
 
 /// 一个"图标值"——可能是字体图标（[IconData]）或自绘图标（[AppCustomIcon]）。
 ///
@@ -42,15 +60,19 @@ class AppCustomIcon extends AppIconSpec {
 
   /// 设计稿尺寸（painter 用归一化坐标时应基于此 box）。渲染时按 size 缩放。
   final Size designSize;
-  const AppCustomIcon(this.painterBuilder, {this.designSize = const Size(24, 24)});
+  const AppCustomIcon(
+    this.painterBuilder, {
+    this.designSize = const Size(24, 24),
+  });
 }
 
 /// painter 构造函数签名。color/fill 由 [AppIcon] 渲染时注入。
-typedef IconPainterBuilder = CustomPainter Function({
-  required Color color,
-  required double fill,
-  required double strokeWidth,
-});
+typedef IconPainterBuilder =
+    CustomPainter Function({
+      required Color color,
+      required double fill,
+      required double strokeWidth,
+    });
 
 /// 内部隐式转换：直接把 [IconData] 当 [AppIconSpec] 用。
 extension IconDataToSpec on IconData {
@@ -85,6 +107,8 @@ abstract final class AppIcons {
   static const tune = Symbols.tune_rounded;
   static const refresh = Symbols.refresh_rounded;
   static const sync = Symbols.sync_rounded;
+  static const undo = Symbols.undo_rounded;
+  static const redo = Symbols.redo_rounded;
 
   // ─── 文件 / 内容操作 ───────────────────────────────────────────────
   static const copy = Symbols.content_copy_rounded;
@@ -116,6 +140,10 @@ abstract final class AppIcons {
   static const camera = Symbols.photo_camera_rounded;
   static const brush = Symbols.brush_rounded;
   static const gallery = Symbols.photo_library_rounded;
+  static final AppCustomIcon livePhoto = AppCustomIcon(
+    ({required color, required fill, required strokeWidth}) =>
+        LivePhotoPainter(color: color, fill: fill, strokeWidth: strokeWidth),
+  );
 
   // ─── 状态类（同一 IconData，fill 切实/空） ────────────────────────
   // 用法：`Icon(AppIcons.bookmark, fill: isBookmarked ? 1 : 0)`
@@ -198,6 +226,21 @@ abstract final class AppIcons {
   static const callSplit = Symbols.call_split_rounded;
 
   // ─── 自绘图标（Material Symbols 没有合适字形时） ─────────────────
+  static final AppCustomIcon openBook = AppCustomIcon(
+    ({required color, required fill, required strokeWidth}) =>
+        OpenBookPainter(color: color, strokeWidth: strokeWidth),
+  );
+
+  static final AppCustomIcon paperPlane = AppCustomIcon(
+    ({required color, required fill, required strokeWidth}) =>
+        PaperPlanePainter(color: color, strokeWidth: strokeWidth),
+  );
+
+  static final AppCustomIcon contentActions = AppCustomIcon(
+    ({required color, required fill, required strokeWidth}) =>
+        ContentActionsPainter(color: color, strokeWidth: strokeWidth),
+  );
+
   // 表情 Tab 用的笑脸（更柔和，配合 fill 切实/空）
   static final AppCustomIcon smileyOutline = AppCustomIcon(
     ({required color, required fill, required strokeWidth}) =>

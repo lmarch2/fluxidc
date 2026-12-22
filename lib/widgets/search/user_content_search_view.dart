@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/s.dart';
@@ -12,7 +13,6 @@ import 'search_filter_panel.dart';
 import 'search_list_skeleton.dart';
 import 'search_post_card.dart';
 import 'search_preview_dialog.dart';
-import '../topic/topic_preview_dialog.dart' show topicCardAnchorRect;
 import '../../providers/preferences_provider.dart';
 
 /// 用户内容搜索结果视图
@@ -151,7 +151,7 @@ class _UserContentSearchViewState extends ConsumerState<UserContentSearchView> {
     }
     Navigator.push(
       context,
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => TopicDetailPage(
           topicId: topicId,
           initialTitle: title,
@@ -343,39 +343,36 @@ class _UserContentSearchViewState extends ConsumerState<UserContentSearchView> {
                 final enableLongPress = ref
                     .watch(preferencesProvider)
                     .longPressPreview;
-                // Builder 紧贴卡片:一镜到底要卡片自身的屏幕 rect 作
-                // 起点;bottomGap 8 裁掉外壳底部间距
-                return Builder(
-                  builder: (cardContext) => SearchPostCard(
-                    post: post,
-                    onTap: () {
-                      final topic = post.topic;
-                      if (topic != null) {
-                        _openTopic(
-                          topicId: topic.id,
-                          title: topic.title,
-                          scrollToPostNumber: post.postNumber,
-                        );
-                      }
-                    },
-                    onLongPress: enableLongPress
-                        ? () => SearchPreviewDialog.show(
-                            context,
-                            post: post,
-                            onOpen: () {
-                              final topic = post.topic;
-                              if (topic != null) {
-                                _openTopic(
-                                  topicId: topic.id,
-                                  title: topic.title,
-                                  scrollToPostNumber: post.postNumber,
-                                );
-                              }
-                            },
-                            anchorRect: topicCardAnchorRect(cardContext),
-                          )
-                        : null,
-                  ),
+
+                return SearchPostCard(
+                  post: post,
+                  onTap: () {
+                    final topic = post.topic;
+                    if (topic != null) {
+                      _openTopic(
+                        topicId: topic.id,
+                        title: topic.title,
+                        scrollToPostNumber: post.postNumber,
+                      );
+                    }
+                  },
+                  onLongPress: enableLongPress
+                      ? (cardContext) => SearchPreviewDialog.show(
+                          context,
+                          post: post,
+                          onOpen: () {
+                            final topic = post.topic;
+                            if (topic != null) {
+                              _openTopic(
+                                topicId: topic.id,
+                                title: topic.title,
+                                scrollToPostNumber: post.postNumber,
+                              );
+                            }
+                          },
+                          sourceContext: cardContext,
+                        )
+                      : null,
                 );
               },
             ),

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxdo_render/fluxdo_render.dart';
 import 'package:html/dom.dart' as dom;
@@ -14,7 +14,10 @@ import '../../../services/toast_service.dart';
 import '../../../utils/fluxdo_render_callbacks.dart';
 import '../post_boost/boost_actions.dart';
 import '../post_boost/boost_danmaku.dart';
+import '../post_interaction_scope.dart';
 import '../post_signature_block.dart';
+import '../post_typography.dart';
+import '../image_reply_scope.dart';
 import 'quote_selection_helper.dart';
 import 'render_parse_cache.dart';
 import 'widgets/post_footer_section/post_footer_section.dart';
@@ -57,12 +60,20 @@ class NewEngineLongPostData {
       // 先按顶层切,再把「大 blockquote」装饰下放拆成多片(让容器内部也跟随
       // sliver 虚拟化,见子包 BlockquoteChunkPos)。拆分后再判 chunk 数 → 单个
       // 超大引用块的帖子也能拆开,不会退回整段渲染。
-      final chunks = _splitLargeBlockquotes(HtmlChunker.chunk(preprocessed));
+      // 分块与脚注提取复用同一份 DOM，避免为长帖重复解析全文。
+      final document = html_parser.parseFragment(preprocessed);
+      final chunks = _splitLargeBlockquotes(
+        HtmlChunker.chunkDocument(
+          html: preprocessed,
+          document: document,
+          splitTables: true,
+        ),
+      );
       if (chunks.length <= 1) return null;
       return LongPostParseData(
         preprocessed: preprocessed,
         chunks: chunks,
-        footnotesHtml: _extractFootnotesSection(preprocessed),
+        footnotesHtml: _extractFootnotesSection(document),
       );
     });
     if (parseData == null) return null;
@@ -95,13 +106,7 @@ class NewEngineLongPostData {
     }
     return [
       for (var i = 0; i < expanded.length; i++)
-        HtmlChunk(
-          html: expanded[i].html,
-          type: expanded[i].type,
-          index: i,
-          joinsPrevious: expanded[i].joinsPrevious,
-          joinsNext: expanded[i].joinsNext,
-        ),
+        expanded[i].copyWith(index: i),
     ];
   }
 
@@ -151,6 +156,8 @@ class NewEngineLongPostData {
                       '${sub[i].html}</blockquote>',
             type: HtmlChunkType.blockquote,
             index: i,
+            joinsPrevious: sub[i].joinsPrevious,
+            joinsNext: sub[i].joinsNext,
           ),
       ];
     }
@@ -164,6 +171,8 @@ class NewEngineLongPostData {
               '${sub[i].html}</blockquote>',
           type: HtmlChunkType.blockquote,
           index: i,
+          joinsPrevious: sub[i].joinsPrevious,
+          joinsNext: sub[i].joinsNext,
         ),
     ];
   }
@@ -182,13 +191,24 @@ class NewEngineLongPostData {
     return buf.toString();
   }
 
-  /// 抽出整帖脚注区 `<section class="footnotes">…</section>`(无则 null)。
-  static String? _extractFootnotesSection(String html) {
-    final m = RegExp(
-      r'<section[^>]*class="[^"]*footnotes[^"]*"[^>]*>[\s\S]*?</section>',
-      caseSensitive: false,
-    ).firstMatch(html);
-    return m?.group(0);
+  /// 收集整帖脚注区，兼容 section 包裹和裸 ol，供前面的正文分段取内容。
+  static String? _extractFootnotesSection(dom.DocumentFragment document) {
+    final sections = document.querySelectorAll(
+      'section.footnotes, ol.footnotes-list',
+    );
+    if (sections.isEmpty) return null;
+    final roots = sections.toSet();
+    return sections
+        .where((section) {
+          for (var parent = section.parent;
+              parent != null;
+              parent = parent.parent) {
+            if (roots.contains(parent)) return false;
+          }
+          return true;
+        })
+        .map((section) => section.outerHtml)
+        .join();
   }
 }
 
@@ -204,8 +224,11 @@ class NewEngineChunkSegment extends ConsumerWidget {
   final bool highlight;
   final HtmlChunk chunk;
   final int chunkIndex;
+  final int chunkCount;
   final int imageIndexOffset;
   final List<BlockNode> parsedNodes;
+  final BlockNode? previousBlock;
+  final BlockNode? nextBlock;
   final String? footnotesHtml;
   final FluxdoRenderCallbacks callbacks;
   final void Function(String plainText, Post post)? onQuoteSelection;
@@ -224,8 +247,11 @@ class NewEngineChunkSegment extends ConsumerWidget {
     required this.highlight,
     required this.chunk,
     required this.chunkIndex,
+    required this.chunkCount,
     required this.imageIndexOffset,
     required this.parsedNodes,
+    this.previousBlock,
+    this.nextBlock,
     required this.footnotesHtml,
     required this.callbacks,
     required this.onQuoteSelection,
@@ -235,67 +261,49 @@ class NewEngineChunkSegment extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
-    FrameJankMonitor.noteBuild(
-      'chk#${post.postNumber}:$chunkIndex/'
-      '${(chunk.html.length / 1000).toStringAsFixed(1)}k',
-    );
-    Widget content = FluxdoRender(
-          cookedHtml: chunk.html,
-          parsedNodes: parsedNodes,
-          // 正文字号注入 contentFontScale(与 PostItem 短帖路径一致):
-          // 不传时 NodeFactory 回退 theme.bodyMedium,长帖 chunk 的字号设置失效。
-          baseTextStyle: theme.textTheme.bodyMedium?.copyWith(
-            height: 1.5,
-            fontSize: (theme.textTheme.bodyMedium?.fontSize ?? 14) *
-                ref.watch(preferencesProvider).contentFontScale,
+    final label = 'chk#${post.postNumber}:$chunkIndex/${chunk.type.name}';
+    if (FrameJankMonitor.isRunning) {
+      // 分段共享整张表的 HTML，按实际行范围标记本次挂载量。
+      final rows = chunk.tableRows;
+      FrameJankMonitor.noteBuild(
+        rows == null
+            ? '$label/${(chunk.html.length / 1000).toStringAsFixed(1)}k'
+            : '$label[${rows.start + 1}-${rows.end}/${rows.total}]',
+        chunkType: chunk.type.name,
+      );
+    }
+    Widget content = callbacks.render(
+      cookedHtml: chunk.html,
+      interactionState: PostInteractionScope.forPost(context, post),
+      parsedNodes: parsedNodes,
+      baseTextStyle: PostTypography.resolveBodyStyle(
+        context,
+        contentFontScale: ref.watch(
+          preferencesProvider.select((p) => p.contentFontScale),
+        ),
+      ),
+      previousBlock: previousBlock,
+      nextBlock: nextBlock,
+      imageIndexOffset: imageIndexOffset,
+      footnotesHtml: footnotesHtml,
+      // 同一帖的分块共享选区，并按分块序号排序。
+      selectionScopeId: post.id,
+      chunkIndex: chunkIndex,
+      chunkCount: chunkCount,
+      trimTopMargin: chunk.joinsPrevious,
+      trimBottomMargin: chunk.joinsNext,
+      onQuoteRequest: onQuoteSelection == null
+          ? null
+          : (plainText) => onQuoteSelection!(plainText, post),
+      onCopyQuoteRequest: (plainText) =>
+          QuoteSelectionHelper.copyQuoteToClipboard(
+            selectedText: plainText,
+            post: post,
+            topicId: topicId,
           ),
-          imageIndexOffset: imageIndexOffset,
-          footnotesHtml: footnotesHtml,
-          // 同 post 各 chunk 共享一个选区作用域 → 选区可跨 chunk。
-          selectionScopeId: post.id,
-          // chunk 文档序号 → 跨 chunk 选区按 (chunkIndex, docOrder) 逻辑序排序。
-          chunkIndex: chunkIndex,
-          // 被分块切断的单段落接缝:裁掉接缝侧外边距 → 与连续渲染无缝拼接。
-          trimTopMargin: chunk.joinsPrevious,
-          trimBottomMargin: chunk.joinsNext,
-          linkHandler: callbacks.linkHandler,
-          emojiImageBuilder: callbacks.emojiImageBuilder,
-          mentionTapHandler: callbacks.mentionTapHandler,
-          imageContentBuilder: callbacks.imageContentBuilder,
-          codeBlockHighlighter: callbacks.codeBlockHighlighter,
-          codeBlockBuilder: callbacks.codeBlockBuilder,
-          quoteAvatarBuilder: callbacks.quoteAvatarBuilder,
-          footnoteTapHandler: callbacks.footnoteTapHandler,
-          lazyVideoBuilder: callbacks.lazyVideoBuilder,
-          iframeBuilder: callbacks.iframeBuilder,
-          localDateBuilder: callbacks.localDateBuilder,
-          mathBlockBuilder: callbacks.mathBlockBuilder,
-          mathInlineBuilder: callbacks.mathInlineBuilder,
-          oneboxBuilder: callbacks.oneboxBuilder,
-          imageGridBuilder: callbacks.imageGridBuilder,
-          policyBuilder: callbacks.policyBuilder,
-          pollBuilder: callbacks.pollBuilder,
-          chatTranscriptBuilder: callbacks.chatTranscriptBuilder,
-          svgBuilder: callbacks.svgBuilder,
-          videoBuilder: callbacks.videoBuilder,
-          audioBuilder: callbacks.audioBuilder,
-          onDownloadAttachment: callbacks.onDownloadAttachment,
-          // 自研选区恒开(外层系统 SelectionArea 已拆):未登录时
-          // onQuoteRequest 为 null,toolbar 自动降级只留「复制/复制引用」。
-          selectionEnabled: true,
-          onQuoteRequest: onQuoteSelection == null
-              ? null
-              : (plainText) => onQuoteSelection!(plainText, post),
-          onCopyQuoteRequest: (plainText) =>
-              QuoteSelectionHelper.copyQuoteToClipboard(
-                selectedText: plainText,
-                post: post,
-                topicId: topicId,
-              ),
-          onCopyToast: () =>
-              ToastService.showSuccess(context.l10n.common_copiedToClipboard),
-        );
+      onCopyToast: () =>
+          ToastService.showSuccess(context.l10n.common_copiedToClipboard),
+    );
 
     // 首 chunk 弹幕层(与 PostItem 的短帖路径同一套开关判定)
     if (chunkIndex == 0) {
@@ -336,15 +344,22 @@ class NewEngineChunkSegment extends ConsumerWidget {
 
     // PerfSpanBox:单 chunk 子树的 layout/paint 账单(监控关闭零开销)
     return PerfSpanBox(
-      label: 'chk#${post.postNumber}:$chunkIndex',
+      label: label,
       child: PostSegmentFrame(
         post: post,
         selected: selected,
         highlight: highlight,
+        paintBackgroundInSliver: true,
+        table: switch (parsedNodes) {
+          [final TableNode table] => table,
+          _ => null,
+        },
         showBottomBorder: false,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: content,
+          padding: const EdgeInsets.symmetric(
+            horizontal: PostTypography.horizontalPadding,
+          ),
+          child: ImageReplyScope(post: post, child: content),
         ),
       ),
     );
@@ -401,7 +416,7 @@ class LongPostHeaderSegment extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    FrameJankMonitor.noteBuild('hdr#${post.postNumber}');
+    FrameJankMonitor.noteBuild('hdr#${post.postNumber}', chunkType: 'postHeader');
     // 弹幕开关(与 PostItem 短帖路径同判定):全局偏好开 且 有可见 boost
     // 才显示 header 上的帖级 toggle;开关状态在会话层,三段共享。
     final danmakuPref = ref.watch(
@@ -433,6 +448,7 @@ class LongPostHeaderSegment extends ConsumerWidget {
       post: post,
       selected: selected,
       highlight: highlight,
+      paintBackgroundInSliver: true,
       showTopDateSeparator: dateSeparatorLabel != null,
       topDateSeparatorLabel: dateSeparatorLabel,
       showDivider: showDivider,
@@ -514,7 +530,7 @@ class LongPostFooterSegment extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    FrameJankMonitor.noteBuild('ftr#${post.postNumber}');
+    FrameJankMonitor.noteBuild('ftr#${post.postNumber}', chunkType: 'postFooter');
     // 与首 chunk 弹幕层同判定:弹幕实际在显示时才隐藏 footer 的 boost
     // 气泡列表(danmakuActive 传给 PostFooterSection/_buildBoostArea)。
     final danmakuPref = ref.watch(
@@ -541,6 +557,7 @@ class LongPostFooterSegment extends ConsumerWidget {
       post: post,
       selected: selected,
       highlight: highlight,
+      paintBackgroundInSliver: true,
       showBottomDateSeparator: bottomDateSeparatorLabel != null,
       bottomDateSeparatorLabel: bottomDateSeparatorLabel,
       child: Column(

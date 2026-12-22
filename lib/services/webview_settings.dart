@@ -2,15 +2,21 @@ import 'dart:async';
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
 import 'dart:io' show Platform;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
 import '../constants.dart';
+import 'app_logger.dart';
 import 'eruda_settings_service.dart';
 import 'log/log_writer.dart';
 import 'network/doh/network_settings_service.dart';
+import 'network/core/net_core_bindings.dart';
+import 'webview_compat.dart';
+import 'windows_webview_environment_service.dart';
 
 /// WebView 配置工具类
 /// 区分 Headless（后台同步）和 Visible（用户可见页面）两种场景
@@ -86,21 +92,24 @@ class WebViewSettings {
     return _JsonScrollListener(getController: getController, child: child);
   }
 
-  /// Gateway 模式下 WebView 的 SSL 信任回调
-  ///
-  /// 代理做 MITM 时会用自签 CA 签发证书，WKWebView/WebView 不信任它。
-  /// 仅在本地代理网关模式运行时放行，其他情况走系统默认验证。
+  /// 只有叶子证书通过当前核心 CA 的签名、有效期和主机名校验才额外信任。
+  /// 缺少 DER、核心不可用或校验失败时，交回平台默认处理，绝不按 CN 放行。
   static Future<ServerTrustAuthResponse?> handleServerTrustAuthRequest(
     URLAuthenticationChallenge challenge,
   ) async {
-    // Android/macOS: gateway MITM 模式下放行代理 CA 证书。
-    // iOS: 使用隧道模式（非 MITM），不会触发代理 CA 信任问题。
-    if (NetworkSettingsService.instance.isGatewayMode) {
-      return ServerTrustAuthResponse(
-        action: ServerTrustAuthResponseAction.PROCEED,
-      );
+    if (!NetworkSettingsService.instance.webViewUsesCoreMitm) return null;
+    final der =
+        challenge.protectionSpace.sslCertificate?.x509Certificate?.encoded;
+    if (der == null ||
+        !NetCoreBindings.instance.verifyWebViewCertificate(
+          der,
+          challenge.protectionSpace.host,
+        )) {
+      return null;
     }
-    return null;
+    return ServerTrustAuthResponse(
+      action: ServerTrustAuthResponseAction.PROCEED,
+    );
   }
 
   /// Headless WebView 配置（后台同步用，轻量）
@@ -182,84 +191,179 @@ class WebViewSettings {
     }());
   }
 
-  /// 老 WKWebView (主要 iOS 15+) 兼容性脚本：core-js polyfill + JS 错误回传。
-  /// 产物在 `assets/polyfill/compat-polyfill.js`，由 `tools/polyfill-bundle/` 子工程
-  /// 用 @babel/preset-env + core-js + esbuild 按 browserslist (iOS >= 15.0) 自动打包。
-  /// 抬基线 / 升 polyfill 全部去那边改。
-  static const _polyfillAssetPath = 'assets/polyfill/compat-polyfill.js';
-  static UnmodifiableListView<UserScript>? _compatPolyfillScripts;
-  static bool _polyfillLoadAttempted = false;
+  static const _reporter = 'assets/polyfill/error-reporter.js';
+  static const _eruda = 'assets/polyfill/eruda.js';
+  static final _emptyScripts = UnmodifiableListView<UserScript>(const []);
+  static final _scripts = <String, UserScript>{};
+  static final _loading = <String, Future<void>>{};
+  static bool _listening = false;
+  static WebViewCompat? _discourseCompat;
+  static Future<WebViewCompat>? _resolving;
 
-  /// 启动期调用一次（main.dart 并行初始化阶段），把 asset 内容读入内存。
-  /// 加载失败不抛错，只打日志 —— polyfill 缺失最坏只影响老平台兼容性，
-  /// 不应让整个 app 启动失败。
-  static Future<void> preloadPolyfill() async {
-    if (_polyfillLoadAttempted) return;
-    _polyfillLoadAttempted = true;
-    try {
-      final source = await rootBundle.loadString(_polyfillAssetPath);
-      _compatPolyfillScripts = UnmodifiableListView([
-        UserScript(
-          source: source,
-          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-          // 必须 true: es-module-shims 在 iOS 15 上为每个 module 评估创建
-          // about:blank iframe。实测 Discourse vendor bundle 触发它创建 1100+
-          // 个 iframe (10 秒内, 110/秒)。如果对每个 iframe 都注入这 155KB
-          // polyfill, parse + 跑 + callHandler 把主线程霸占, Discourse 永远
-          // 启动不了 (splash 永驻)。
-          // iframe 不需要 polyfill: es-module-shims 的 stub iframe 只评估
-          // module、不跑业务代码;CF turnstile / Stripe / Google GSI 等真实
-          // 第三方 iframe 用 IIFE 不依赖 importmap, 也不需要我们的 polyfill。
-          forMainFrameOnly: true,
-        ),
-      ]);
-    } catch (e) {
-      debugPrint(
-        '[WebViewSettings] 加载 compat polyfill asset 失败: $e。'
-        '请确认已运行 `cd tools/polyfill-bundle && pnpm build`。',
+  static bool get _reportErrors => LogWriter.verboseEnabled;
+  static bool get _useEruda => ErudaSettingsService.instance.enabled;
+
+  static Iterable<String> _debugAssets(bool reportErrors) sync* {
+    if (reportErrors && _reportErrors) yield _reporter;
+    if (_useEruda) yield _eruda;
+  }
+
+  @visibleForTesting
+  static Future<String> Function(String assetPath)? debugPolyfillAssetLoader;
+
+  @visibleForTesting
+  static Future<String?> Function()? debugWebViewVersionReader;
+
+  @visibleForTesting
+  static void resetPolyfillForTesting() {
+    if (_listening) {
+      AppLogger.verboseNotifier.removeListener(_refreshDebugScripts);
+      ErudaSettingsService.instance.notifier.removeListener(
+        _refreshDebugScripts,
       );
-      _compatPolyfillScripts = UnmodifiableListView<UserScript>([]);
+      _listening = false;
+    }
+    _scripts.clear();
+    _loading.clear();
+    _discourseCompat = null;
+    _resolving = null;
+    debugPolyfillAssetLoader = null;
+    debugWebViewVersionReader = null;
+  }
+
+  // 尚未判断内核、必需资源读取失败都要等待。原生支持时空资源列表即就绪。
+  static bool get _discourseReady =>
+      _discourseCompat?.assets.every(_scripts.containsKey) ?? false;
+
+  static bool isWebViewReady({
+    bool discourse = false,
+    bool reportErrors = true,
+  }) {
+    if (discourse && !_discourseReady) return false;
+    if (!_debugAssets(reportErrors).every(_scripts.containsKey)) return false;
+    final winEnv = WindowsWebViewEnvironmentService.instance;
+    return !winEnv.isSupported || winEnv.environment != null;
+  }
+
+  /// Windows 的独立环境始终必需。调试脚本读取失败不阻塞页面。
+  static Future<bool> ensureWebViewReady({
+    bool discourse = false,
+    bool reportErrors = true,
+  }) async {
+    final winEnv = WindowsWebViewEnvironmentService.instance;
+    await Future.wait([
+      preloadScripts(discourse: discourse, reportErrors: reportErrors),
+      if (winEnv.isSupported) winEnv.initialize(),
+    ]);
+    return (!discourse || _discourseReady) &&
+        (!winEnv.isSupported || winEnv.environment != null);
+  }
+
+  // 关闭时释放缓存，已挂载的 WebView 继续使用创建时的脚本。
+  static void _refreshDebugScripts() {
+    for (final path in [_reporter, _eruda]) {
+      if (_debugAssets(true).contains(path)) {
+        unawaited(_preload(path));
+      } else {
+        _scripts.remove(path);
+        _loading.remove(path);
+      }
+    }
+  }
+
+  /// 启动预热只准备已开启的调试工具，完整论坛文档首次使用时才查询版本。
+  static Future<void> preloadScripts({
+    bool discourse = false,
+    bool reportErrors = true,
+  }) async {
+    if (!_listening) {
+      AppLogger.verboseNotifier.addListener(_refreshDebugScripts);
+      ErudaSettingsService.instance.notifier.addListener(_refreshDebugScripts);
+      _listening = true;
+    }
+    await Future.wait([
+      if (discourse && !_discourseReady) _preloadDiscourse(),
+      ..._debugAssets(reportErrors).map(_preload),
+    ]);
+  }
+
+  static Future<void> _preloadDiscourse() async {
+    final pending = _resolving ??= WebViewCompat.resolve(
+      versionReader: debugWebViewVersionReader,
+    );
+    final compat = await pending;
+    if (!identical(pending, _resolving)) return;
+    _discourseCompat = compat;
+    await Future.wait(compat.assets.map(_preload));
+  }
+
+  static Future<void> _preload(String path) {
+    if (_scripts.containsKey(path)) return Future.value();
+    return _loading.putIfAbsent(path, () {
+      late final Future<void> task;
+      task = _loadScriptAsset(path).then((script) {
+        // 关闭后再次开启时，旧读取不能覆盖新任务或重新填入已释放的缓存。
+        if (!identical(_loading[path], task)) return;
+        _loading.remove(path);
+        if (script != null) _scripts[path] = script;
+      });
+      return task;
+    });
+  }
+
+  static Future<UserScript?> _loadScriptAsset(String path) async {
+    try {
+      final loader = debugPolyfillAssetLoader;
+      var source = loader != null
+          ? await loader(path)
+          : await rootBundle.loadString(path, cache: false);
+      if (source.isEmpty) throw StateError('WebView 脚本为空');
+      if (_discourseCompat?.assets.contains(path) ?? false) {
+        // UserScript 在同一个 WebView 的每次导航都会执行，按文档重新核对源。
+        final origin = jsonEncode(Uri.parse(AppConstants.baseUrl).origin);
+        source =
+            'if (window === window.top && location.origin === $origin) {\n$source\n}';
+      }
+      return UserScript(
+        source: source,
+        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+        // es-module-shims 会创建大量临时子帧，禁止在其中重复执行脚本。
+        forMainFrameOnly: true,
+      );
+    } catch (e) {
+      debugPrint('[WebViewSettings] 加载脚本失败: $path, $e');
       LogWriter.instance.write({
         'timestamp': DateTime.now().toIso8601String(),
         'level': 'error',
         'type': 'webview',
         'event': 'compat_polyfill_load_failed',
-        'message': '加载 compat polyfill asset 失败',
-        'asset': _polyfillAssetPath,
+        'message': '加载 WebView 脚本失败',
+        'asset': path,
         'error': e.toString(),
       });
+      return null;
     }
   }
 
-  /// Eruda 默认关闭时注入的禁用脚本: 在 polyfill 之前抢先设
-  /// `__fluxdoErudaInited = true`, 让 bundle 内 eruda-init 的 guard 跳过 init。
-  /// 见 [ErudaSettingsService]。纯 dart 控制, 不改 / 不重打包 bundle。
-  static final UserScript _erudaDisableScript = UserScript(
-    source: 'window.__fluxdoErudaInited = true;',
-    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-    forMainFrameOnly: true,
-  );
-
-  /// 兼容性脚本列表，传给 `InAppWebView.initialUserScripts`。
-  /// 必须先在启动期调 [preloadPolyfill]；未加载时返回空列表 + 一次性告警。
-  ///
-  /// Eruda 开关关闭时 (默认), 在 polyfill 前追加禁用脚本; 打开时原样返回让
-  /// bundle 内的 eruda 正常初始化。
-  static UnmodifiableListView<UserScript> get compatPolyfillScripts {
-    final cached = _compatPolyfillScripts;
-    if (cached == null) {
-      if (!_polyfillLoadAttempted) {
-        debugPrint(
-          '[WebViewSettings] compatPolyfillScripts 在 preloadPolyfill() 完成前被读取，'
-          '老 WebView 兼容性会缺失。请检查 main.dart 初始化序列。',
-        );
-      }
-      return UnmodifiableListView<UserScript>([]);
+  /// 探针先读取原生能力。登录跳转外部身份提供方后，论坛补丁不得继续生效。
+  static UnmodifiableListView<UserScript> initialScripts({
+    bool discourse = false,
+    bool reportErrors = true,
+  }) {
+    if (discourse && !_discourseReady) {
+      throw StateError('Discourse 文档所需的脚本尚未准备好');
     }
-    if (!ErudaSettingsService.instance.enabled) {
-      return UnmodifiableListView<UserScript>([_erudaDisableScript, ...cached]);
+    final compat = discourse ? _discourseCompat! : WebViewCompat.native;
+    final reporter = reportErrors && _reportErrors ? _scripts[_reporter] : null;
+    final eruda = _useEruda ? _scripts[_eruda] : null;
+    if (compat == WebViewCompat.native && reporter == null && eruda == null) {
+      return _emptyScripts;
     }
-    return cached;
+    return UnmodifiableListView([
+      ?reporter,
+      for (final path in compat.assets) _scripts[path]!,
+      ?eruda,
+    ]);
   }
 
   /// 注册 JS 错误 / lifecycle 回传 handler，把 WebView 内的事件落到 LogWriter。
@@ -267,13 +371,14 @@ class WebViewSettings {
   ///
   /// JS 侧通过 `flutter_inappwebview.callHandler('onWebViewJsError', payload)` 发，
   /// 按 `source` 字段路由（统一 debug 级，仅开发者模式落盘）：
-  /// - `lifecycle` → event=boot 阶段名，带 polyfill 自检 probes/missing
+  /// - `lifecycle` → event=boot 阶段名，带原生能力自检 probes/missing
   /// - `console.error` → 能突破跨域 sanitization 拿到 Discourse 自家 stack
   /// - `window.error` / `unhandledrejection` → uncaught 兜底（跨域时 sanitized）
   ///
   /// 这些都是 WebView 诊断信息：日常浏览、贴内嵌入(iframe)、外链页面的 JS 报错
   /// 与 app 自身无关，常态全部丢弃；排查老设备白屏/兼容性时开开发者模式即可收集。
   static void registerJsErrorReporter(InAppWebViewController controller) {
+    if (!_reportErrors || !_scripts.containsKey(_reporter)) return;
     controller.addJavaScriptHandler(
       handlerName: 'onWebViewJsError',
       callback: (args) {
@@ -288,13 +393,13 @@ class WebViewSettings {
 
           if (source == 'lifecycle') {
             // 把 message 用作 event 名,日志里能直接看到 boot 阶段:
-            //   compat_bundle_loaded         - polyfill 跑完
+            //   webview_capabilities         - 原生能力探针
             //   discourse_boot_dom           - DOMContentLoaded
             //   discourse_boot_load          - window load
             //   discourse_boot_init          - Discourse dispatchEvent(discourse-init)
             //   discourse_boot_ready         - Ember ready,#d-splash 被移除
             //   discourse_boot_status_30s    - 30 秒兜底,看 stages 字段哪一步没到
-            final msg = data['message']?.toString() ?? 'compat_bundle_loaded';
+            final msg = data['message']?.toString() ?? 'webview_capabilities';
             LogWriter.instance.write({
               'timestamp': DateTime.now().toIso8601String(),
               'level': 'debug',

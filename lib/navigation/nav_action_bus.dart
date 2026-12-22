@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 // ignore: depend_on_referenced_packages
@@ -15,20 +15,13 @@ import '../l10n/s.dart';
 /// 总线保证底栏和页面解耦。
 
 /// 派发到页面的实际动作
-enum NavAction {
-  scrollToTop,
-  refresh,
-}
+enum NavAction { scrollToTop, refresh }
 
 /// 用户可为单击 / 双击配置的动作（含"无"选项）
 ///
 /// 比 [NavAction] 多出 [none]——用户主动把某个手势关掉时使用。
 /// 未来扩展通知 / 搜索 / 发帖等面板型动作时加到这里。
-enum NavTapAction {
-  none,
-  scrollToTop,
-  refresh,
-}
+enum NavTapAction { none, scrollToTop, refresh }
 
 extension NavTapActionX on NavTapAction {
   /// 转换为实际派发的 [NavAction]；[none] 返回 null 表示不派发。
@@ -121,6 +114,33 @@ final _navActionNonceProvider = StateProvider<int>((ref) => 0);
 /// 动作事件总线。页面通过 `ref.listen(navActionBusProvider, ...)` 订阅。
 final navActionBusProvider = StateProvider<NavActionEvent?>((ref) => null);
 
+/// 按导航项 id 隔离的动作状态。
+///
+/// 仅在 [navActionBusProvider] 派发给当前 [targetId] 时更新状态，
+/// 避免单次导航动作唤醒整页其他 tab 重建。
+class NavActionForTargetNotifier extends Notifier<NavActionEvent?> {
+  NavActionForTargetNotifier(this.targetId);
+
+  final String targetId;
+
+  @override
+  NavActionEvent? build() {
+    final initial = ref.read(navActionBusProvider);
+    ref.listen<NavActionEvent?>(navActionBusProvider, (_, next) {
+      if (next != null && next.targetId == targetId) {
+        state = next;
+      }
+    });
+    return initial?.targetId == targetId ? initial : null;
+  }
+}
+
+/// 按导航项 id 隔离的动作信号（由 [navActionBusProvider] 派生）。
+final navActionForProvider = NotifierProvider.family
+    .autoDispose<NavActionForTargetNotifier, NavActionEvent?, String>(
+      NavActionForTargetNotifier.new,
+    );
+
 /// 外部入口请求切换到某个稳定导航项。
 ///
 /// 不能复用按数字下标切换的 [switchTabProvider]：底栏允许用户重排，首页
@@ -132,8 +152,9 @@ class NavDestinationRequest {
   final int nonce;
 }
 
-final navDestinationRequestProvider =
-    StateProvider<NavDestinationRequest?>((ref) => null);
+final navDestinationRequestProvider = StateProvider<NavDestinationRequest?>(
+  (ref) => null,
+);
 
 /// 派发入口
 extension NavActionDispatch on WidgetRef {
@@ -160,8 +181,9 @@ extension NavActionDispatch on WidgetRef {
 /// 每个 tab 的"距顶距离"（单位：像素）。页面按 id 更新，底栏 watch 用来切换图标。
 ///
 /// 原始像素数而非归一化 0-1，便于统一阈值在 [navScrollIconThreshold]。
-final navScrollProgressProvider =
-    StateProvider.family<double, String>((ref, id) => 0.0);
+final navScrollProgressProvider = StateProvider.family<double, String>(
+  (ref, id) => 0.0,
+);
 
 /// 底栏已选中 tab 的图标切换阈值（像素）
 ///
@@ -187,6 +209,8 @@ class NavEntryIds {
   NavEntryIds._();
 
   static const String home = 'home';
+  static const String miniApps = 'mini_apps';
+  static const String metaverse = 'metaverse';
   static const String profile = 'profile';
   static const String bookmarks = 'bookmarks';
   static const String history = 'history';
@@ -194,5 +218,8 @@ class NavEntryIds {
   static const String notifications = 'notifications';
   static const String messages = 'messages';
   static const String chat = 'chat';
-  static const String seeking = 'seeking';
+  static const String followingFeed = 'following_feed';
+
+  static List<String> migrateLegacyIds(List<String> ids) =>
+      ids.map((id) => id == 'seeking' ? followingFeed : id).toSet().toList();
 }

@@ -3,5 +3,5 @@
     "idcflare",
     "fluxdo"
   ],
-  "dart.flutterSdkPath": ".fvm/versions/3.44.8"
+  "dart.flutterSdkPath": ".tooling/flutter_sdk"
 }

@@ -18,20 +18,48 @@ Future<void> ensureWindowsProtocolsRegistered() async {
       debugPrint('[WindowsProtocol] 注册 $scheme:// 失败: $e');
     }
   }
+  try {
+    _registerPluginFiles();
+  } catch (e) {
+    debugPrint('[WindowsProtocol] 注册插件文件失败: $e');
+  }
+}
+
+void _registerPluginFiles() {
+  final program = CURRENT_USER.create(r'Software\Classes\FluxDO.Plugin');
+  try {
+    program.setValue('', const RegistryValue.string('FluxDO Plugin'));
+    final command = program.create(r'shell\open\command');
+    try {
+      command.setValue(
+        '', RegistryValue.string('"${Platform.resolvedExecutable}" "%1"'),
+      );
+    } finally {
+      command.close();
+    }
+  } finally {
+    program.close();
+  }
+  final openWith = CURRENT_USER.create(
+    r'Software\Classes\.fluxplugin\OpenWithProgids',
+  );
+  try {
+    openWith.setValue('FluxDO.Plugin', const RegistryValue.string(''));
+  } finally {
+    openWith.close();
+  }
 }
 
 void _registerScheme(String scheme) {
   final appPath = Platform.resolvedExecutable;
-  final key = Registry.currentUser.createKey('Software\\Classes\\$scheme');
+  final key = CURRENT_USER.create('Software\\Classes\\$scheme');
   try {
     // 名字为空 = 键的 (Default) 值
-    key.createValue(
-      RegistryValue.string('', 'URL:$scheme Protocol'),
-    );
-    key.createValue(const RegistryValue.string('URL Protocol', ''));
-    final cmdKey = key.createKey('shell\\open\\command');
+    key.setValue('', RegistryValue.string('URL:$scheme Protocol'));
+    key.setValue('URL Protocol', const RegistryValue.string(''));
+    final cmdKey = key.create('shell\\open\\command');
     try {
-      cmdKey.createValue(RegistryValue.string('', '"$appPath" "%1"'));
+      cmdKey.setValue('', RegistryValue.string('"$appPath" "%1"'));
     } finally {
       cmdKey.close();
     }

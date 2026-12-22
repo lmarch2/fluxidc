@@ -1,14 +1,17 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../constants.dart';
 import '../utils/frame_jank_monitor.dart';
 import '../utils/scroll_busy_signal.dart';
 import 'cf_challenge_logger.dart';
+import 'cf_clearance_authority.dart';
 import 'network/cookie/boundary_sync_service.dart';
 import 'network/cookie/cookie_jar_service.dart';
 import 'network/cookie/webview_cookie_priming.dart';
@@ -63,13 +66,51 @@ class CfClearanceRefreshService {
   /// 而不是各自提前返回、让调用方误以为 WebView 已经销毁干净。
   Future<void>? _disposingFuture;
 
+  /// 按实例身份去重的单飞销毁表。
+  ///
+  /// 五端 `flutter_inappwebview` 的 `HeadlessInAppWebView.dispose()` 在 `await channel.invokeMethod('dispose')`
+  /// 返回之后才把 `_running` 置 `false`；单飞表避免 `_disposeWebViewImpl` 与 `_createAndRunWebView`
+  /// 早退路径并发对同一实例发出二次 dispose。
+  final Map<HeadlessInAppWebView, Future<void>> _inFlightWebViewDisposes =
+      Map<HeadlessInAppWebView, Future<void>>.identity();
+
+  /// 按实例身份跟踪正在执行 `webView.run()` 的启动收尾 Future（内部已吞错，供销毁侧安全等待）。
+  final Map<HeadlessInAppWebView, Future<void>> _inFlightWebViewRuns =
+      Map<HeadlessInAppWebView, Future<void>>.identity();
+
+  /// 记录已完成销毁或未启动回滚的实例（弱引用 Expando，不阻止 GC 回收）。
+  final Expando<bool> _cleanedUpWebViews = Expando<bool>(
+    'cfRefreshCleanedUpWebView',
+  );
+
+  /// 记录原生 `dispose()` 抛错、尚未确认清理干净的实例（按引用身份去重）。
+  /// 只要集合非空，`stop()` 不得早退或伪装成功，启动/恢复入口亦不得创建第二个实例，
+  /// 直至重试清理真正成功。
+  final Set<HeadlessInAppWebView> _uncleanedWebViews =
+      LinkedHashSet<HeadlessInAppWebView>.identity();
+
+  /// 仅测试用：覆写 `Platform.isWindows` 判定，使 Windows 宿主机也能覆盖非 Windows 生命周期竞态。
+  @visibleForTesting
+  bool? debugIsWindowsOverride;
+
+  bool get _isWindows => debugIsWindowsOverride ?? io.Platform.isWindows;
+
   int _generation = 0;
   int _consecutiveFailures = 0;
 
   String? _lastCookieValue;
+  String? _lastWebViewCookieValue;
+  /// 启动/重载前 WebView 中已存在的 cf_clearance 归一化值集合；
+  /// 只有 Turnstile 运行后新出现的差集值才视为本轮现场铸造的新票，允许立即替换在位值，
+  /// 已存在于 WebView 的历史残留仍交由 CfClearanceAuthority 拦截。
+  Set<String> _knownWebViewValues = const {};
+
+  /// 启动/重载前的 WebView 基线是否成功采集；读取失败时本代禁止晋升，防止误放旧残留。
+  bool _baselineCaptured = false;
   DateTime? _lastCookieExpiresAt;
   DateTime? _runningStartedAt;
   DateTime? _lastSignalAt;
+  DateTime? _lastTurnstileActivityAt;
   DateTime? _lastCookieAdvanceAt;
 
   Timer? _initialTimer;
@@ -121,8 +162,9 @@ class CfClearanceRefreshService {
 
   /// 启动服务：创建持久轻量 WebView，加载 Turnstile。
   ///
-  /// 这个方法不阻塞启动链路；没有 sitekey 或没有现存 cf_clearance 时不会
-  /// 主动拉起验证页，交给正常请求的 CF challenge 流程处理。
+  /// 对齐站点网页端的 Turnstile Pre-Clearance 行为：只要拿到 sitekey 且处于
+  /// 前台即可启动（不要求已登录，也不要求已有 cf_clearance），从 0 静默铸造
+  /// 并持续保活 cf_clearance；没有 sitekey 时不启动。
   void start() {
     // Windows 的常驻 Turnstile WebView 会让 Flutter 合成线程持续退化，
     // 最终卡死；按需 CF 验证仍由 CfChallengeService 负责。
@@ -133,7 +175,7 @@ class CfClearanceRefreshService {
     // 强行覆盖，导致连接被中途打断（"Indicates that the connection was
     // stopped"）、验证页卡死转圈——跟当初禁用它时描述的是同一类不稳定，
     // 复用 WebView 并没有根治，只是换了个故障形态。重新禁用。)
-    if (io.Platform.isWindows) return;
+    if (_isWindows) return;
 
     _shouldBeRunning = true;
     _pausedByLifecycle = false;
@@ -203,13 +245,20 @@ class CfClearanceRefreshService {
   /// 会撞上 flutter_inappwebview_windows_plugin 的一处原生崩溃（0xc0000005）。
   Future<void> stop() async {
     _pausedByLifecycle = false;
-    if (!_shouldBeRunning && !_isRunning && !_isDisposing) {
+    if (!_shouldBeRunning &&
+        !_isRunning &&
+        !_isDisposing &&
+        _headlessWebView == null &&
+        _webViewController == null &&
+        _inFlightWebViewDisposes.isEmpty &&
+        _inFlightWebViewRuns.isEmpty &&
+        _uncleanedWebViews.isEmpty) {
       return;
     }
 
     if (_isDisposing && !_shouldBeRunning) {
-      // 已有一次销毁在进行中：等它完成，而不是直接返回让调用方以为已销毁。
-      await _disposingFuture;
+      // 已有一次销毁在进行中：等待其及所有孤儿销毁彻底完成后再返回（如有失败向上抛出）。
+      await _waitForAllInFlightCleanup(retryUncleaned: true);
       return;
     }
 
@@ -218,10 +267,48 @@ class CfClearanceRefreshService {
     _consecutiveFailures = 0;
     _cancelDelayedTimers();
 
-    if (_isRunning || _headlessWebView != null || _webViewController != null) {
-      await _disposeWebView(reason: 'stop');
+    Object? disposeError;
+    StackTrace? disposeStackTrace;
+    if (_isRunning ||
+        _isDisposing ||
+        _headlessWebView != null ||
+        _webViewController != null) {
+      try {
+        await _disposeWebView(reason: 'stop');
+      } catch (error, stackTrace) {
+        disposeError = error;
+        disposeStackTrace = stackTrace;
+      }
+    }
+    // 若先前 pause()->run() 已进入孤儿销毁路径或存在上次失败残留实例，
+    // 等待所有在途任务收尾并按需重试清理；任意清理失败时保留原始错误抛出，不伪装停止成功。
+    try {
+      await _waitForAllInFlightCleanup(retryUncleaned: disposeError == null);
+    } catch (error, stackTrace) {
+      disposeError ??= error;
+      disposeStackTrace ??= stackTrace;
+    }
+    if (disposeError != null) {
+      Error.throwWithStackTrace(disposeError, disposeStackTrace!);
     }
     CfChallengeLogger.log('[CfRefresh] 服务已停止');
+  }
+
+  /// 后台触发停止并记录销毁异常，供不等待销毁完成的调用方使用。
+  ///
+  /// 与 [stop] 的区别仅在于显式接管异步错误，避免 `unawaited(stop())` 在原生销毁失败时
+  /// 将异常泄漏到 Zone；底层仍保留失败实例，等待后续 `await stop()` 或恢复流程重试清理。
+  void stopInBackground({String reason = 'background'}) {
+    unawaited(
+      stop().catchError((Object e, StackTrace stackTrace) {
+        CfChallengeLogger.log('[CfRefresh] 后台停止失败 ($reason): $e');
+        debugPrint('[CfRefresh] 后台停止失败 ($reason): $e');
+        debugPrintStack(
+          label: '[CfRefresh] stopInBackground stack ($reason)',
+          stackTrace: stackTrace,
+        );
+      }),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -241,21 +328,43 @@ class CfClearanceRefreshService {
 
     final gen = _generation;
     unawaited(() async {
+      // 若前代实例仍在销毁/启动收尾或上次清理失败，先等待并重试清理；
+      // 未确认清理干净前绝不创建第二个实例，也不向 Zone 泄漏未捕获异常。
+      try {
+        await _waitForAllInFlightCleanup(retryUncleaned: true);
+      } catch (e) {
+        CfChallengeLogger.log('[CfRefresh] 前代 WebView 清理未完成，暂不创建新实例: $e');
+        return;
+      }
+      if (gen != _generation ||
+          _isDisposing ||
+          _isRunning ||
+          !_shouldBeRunning ||
+          !_isForeground ||
+          _uncleanedWebViews.isNotEmpty) {
+        return;
+      }
+
       final baseline = await _readClearanceSnapshot();
       if (gen != _generation ||
           _isDisposing ||
           _isRunning ||
           !_shouldBeRunning ||
-          !_isForeground) {
-        return;
-      }
-      if (baseline == null) {
-        CfChallengeLogger.log('[CfRefresh] 无 cf_clearance，跳过启动');
+          !_isForeground ||
+          _uncleanedWebViews.isNotEmpty) {
         return;
       }
 
-      _rememberCookieSnapshot(baseline, markAdvanced: false);
+      if (baseline != null) {
+        _rememberCookieSnapshot(baseline, markAdvanced: false);
+        _lastWebViewCookieValue = baseline.value;
+      } else {
+        _lastCookieValue = null;
+        _lastWebViewCookieValue = null;
+        _lastCookieExpiresAt = null;
+      }
       _runningStartedAt = DateTime.now();
+      _lastTurnstileActivityAt = null;
       _lastCookieAdvanceAt = _runningStartedAt;
       await _createAndRunWebView(sitekey, gen);
     }());
@@ -273,18 +382,31 @@ class CfClearanceRefreshService {
     }
     if (!_canStartGeneration(gen)) return;
 
+    if (_inFlightWebViewDisposes.isNotEmpty ||
+        _inFlightWebViewRuns.isNotEmpty ||
+        _uncleanedWebViews.isNotEmpty) {
+      try {
+        await _waitForAllInFlightCleanup(retryUncleaned: true);
+      } catch (e) {
+        CfChallengeLogger.log('[CfRefresh] 创建前等待旧 WebView 清理失败，取消本次启动: $e');
+        return;
+      }
+      if (!_canStartGeneration(gen)) return;
+    }
+
     final originLoadCompleter = Completer<void>();
     final html = _buildTurnstileHtml(sitekey);
-    final webView = HeadlessInAppWebView(
-      webViewEnvironment: io.Platform.isWindows
+    late final HeadlessInAppWebView webView;
+    webView = HeadlessInAppWebView(
+      webViewEnvironment: _isWindows
           ? WindowsWebViewEnvironmentService.instance.environment
           : null,
       initialSettings: WebViewSettings.headlessCf,
-      initialUserScripts: WebViewSettings.compatPolyfillScripts,
+      initialUserScripts: WebViewSettings.initialScripts(),
       onReceivedServerTrustAuthRequest: (_, challenge) =>
           WebViewSettings.handleServerTrustAuthRequest(challenge),
       onWebViewCreated: (controller) {
-        if (!_canHandleGeneration(gen)) {
+        if (!_isActiveWebView(gen, webView)) {
           CfChallengeLogger.log(
             '[CfRefresh] 忽略过期 WebView 创建回调: gen=$gen current=$_generation',
           );
@@ -299,7 +421,7 @@ class CfClearanceRefreshService {
         if (!originLoadCompleter.isCompleted) {
           originLoadCompleter.complete();
         }
-        if (_canHandleGeneration(gen)) {
+        if (_isActiveWebView(gen, webView)) {
           _lastSignalAt = DateTime.now();
           unawaited(_syncAndCheckCookies('load_stop', gen));
           debugPrint('[CfRefresh] WebView load stop: $url');
@@ -320,25 +442,69 @@ class CfClearanceRefreshService {
       // WebView 创建/加载在平台主线程执行重活,与掉帧时间轴对齐归因
       FrameJankMonitor.logEvent('WEBVIEW', 'CfRefresh run() 开始');
 
-      await webView.run();
+      final runFuture = webView.run();
+      // 供 _disposeSingleWebView / stop() 等待启动收尾，异常仍由下方 `await runFuture` 处理。
+      final settledRunFuture = runFuture.then<void>(
+        (_) {},
+        onError: (Object _, StackTrace _) {},
+      );
+      _inFlightWebViewRuns[webView] = settledRunFuture;
+      try {
+        await runFuture;
+      } finally {
+        if (identical(_inFlightWebViewRuns[webView], settledRunFuture)) {
+          _inFlightWebViewRuns.remove(webView);
+        }
+      }
       FrameJankMonitor.logEvent('WEBVIEW', 'CfRefresh run() 完成');
-      if (!_canHandleGeneration(gen)) return;
+      // 五端 HeadlessInAppWebView.dispose() 在 run() 返回前（!_running）会静默 no-op；
+      // 若在 run() 期间发生 stop()/restart/pause()，此处必须主动销毁已创建的原生实例，
+      // 防止刚启动完成的 Headless WebView 永久孤儿化。
+      if (!_isActiveWebView(gen, webView)) {
+        await _disposeOrphanedWebView(webView, reason: 'stale_after_run');
+        return;
+      }
 
       final controller = webView.webViewController;
       if (controller == null) {
         throw StateError('Headless WebView controller is null');
       }
 
-      if (io.Platform.isWindows) {
+      _baselineCaptured = false;
+      final baseline = await _readKnownWebViewBaseline(
+        controller,
+        incumbentCookieValue: _lastCookieValue,
+      );
+      if (!_isActiveWebView(gen, webView)) {
+        await _disposeOrphanedWebView(webView, reason: 'stale_after_baseline');
+        return;
+      }
+      _knownWebViewValues = baseline.knownValues;
+      _baselineCaptured = baseline.captured;
+
+      if (_isWindows) {
         await controller.loadUrl(
           urlRequest: URLRequest(url: WebUri(_windowsBootstrapUrl)),
         );
+        if (!_isActiveWebView(gen, webView)) {
+          await _disposeOrphanedWebView(
+            webView,
+            reason: 'stale_after_bootstrap_load',
+          );
+          return;
+        }
         try {
           await originLoadCompleter.future.timeout(const Duration(seconds: 8));
         } on TimeoutException {
           debugPrint('[CfRefresh] Windows origin bootstrap load timeout');
         }
-        if (!_canHandleGeneration(gen)) return;
+        if (!_isActiveWebView(gen, webView)) {
+          await _disposeOrphanedWebView(
+            webView,
+            reason: 'stale_after_bootstrap_wait',
+          );
+          return;
+        }
         await _writeTurnstileHtml(controller, html);
       } else {
         await controller.loadData(
@@ -349,24 +515,16 @@ class CfClearanceRefreshService {
         );
       }
 
-      if (!_canHandleGeneration(gen)) return;
+      if (!_isActiveWebView(gen, webView)) {
+        await _disposeOrphanedWebView(webView, reason: 'stale_after_load');
+        return;
+      }
       _startTimers(gen);
     } catch (e, stackTrace) {
       debugPrint('[CfRefresh] WebView 启动失败: $e');
       debugPrintStack(label: '[CfRefresh] start stack', stackTrace: stackTrace);
       CfChallengeLogger.log('[CfRefresh] WebView 启动失败: $e');
-      if (identical(_headlessWebView, webView)) {
-        _isRunning = false;
-        _headlessWebView = null;
-        _webViewController = null;
-        try {
-          await webView.dispose();
-        } catch (disposeError) {
-          CfChallengeLogger.log(
-            '[CfRefresh] 启动失败后的 WebView dispose 异常: $disposeError',
-          );
-        }
-      }
+      await _disposeOrphanedWebView(webView, reason: 'start_failed');
       if (gen == _generation && _shouldBeRunning) {
         _recordFailure('start_failed', gen: gen, restart: true);
       }
@@ -387,8 +545,12 @@ class CfClearanceRefreshService {
       handlerName: 'onTurnstileToken',
       callback: (args) {
         if (!_canHandleGeneration(gen)) return null;
-        _lastSignalAt = DateTime.now();
+        final now = DateTime.now();
+        _lastSignalAt = now;
+        _lastTurnstileActivityAt = now;
         _cancelInitialTimer();
+        _consecutiveFailures = 0;
+        _staleReloads = 0;
         final tokenLength = _readInt(args, 'length');
         CfChallengeLogger.log(
           '[CfRefresh] Turnstile token 回调 len=$tokenLength',
@@ -463,9 +625,13 @@ document.close();
 
   Future<void> _reloadTurnstile(String reason, {required int gen}) async {
     if (!_canHandleGeneration(gen)) return;
+    final webView = _headlessWebView;
     final controller = _webViewController;
     final sitekey = _sitekey;
-    if (controller == null || sitekey == null || sitekey.isEmpty) {
+    if (webView == null ||
+        controller == null ||
+        sitekey == null ||
+        sitekey.isEmpty) {
       _scheduleRestart(reason, gen: gen);
       return;
     }
@@ -479,8 +645,17 @@ document.close();
     FrameJankMonitor.logEvent('WEBVIEW', 'CfRefresh reload($reason)');
 
     try {
+      _baselineCaptured = false;
+      final baseline = await _readKnownWebViewBaseline(
+        controller,
+        incumbentCookieValue: _lastCookieValue,
+      );
+      if (!_isActiveWebView(gen, webView)) return;
+      _knownWebViewValues = baseline.knownValues;
+      _baselineCaptured = baseline.captured;
+
       final html = _buildTurnstileHtml(sitekey);
-      if (io.Platform.isWindows) {
+      if (_isWindows) {
         await _writeTurnstileHtml(controller, html);
       } else {
         await controller.loadData(
@@ -490,6 +665,7 @@ document.close();
           encoding: 'utf-8',
         );
       }
+      if (!_isActiveWebView(gen, webView)) return;
       // 重载视为一次活动,把 stale 窗口锚点前移,避免下个 health tick
       // 立即再次触发
       _lastCookieAdvanceAt = DateTime.now();
@@ -500,6 +676,202 @@ document.close();
     }
   }
 
+  void _removeJavaScriptHandlers(InAppWebViewController controller) {
+    controller.removeJavaScriptHandler(handlerName: 'onCfRefreshSignal');
+    controller.removeJavaScriptHandler(handlerName: 'onTurnstileToken');
+    controller.removeJavaScriptHandler(handlerName: 'onTurnstileExpired');
+    controller.removeJavaScriptHandler(handlerName: 'onTurnstileError');
+  }
+
+  /// 回滚未进入 running 态的 [HeadlessInAppWebView]：
+  ///
+  /// 五端 `flutter_inappwebview` 均在 `run()` 内部先 `_init()` 创建 controller 并向
+  /// `BinaryMessenger` 注册 headless 与 controller 两条 `MethodChannel` 处理器，再
+  /// `invokeMethod('run')`。当平台 `run` 抛错时 `_running` 仍为 `false`，插件自身的
+  /// `webView.dispose()` 会直接跳过，此处显式清理 controller 并解绑平台通道处理器，
+  /// 防止旧实例随通道回调永久滞留内存。
+  void _rollbackUnstartedWebView(
+    HeadlessInAppWebView webView, {
+    required String reason,
+  }) {
+    try {
+      final controller = webView.webViewController;
+      if (controller != null) {
+        _removeJavaScriptHandlers(controller);
+        controller.dispose();
+      }
+    } catch (e) {
+      CfChallengeLogger.log(
+        '[CfRefresh] 回滚未启动 WebView controller 异常 ($reason): $e',
+      );
+    }
+
+    final id = webView.id;
+    if (id.isNotEmpty) {
+      try {
+        MethodChannel(
+          'com.pichillilorenzo/flutter_headless_inappwebview_$id',
+        ).setMethodCallHandler(null);
+        MethodChannel(
+          'com.pichillilorenzo/flutter_inappwebview_$id',
+        ).setMethodCallHandler(null);
+      } catch (e) {
+        CfChallengeLogger.log(
+          '[CfRefresh] 解绑未启动 WebView 通道处理器异常 ($reason): $e',
+        );
+      }
+    }
+  }
+
+  /// 对单个 [HeadlessInAppWebView] 执行按引用去重的单飞销毁或未启动回滚。
+  ///
+  /// 若该实例仍在 `run()` 启动中，会先等待其启动收尾，再按最终运行态执行
+  /// `webView.dispose()` 或 `_rollbackUnstartedWebView()`，保证 `await stop()`
+  /// 返回前旧实例已彻底收尾且绝不二次 dispose。
+  Future<void> _disposeSingleWebView(
+    HeadlessInAppWebView webView, {
+    required String reason,
+  }) {
+    final existing = _inFlightWebViewDisposes[webView];
+    if (existing != null) return existing;
+    if (_cleanedUpWebViews[webView] == true) return Future.value();
+
+    final future = () async {
+      final pendingRun = _inFlightWebViewRuns[webView];
+      if (pendingRun != null) {
+        await pendingRun;
+      }
+
+      if (webView.isRunning()) {
+        try {
+          final controller = webView.webViewController;
+          if (controller != null) {
+            _removeJavaScriptHandlers(controller);
+          }
+        } catch (e) {
+          CfChallengeLogger.log('[CfRefresh] 移除 JS handlers 异常 ($reason): $e');
+        }
+        try {
+          await webView.dispose();
+        } catch (e) {
+          // 原生销毁失败时不得标记为已清理，保留到 _uncleanedWebViews 供后续重试并上抛异常。
+          _uncleanedWebViews.add(webView);
+          CfChallengeLogger.log('[CfRefresh] WebView dispose 异常 ($reason): $e');
+          rethrow;
+        }
+      } else {
+        _rollbackUnstartedWebView(webView, reason: reason);
+      }
+      _uncleanedWebViews.remove(webView);
+      _cleanedUpWebViews[webView] = true;
+    }();
+    _inFlightWebViewDisposes[webView] = future;
+    // 在同一个微任务中直接移除登记表并吸收错误，既不向 Zone 泄漏未捕获异常，
+    // 也保留返回给调用方的 future 的原始错误语义。
+    void clearInFlightDispose() {
+      if (identical(_inFlightWebViewDisposes[webView], future)) {
+        _inFlightWebViewDisposes.remove(webView);
+      }
+    }
+
+    unawaited(
+      future.then<void>(
+        (_) => clearInFlightDispose(),
+        onError: (Object _, StackTrace _) => clearInFlightDispose(),
+      ),
+    );
+    return future;
+  }
+
+  /// 等待所有在途销毁与启动收尾 Future 全部 settle；必要时对未确认清理的实例重试销毁。
+  ///
+  /// 绝不中途抛弃仍在途的其余 Future；若任意清理失败或最终仍有未清理实例，
+  /// 向上抛出错误，确保 `stop()` 不伪装成功、启动入口不建第二个实例。
+  Future<void> _waitForAllInFlightCleanup({bool retryUncleaned = false}) async {
+    Object? firstError;
+    StackTrace? firstStackTrace;
+
+    Future<void> settleAll(List<Future<void>> futures) async {
+      await Future.wait(
+        futures.map(
+          (future) => future.then<void>(
+            (_) {},
+            onError: (Object error, StackTrace stackTrace) {
+              if (firstError == null) {
+                firstError = error;
+                firstStackTrace = stackTrace;
+              }
+            },
+          ),
+        ),
+      );
+    }
+
+    while (true) {
+      final pending = <Future<void>>[
+        ?_disposingFuture,
+        ..._inFlightWebViewDisposes.values,
+        ..._inFlightWebViewRuns.values,
+      ];
+      if (pending.isEmpty) break;
+      await settleAll(pending);
+    }
+
+    if (retryUncleaned && firstError == null && _uncleanedWebViews.isNotEmpty) {
+      final snapshot = _uncleanedWebViews.toList(growable: false);
+      for (final webView in snapshot) {
+        try {
+          await _disposeSingleWebView(webView, reason: 'retry_cleanup');
+        } catch (error, stackTrace) {
+          firstError ??= error;
+          firstStackTrace ??= stackTrace;
+        }
+      }
+      while (true) {
+        final pending = <Future<void>>[
+          ?_disposingFuture,
+          ..._inFlightWebViewDisposes.values,
+          ..._inFlightWebViewRuns.values,
+        ];
+        if (pending.isEmpty) break;
+        await settleAll(pending);
+      }
+    }
+
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStackTrace!);
+    }
+    if (_uncleanedWebViews.isNotEmpty) {
+      throw StateError(
+        '存在 ${_uncleanedWebViews.length} 个未确认销毁的 Headless WebView',
+      );
+    }
+  }
+
+  /// 销毁因代际失效、切后台或启动失败而早退的 WebView 实例。
+  ///
+  /// 仅当 `_headlessWebView` 仍指向当前 [webView] 时才清空服务运行态引用，
+  /// 防止旧代际早退误杀已经接管的新代际实例；同时确保该半成品 [webView] 一定被释放。
+  Future<void> _disposeOrphanedWebView(
+    HeadlessInAppWebView webView, {
+    required String reason,
+  }) async {
+    if (identical(_headlessWebView, webView)) {
+      _isRunning = false;
+      _headlessWebView = null;
+      _webViewController = null;
+      _baselineCaptured = false;
+      _cancelRuntimeTimers();
+    }
+    try {
+      await _disposeSingleWebView(webView, reason: reason);
+    } catch (e) {
+      // 失败已保留在 _inFlightWebViewDisposes[webView] 与 _uncleanedWebViews 供
+      // stop() / 下次启动重试处理；此处捕获避免后台启动任务向 Zone 泄漏未捕获异常。
+      CfChallengeLogger.log('[CfRefresh] 孤儿 WebView 销毁失败 ($reason): $e');
+    }
+  }
+
   Future<void> _disposeWebView({required String reason}) {
     if (_isDisposing) {
       CfChallengeLogger.log('[CfRefresh] 忽略重复 dispose 请求: $reason');
@@ -507,9 +879,16 @@ document.close();
     }
     final future = _disposeWebViewImpl(reason);
     _disposingFuture = future;
-    future.whenComplete(() {
+    void clearDisposingFuture() {
       if (identical(_disposingFuture, future)) _disposingFuture = null;
-    });
+    }
+
+    unawaited(
+      future.then<void>(
+        (_) => clearDisposingFuture(),
+        onError: (Object _, StackTrace _) => clearDisposingFuture(),
+      ),
+    );
     return future;
   }
 
@@ -517,6 +896,7 @@ document.close();
     _isDisposing = true;
     _isRunning = false;
     _isSyncingCookies = false;
+    _baselineCaptured = false;
     _cancelRuntimeTimers();
 
     final wv = _headlessWebView;
@@ -530,23 +910,19 @@ document.close();
 
     try {
       if (controller != null) {
-        controller.removeJavaScriptHandler(handlerName: 'onCfRefreshSignal');
-        controller.removeJavaScriptHandler(handlerName: 'onTurnstileToken');
-        controller.removeJavaScriptHandler(handlerName: 'onTurnstileExpired');
-        controller.removeJavaScriptHandler(handlerName: 'onTurnstileError');
+        _removeJavaScriptHandlers(controller);
       }
     } catch (e) {
       CfChallengeLogger.log('[CfRefresh] 移除 JS handlers 异常: $e');
     }
 
-    if (controller != null || wv != null) {
-      await Future.delayed(_disposeGracePeriod);
-    }
-
     try {
-      await wv?.dispose();
-    } catch (e) {
-      CfChallengeLogger.log('[CfRefresh] WebView dispose 异常: $e');
+      if (controller != null || wv != null) {
+        await Future.delayed(_disposeGracePeriod);
+      }
+      if (wv != null) {
+        await _disposeSingleWebView(wv, reason: reason);
+      }
     } finally {
       _isDisposing = false;
     }
@@ -599,7 +975,7 @@ document.close();
       // 平时不做 WebView cookie 同步(那是一趟平台主线程 IPC,主路径
       // 已由 JS 信号事件驱动 + 2min 兜底轮询覆盖);只在逼近 stale 窗口
       // 时同步一次拿最新状态,确认真 stale 才重载。
-      final anchor = _lastCookieAdvanceAt ?? _runningStartedAt;
+      final anchor = _latestActivityAnchor();
       if (anchor == null) return;
       var idle = DateTime.now().difference(anchor);
       if (idle < _staleRefreshWindow) return;
@@ -607,7 +983,7 @@ document.close();
       await _syncAndCheckCookies('health', gen);
       if (!_canHandleGeneration(gen)) return;
 
-      final freshAnchor = _lastCookieAdvanceAt ?? _runningStartedAt;
+      final freshAnchor = _latestActivityAnchor();
       if (freshAnchor == null) return;
       idle = DateTime.now().difference(freshAnchor);
       if (idle >= _staleRefreshWindow) {
@@ -615,7 +991,7 @@ document.close();
             ? 'never'
             : '${DateTime.now().difference(_lastSignalAt!).inSeconds}s';
         CfChallengeLogger.log(
-          '[CfRefresh] 长时间未观察到 cf_clearance 更新，原地重载 Turnstile '
+          '[CfRefresh] 长时间未观察到 Turnstile 活动或 cf_clearance 更新，原地重载 '
           '(idle=${idle.inSeconds}s, lastSignalAgo=$lastSignalAgo)',
         );
         unawaited(_reloadTurnstile('stale_refresh', gen: gen));
@@ -664,6 +1040,59 @@ document.close();
     }
   }
 
+  /// 纯读取指定 [controller] 的 cf_clearance 基线快照，不直接修改共享字段。
+  ///
+  /// 调用方须在 `await` 返回并确认当前代际与实例仍有效后再提交共享状态，
+  /// 防止旧 WebView 的基线读取晚返回覆盖新实例基线。
+  Future<({Set<String> knownValues, bool captured})> _readKnownWebViewBaseline(
+    InAppWebViewController controller, {
+    required String? incumbentCookieValue,
+  }) async {
+    final known = <String>{
+      if (incumbentCookieValue != null && incumbentCookieValue.isNotEmpty)
+        CookieValueCodec.decode(incumbentCookieValue),
+    };
+    try {
+      final existing = await BoundarySyncService.instance
+          .readCookieValuesFromWebView(
+            name: _cookieName,
+            currentUrl: AppConstants.baseUrl,
+            controller: controller,
+          );
+      for (final value in existing) {
+        if (value.isNotEmpty) {
+          known.add(CookieValueCodec.decode(value));
+        }
+      }
+      return (knownValues: known, captured: true);
+    } catch (e) {
+      CfChallengeLogger.log(
+        '[CfRefresh] 记录基线 WebView cf_clearance 失败，本代禁用新票晋升: $e',
+      );
+      return (knownValues: known, captured: false);
+    }
+  }
+
+  /// 从当前 WebView 快照中识别本轮 Turnstile 现场新铸造的唯一 cf_clearance。
+  /// 仅返回不在 [_knownWebViewValues] 中的差集，且仅当差集唯一时才视为可立即晋升。
+  @visibleForTesting
+  static String? pickFreshlyMintedClearance({
+    required Set<String> knownValues,
+    required Set<String> currentWebViewValues,
+  }) {
+    final fresh = <String>[];
+    final seenNormalized = <String>{};
+    for (final raw in currentWebViewValues) {
+      if (raw.isEmpty) continue;
+      final normalized = CookieValueCodec.decode(raw);
+      if (knownValues.contains(normalized)) continue;
+      if (seenNormalized.add(normalized)) {
+        fresh.add(raw);
+      }
+    }
+    return fresh.length == 1 ? fresh.single : null;
+  }
+
   Future<bool> _syncAndCheckCookies(String reason, int gen) async {
     if (!_canHandleGeneration(gen) || _isSyncingCookies) return false;
     final controller = _webViewController;
@@ -671,40 +1100,122 @@ document.close();
 
     _isSyncingCookies = true;
     try {
+      String? freshlyMinted;
+      final canPromoteFreshMint =
+          _baselineCaptured &&
+          (reason == 'turnstile_token' ||
+              (reason == 'poll' && _lastTurnstileActivityAt != null));
+      if (canPromoteFreshMint &&
+          !await CfClearanceAuthority.instance
+              .isIncumbentChallengeProtected()) {
+        if (!_canHandleGeneration(gen)) return false;
+        try {
+          final currentWebViewValues = await BoundarySyncService.instance
+              .readCookieValuesFromWebView(
+                name: _cookieName,
+                currentUrl: AppConstants.baseUrl,
+                controller: controller,
+              );
+          if (!_canHandleGeneration(gen)) return false;
+          freshlyMinted = pickFreshlyMintedClearance(
+            knownValues: _knownWebViewValues,
+            currentWebViewValues: currentWebViewValues,
+          );
+        } catch (e) {
+          if (reason != 'poll') {
+            CfChallengeLogger.log(
+              '[CfRefresh] 读取 Turnstile 新铸 cf_clearance 失败，回退常规同步: $e',
+            );
+          }
+        }
+      }
+
       await BoundarySyncService.instance.syncFromWebView(
         currentUrl: AppConstants.baseUrl,
         controller: controller,
         cookieNames: const {_cookieName},
         trusted: true,
+        acceptValues: freshlyMinted == null
+            ? null
+            : {_cookieName: freshlyMinted},
       );
 
       if (!_canHandleGeneration(gen)) return false;
+      if (freshlyMinted != null) {
+        _knownWebViewValues = {
+          ..._knownWebViewValues,
+          CookieValueCodec.decode(freshlyMinted),
+        };
+      }
       final snapshot = await _readClearanceSnapshot();
-      if (snapshot == null) {
+      var advanced = false;
+      if (snapshot != null) {
+        advanced = _isCookieAdvanced(snapshot);
+        _rememberCookieSnapshot(snapshot, markAdvanced: advanced);
+        if (advanced) {
+          _lastWebViewCookieValue = snapshot.value;
+          _knownWebViewValues = {
+            ..._knownWebViewValues,
+            CookieValueCodec.decode(snapshot.value),
+          };
+        }
+      }
+
+      // jar 在位值健康时 CfClearanceAuthority 会跳过异值覆盖，不能把这误判
+      // 成 Turnstile 停摆：顺带核对 WebView 侧是否已经铸出新值。
+      var webViewAdvanced = false;
+      if (!advanced) {
+        try {
+          final webViewValues = await BoundarySyncService.instance
+              .readCookieValuesFromWebView(
+                name: _cookieName,
+                currentUrl: AppConstants.baseUrl,
+                controller: controller,
+              );
+          if (!_canHandleGeneration(gen)) return false;
+          if (webViewValues.isNotEmpty) {
+            final latestWebView = webViewValues.first;
+            if (_lastWebViewCookieValue == null ||
+                !webViewValues.contains(_lastWebViewCookieValue)) {
+              _lastWebViewCookieValue = latestWebView;
+              _lastCookieAdvanceAt = DateTime.now();
+              webViewAdvanced = true;
+            }
+          }
+        } catch (e) {
+          if (reason != 'poll' && reason != 'health') {
+            CfChallengeLogger.log(
+              '[CfRefresh] 读取 WebView cf_clearance 活跃状态失败: $e',
+            );
+          }
+        }
+      }
+
+      if (snapshot == null && !webViewAdvanced) {
         if (reason != 'poll' && reason != 'health') {
           CfChallengeLogger.log('[CfRefresh] 同步后未找到 cf_clearance: $reason');
         }
         return false;
       }
 
-      final advanced = _isCookieAdvanced(snapshot);
-      _rememberCookieSnapshot(snapshot, markAdvanced: advanced);
-
-      if (advanced) {
+      if (advanced || webViewAdvanced) {
         _cancelInitialTimer();
         _consecutiveFailures = 0;
         _staleReloads = 0;
         CfChallengeLogger.log(
-          '[CfRefresh] cf_clearance 已更新: reason=$reason '
-          'expires=${snapshot.expiresAt?.toIso8601String() ?? '-'}',
+          advanced
+              ? '[CfRefresh] cf_clearance 已更新: reason=$reason '
+                    'expires=${snapshot?.expiresAt?.toIso8601String() ?? '-'}'
+              : '[CfRefresh] WebView 侧 cf_clearance 已更新（jar 在位值保持）: '
+                    'reason=$reason',
         );
       } else if (reason != 'poll' && reason != 'health') {
         CfChallengeLogger.log(
           '[CfRefresh] cf_clearance 未变化: reason=$reason '
-          'expires=${snapshot.expiresAt?.toIso8601String() ?? '-'}',
+          'expires=${snapshot?.expiresAt?.toIso8601String() ?? '-'}',
         );
       }
-      return advanced;
+      return advanced || webViewAdvanced;
     } catch (e) {
       if (reason != 'poll' && reason != 'health') {
         CfChallengeLogger.log('[CfRefresh] cookie 同步失败: reason=$reason $e');
@@ -730,24 +1241,87 @@ document.close();
     );
   }
 
-  bool _isCookieAdvanced(_ClearanceSnapshot snapshot) {
-    final previousValue = _lastCookieValue;
-    final previousExpires = _lastCookieExpiresAt;
+  DateTime? _latestActivityAnchor() {
+    DateTime? latest = _runningStartedAt;
+    for (final candidate in [_lastCookieAdvanceAt, _lastTurnstileActivityAt]) {
+      if (candidate == null) continue;
+      if (latest == null || candidate.isAfter(latest)) {
+        latest = candidate;
+      }
+    }
+    return latest;
+  }
 
-    if (previousValue != null && snapshot.value != previousValue) {
+  /// 是否应视作 Turnstile 活跃推进：从无到有铸出首枚，或值/有效期推进。
+  @visibleForTesting
+  static bool isClearanceSnapshotAdvanced({
+    required String? previousValue,
+    required DateTime? previousExpires,
+    required String currentValue,
+    required DateTime? currentExpires,
+  }) {
+    if (currentValue.isEmpty) return false;
+    if (previousValue == null || currentValue != previousValue) {
       return true;
     }
     if (previousExpires != null &&
-        snapshot.expiresAt != null &&
-        snapshot.expiresAt!.isAfter(
+        currentExpires != null &&
+        currentExpires.isAfter(
           previousExpires.add(const Duration(seconds: 30)),
         )) {
       return true;
     }
-    if (previousExpires == null && snapshot.expiresAt != null) {
+    if (previousExpires == null && currentExpires != null) {
       return true;
     }
     return false;
+  }
+
+  bool _isCookieAdvanced(_ClearanceSnapshot snapshot) =>
+      isClearanceSnapshotAdvanced(
+        previousValue: _lastCookieValue,
+        previousExpires: _lastCookieExpiresAt,
+        currentValue: snapshot.value,
+        currentExpires: snapshot.expiresAt,
+      );
+
+  /// 仅测试用：判断是否处于运行态或期望运行态。
+  @visibleForTesting
+  bool get isRunningForTest => _isRunning;
+
+  @visibleForTesting
+  bool get shouldBeRunningForTest => _shouldBeRunning;
+
+  @visibleForTesting
+  DateTime? get latestActivityAnchorForTest => _latestActivityAnchor();
+
+  @visibleForTesting
+  Set<String> get knownWebViewValuesForTest =>
+      Set.unmodifiable(_knownWebViewValues);
+
+  @visibleForTesting
+  bool get baselineCapturedForTest => _baselineCaptured;
+
+  @visibleForTesting
+  Future<void> resetForTest() async {
+    try {
+      await stop();
+    } finally {
+      _uncleanedWebViews.clear();
+    }
+    debugIsWindowsOverride = null;
+    _sitekey = null;
+    _isForeground = true;
+    _lastCookieValue = null;
+    _lastWebViewCookieValue = null;
+    _knownWebViewValues = const {};
+    _baselineCaptured = false;
+    _lastCookieExpiresAt = null;
+    _runningStartedAt = null;
+    _lastSignalAt = null;
+    _lastTurnstileActivityAt = null;
+    _lastCookieAdvanceAt = null;
+    _staleReloads = 0;
   }
 
   void _rememberCookieSnapshot(
@@ -791,11 +1365,16 @@ document.close();
         !_isRunning &&
         !_isDisposing &&
         _shouldBeRunning &&
-        _isForeground;
+        _isForeground &&
+        _uncleanedWebViews.isEmpty;
   }
 
   bool _canHandleGeneration(int gen) {
     return gen == _generation && _isRunning && !_isDisposing && _isForeground;
+  }
+
+  bool _isActiveWebView(int gen, HeadlessInAppWebView webView) {
+    return _canHandleGeneration(gen) && identical(_headlessWebView, webView);
   }
 
   void _scheduleRestart(String reason, {required int gen}) {
@@ -814,7 +1393,11 @@ document.close();
       CfChallengeLogger.log('[CfRefresh] 执行延迟 restart: $reason');
       if (_isRunning) {
         _generation++;
-        unawaited(_disposeWebView(reason: 'restart:$reason'));
+        unawaited(
+          _disposeWebView(reason: 'restart:$reason').catchError((Object e) {
+            CfChallengeLogger.log('[CfRefresh] 延迟 restart 销毁失败: $e');
+          }),
+        );
       } else {
         _startWebView();
       }
@@ -832,7 +1415,11 @@ document.close();
         return;
       }
       CfChallengeLogger.log('[CfRefresh] 执行延迟 stop: $reason');
-      stop();
+      unawaited(
+        stop().catchError((Object e) {
+          CfChallengeLogger.log('[CfRefresh] 延迟 stop 失败: $e');
+        }),
+      );
     });
   }
 

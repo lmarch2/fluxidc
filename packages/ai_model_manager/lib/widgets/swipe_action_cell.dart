@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:common_ui/common_ui.dart';
 import '../utils/dialog_utils.dart';
@@ -107,10 +108,14 @@ class _SwipeActionCellState extends State<SwipeActionCell>
     with TickerProviderStateMixin {
   double _dragExtent = 0.0;
   bool _isExpanded = false;
+  bool _isDragging = false;
 
   late AnimationController _animController;
   late AnimationController _shakeController;
   Animation<double>? _animation;
+  CurvedAnimation? _activeCurve;
+  VoidCallback? _activeTickListener;
+  AnimationStatusListener? _activeStatusListener;
   _SwipeActionNotifier? _scopeNotifier;
 
   double get _totalActionWidth =>
@@ -142,9 +147,26 @@ class _SwipeActionCellState extends State<SwipeActionCell>
     }
   }
 
+  void _clearActiveAnimation() {
+    final tickListener = _activeTickListener;
+    if (tickListener != null) {
+      _animController.removeListener(tickListener);
+      _activeTickListener = null;
+    }
+    final statusListener = _activeStatusListener;
+    if (statusListener != null) {
+      _animController.removeStatusListener(statusListener);
+      _activeStatusListener = null;
+    }
+    _activeCurve?.dispose();
+    _activeCurve = null;
+    _animation = null;
+  }
+
   @override
   void dispose() {
     _scopeNotifier?.removeListener(_onScopeNotify);
+    _clearActiveAnimation();
     _animController.dispose();
     _shakeController.dispose();
     super.dispose();
@@ -159,8 +181,9 @@ class _SwipeActionCellState extends State<SwipeActionCell>
   // -- 手势 --
 
   void _onDragStart(DragStartDetails details) {
+    _isDragging = true;
     _animController.stop();
-    _animation = null;
+    _clearActiveAnimation();
     _scopeNotifier?.requestCloseOthers(widget.key);
   }
 
@@ -184,6 +207,7 @@ class _SwipeActionCellState extends State<SwipeActionCell>
   }
 
   void _onDragEnd(DragEndDetails details) {
+    _isDragging = false;
     final velocity = details.primaryVelocity ?? 0;
 
     if (_isExpanded && widget.trailingActions.isNotEmpty) {
@@ -203,37 +227,55 @@ class _SwipeActionCellState extends State<SwipeActionCell>
     _isExpanded = false;
   }
 
+  void _onDragCancel() {
+    if (!_isDragging) return;
+    _isDragging = false;
+    _isExpanded = false;
+    _animateTo(0.0);
+  }
+
   void _animateTo(double target, {VoidCallback? onComplete}) {
+    if (!mounted) return;
     final begin = _dragExtent;
     if ((begin - target).abs() < 0.5) {
+      _animController.stop();
+      _clearActiveAnimation();
       setState(() => _dragExtent = target);
       onComplete?.call();
       return;
     }
 
+    _clearActiveAnimation();
     _animController.reset();
-    final anim = Tween<double>(begin: begin, end: target).animate(
-      CurvedAnimation(parent: _animController, curve: Curves.easeOutCubic),
+    final curve = CurvedAnimation(
+      parent: _animController,
+      curve: Curves.easeOutCubic,
     );
+    final anim = Tween<double>(begin: begin, end: target).animate(curve);
+    _activeCurve = curve;
     _animation = anim;
-    anim.addListener(() {
-      if (_animation == anim) {
+
+    void tickListener() {
+      if (_animation == anim && mounted) {
         setState(() => _dragExtent = anim.value);
       }
-    });
-
-    if (onComplete != null) {
-      void statusListener(AnimationStatus status) {
-        if (status == AnimationStatus.completed) {
-          onComplete();
-          _animController.removeStatusListener(statusListener);
-        }
-      }
-
-      _animController.addStatusListener(statusListener);
     }
 
-    _animController.forward();
+    void statusListener(AnimationStatus status) {
+      if (status == AnimationStatus.completed) {
+        _clearActiveAnimation();
+        if (mounted) {
+          onComplete?.call();
+        }
+      }
+    }
+
+    _activeTickListener = tickListener;
+    _activeStatusListener = statusListener;
+    _animController
+      ..addListener(tickListener)
+      ..addStatusListener(statusListener)
+      ..forward();
   }
 
   void _closeActions() {
@@ -246,16 +288,16 @@ class _SwipeActionCellState extends State<SwipeActionCell>
     final actions = widget.trailingActions;
     if (actions.isEmpty) return;
 
-    showAppBottomSheet(
+    showAppBottomSheet<void>(
       context: context,
-      backgroundColor: Colors.transparent,
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
         return AppSheetScaffold(
           showCloseButton: false,
           contentPadding: EdgeInsets.zero,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+          child: ListView(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
             children: [
               ...actions.map((action) {
                 return ListTile(
@@ -292,14 +334,39 @@ class _SwipeActionCellState extends State<SwipeActionCell>
     final revealWidth = _dragExtent.abs();
     final hasReveal = revealWidth > 0.5;
 
-    return GestureDetector(
-      onHorizontalDragStart: _onDragStart,
-      onHorizontalDragUpdate: _onDragUpdate,
-      onHorizontalDragEnd: _onDragEnd,
-      onLongPress: widget.enableLongPressMenu ? _onLongPress : null,
+    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
+
+    return RawGestureDetector(
       behavior: HitTestBehavior.opaque,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(widget.borderRadius),
+      gestures: {
+        DirectionalHorizontalDragGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<
+              DirectionalHorizontalDragGestureRecognizer
+            >(
+              () => DirectionalHorizontalDragGestureRecognizer(debugOwner: this),
+              (instance) {
+                instance
+                  ..gestureSettings = gestureSettings
+                  ..startDirection = hasReveal ? null : AxisDirection.left
+                  ..onStart = _onDragStart
+                  ..onUpdate = _onDragUpdate
+                  ..onEnd = _onDragEnd
+                  ..onCancel = _onDragCancel;
+              },
+            ),
+        if (widget.enableLongPressMenu)
+          LongPressGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                () => LongPressGestureRecognizer(debugOwner: this),
+                (instance) {
+                  instance
+                    ..gestureSettings = gestureSettings
+                    ..onLongPress = _onLongPress;
+                },
+              ),
+      },
+      child: ClipRSuperellipse(
+        borderRadius: context.shapes.borderRadius(widget.borderRadius),
         child: SizedBox(
           child: Stack(
             children: [
@@ -321,7 +388,9 @@ class _SwipeActionCellState extends State<SwipeActionCell>
                     color: theme.cardTheme.color ??
                         theme.colorScheme.surfaceContainerLow,
                     elevation: theme.cardTheme.elevation ?? 1,
-                    borderRadius: BorderRadius.circular(widget.borderRadius),
+                    shape: RoundedSuperellipseBorder(
+                        borderRadius:
+                            context.shapes.borderRadius(widget.borderRadius)),
                     clipBehavior: hasReveal ? Clip.antiAlias : Clip.none,
                     child: widget.child,
                   ),

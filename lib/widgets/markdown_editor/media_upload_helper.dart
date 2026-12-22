@@ -1,17 +1,20 @@
-/// 音视频改名上传公共链路(社区「媒体上传」脚本思路的 App 端实现):
-/// 选文件 → 4MB 前置检查 → `.xz` 改名上传(绕站点扩展名白名单)→
-/// 生成 `<audio>/<video>` HTML 标签文本插 raw(cook 原样保留)。
+/// 音视频改名上传公共链路：检查站点大小限制，使用 `.xz` 名称上传，
+/// 再生成 `<audio>/<video>` HTML 插入正文。
 ///
-/// 播放兼容:标签 `type` 写原文件真实 MIME(网页端浏览器/本 app
-/// AVFoundation 按它选解码器);`src` 用 `/uploads/short-url/<b62>.xz`
-/// 相对路径(Rails 动态路由 302 到真实存储,CDN 域名下会 404)。
+/// 标签声明真实 MIME；HTML 使用站内短链路由，不能使用 upload://。
+/// 附件路径的服务器响应可能影响 Safari，声明 source type 不改变响应头。
 library;
 
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
+
+import '../../services/uploads/upload_progress.dart';
+
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:common_ui/common_ui.dart' show showInteractionDialog;
 import 'package:mime/mime.dart' show lookupMimeType;
 import 'package:path_provider/path_provider.dart';
 import 'package:m3e_ui/m3e_ui.dart';
@@ -21,12 +24,14 @@ import '../../services/discourse/discourse_service.dart';
 import '../../services/media_transcoder/media_compressor.dart';
 import '../../services/media_transcoder/media_transcoder.dart';
 import '../../services/preloaded_data_service.dart';
+import '../../services/uploads/media_upload_limits.dart';
+import '../../l10n/s.dart';
 
 /// 站点允许上传的扩展名 —— 从 preloaded siteSettings 的
 /// `authorized_extensions`(staff 追加 `authorized_extensions_for_staff`)
 /// 动态派生,与网页端 `lib/uploads.js` 的 authorizedExtensions 同口径:
 /// 小写、剥空白与点、按 `|` 拆、滤掉带 `*` 的通配项。
-/// 音视频不走这里 —— 那条走 `.xz` 改名绕白名单,见文件头注释。
+/// 音视频沿用 `.xz` 附件上传，不走这里。
 ///
 /// 返回 null = 不设限(任一名单含 `*`,官方 authorizesAllExtensions
 /// 同款判定;或 siteSettings 未加载 —— 此时让服务端裁决,好过拿一份
@@ -90,8 +95,147 @@ String buildMediaTag({
       '</video>';
 }
 
+/// 准备与上传分离，失败重试只重传处理后的文件，不重新压缩。
+class PreparedMediaUpload {
+  const PreparedMediaUpload({
+    required this.path,
+    required this.name,
+    required this.isAudio,
+    required this.voice,
+    this.ownedTempPaths = const <String>[],
+  });
+  final String path;
+  final String name;
+  final bool isAudio;
+  final bool voice;
+
+  /// 本次准备阶段新生成的派生临时文件路径（不含用户原始文件）。
+  final List<String> ownedTempPaths;
+
+  /// 幂等清理本次准备阶段拥有的临时文件（忽略不存在的文件，绝不删用户原件）。
+  Future<void> releaseOwnedFiles() async {
+    for (final tempPath in ownedTempPaths) {
+      await _deleteOwnedTempFile(tempPath);
+    }
+  }
+
+  Future<UploadResult> execute(
+    CancelToken cancelToken,
+    UploadProgressCallback onProgress,
+  ) => DiscourseService().uploadMediaAsXz(
+    path,
+    cancelToken: cancelToken,
+    onProgress: onProgress,
+  );
+
+  String markdown(UploadResult result) => buildMediaTag(
+    isAudio: isAudio,
+    voice: voice,
+    srcPath: mediaShortUrlToXzPath(result.shortUrl),
+    mime: lookupMimeType(path) ?? (isAudio ? 'audio/mpeg' : 'video/mp4'),
+  );
+}
+
+Future<void> _deleteOwnedTempFile(String tempPath) async {
+  if (tempPath.isEmpty) return;
+  try {
+    final file = File(tempPath);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  } catch (_) {}
+}
+
+typedef MediaCompressHandler =
+    Future<String?> Function(
+      BuildContext context, {
+      required String path,
+      required bool isAudio,
+      required int maxBytes,
+      bool voice,
+    });
+
+Future<PreparedMediaUpload?> prepareMediaUpload(
+  BuildContext context, {
+  required String path,
+  required String name,
+  required bool isAudio,
+  bool voice = false,
+}) => _prepareMediaUploadImpl(
+  context,
+  path: path,
+  name: name,
+  isAudio: isAudio,
+  voice: voice,
+  loadMaxBytes: MediaUploadLimits.load,
+  compressMedia: compressMediaWithDialog,
+);
+
+@visibleForTesting
+Future<PreparedMediaUpload?> prepareMediaUploadForTest(
+  BuildContext context, {
+  required String path,
+  required String name,
+  required bool isAudio,
+  bool voice = false,
+  required Future<int?> Function() loadMaxBytes,
+  required MediaCompressHandler compressMedia,
+}) => _prepareMediaUploadImpl(
+  context,
+  path: path,
+  name: name,
+  isAudio: isAudio,
+  voice: voice,
+  loadMaxBytes: loadMaxBytes,
+  compressMedia: compressMedia,
+);
+
+Future<PreparedMediaUpload?> _prepareMediaUploadImpl(
+  BuildContext context, {
+  required String path,
+  required String name,
+  required bool isAudio,
+  required bool voice,
+  required Future<int?> Function() loadMaxBytes,
+  required MediaCompressHandler compressMedia,
+}) async {
+  final size = await File(path).length();
+  final maxBytes = await loadMaxBytes();
+  if (!context.mounted) return null;
+  var preparedPath = path;
+  var ownedTempPaths = const <String>[];
+  if (maxBytes != null && size >= maxBytes) {
+    final compressed = await compressMedia(
+      context,
+      path: path,
+      isAudio: isAudio,
+      voice: voice,
+      maxBytes: maxBytes,
+    );
+    if (compressed == null) return null;
+    final isOwnedTemp = compressed != path;
+    if (!context.mounted) {
+      if (isOwnedTemp) {
+        await _deleteOwnedTempFile(compressed);
+      }
+      return null;
+    }
+    preparedPath = compressed;
+    if (isOwnedTemp) {
+      ownedTempPaths = <String>[compressed];
+    }
+  }
+  return PreparedMediaUpload(
+    path: preparedPath,
+    name: name,
+    isAudio: isAudio,
+    voice: voice,
+    ownedTempPaths: ownedTempPaths,
+  );
+}
+
 /// 已有本地媒体文件 → 上传 → 标签文本。失败弹 SnackBar 并返回 null
-/// (4MB 超限的提示文案来自 [uploadMediaAsXz] 的异常信息)。
+/// (站点大小超限的提示文案来自 [uploadMediaAsXz] 的异常信息)。
 Future<String?> uploadMediaFileAsTag(
   BuildContext context, {
   required String path,
@@ -99,25 +243,32 @@ Future<String?> uploadMediaFileAsTag(
   required bool isAudio,
   bool voice = false,
 }) async {
+  String? ownedCompressedPath;
   try {
     var uploadPath = path;
     var uploadName = name;
-    // 超 4MB 先压缩(原生转码,进度对话框可取消);压缩产物换用
+    // 超站点上限先压缩(原生转码,进度对话框可取消);压缩产物换用
     // 新文件名算 MIME(m4a/mp4)。取消/失败返回 null(已提示)。
     final size = await File(path).length();
-    if (size >= kMaxMediaBytes) {
+    final maxBytes = await MediaUploadLimits.load();
+    if (maxBytes != null && size >= maxBytes) {
       if (!context.mounted) return null;
       final compressed = await compressMediaWithDialog(
         context,
         path: path,
         isAudio: isAudio,
+        maxBytes: maxBytes,
+        voice: voice,
       );
       if (compressed == null) return null;
+      if (compressed != path) {
+        ownedCompressedPath = compressed;
+      }
       uploadPath = compressed;
       uploadName = compressed.split(Platform.pathSeparator).last;
     }
-    final mime = lookupMimeType(uploadName) ??
-        (isAudio ? 'audio/mpeg' : 'video/mp4');
+    final mime =
+        lookupMimeType(uploadName) ?? (isAudio ? 'audio/mpeg' : 'video/mp4');
     final result = await DiscourseService().uploadMediaAsXz(uploadPath);
     return buildMediaTag(
       isAudio: isAudio,
@@ -136,6 +287,10 @@ Future<String?> uploadMediaFileAsTag(
       AppErrorHandler.handleUnexpected(e, s);
     }
     return null;
+  } finally {
+    if (ownedCompressedPath != null) {
+      await _deleteOwnedTempFile(ownedCompressedPath);
+    }
   }
 }
 
@@ -144,10 +299,9 @@ Future<String?> pickAndUploadMediaTag(
   BuildContext context, {
   required bool isAudio,
 }) async {
-  final picked = await FilePicker.platform.pickFiles(
+  final file = await FilePicker.pickFile(
     type: isAudio ? FileType.audio : FileType.video,
   );
-  final file = picked?.files.single;
   final path = file?.path;
   if (file == null || path == null || !context.mounted) return null;
   return uploadMediaFileAsTag(
@@ -164,38 +318,95 @@ Future<String?> compressMediaWithDialog(
   BuildContext context, {
   required String path,
   required bool isAudio,
+  required int maxBytes,
+  bool voice = false,
+  bool forceCompatible = false,
 }) async {
   final transcoder = MediaTranscoder.forCurrentPlatform();
   if (transcoder == null) {
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(content: Text('当前平台不支持压缩,请压到 4MB 内再上传')),
+      SnackBar(
+        content: Text(
+          '当前平台不支持压缩，请压到 ${(maxBytes / 1048576).toStringAsFixed(1)} MiB 内再上传',
+        ),
+      ),
     );
     return null;
+  }
+  var mode = MediaCompressionMode.compatible;
+  if (!isAudio && !forceCompatible) {
+    final selected = await showInteractionDialog<MediaCompressionMode>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: Text(dialogContext.l10n.mediaPlayer_compressionMode),
+        children: [
+          for (final option in MediaCompressionMode.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, option),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(switch (option) {
+                      MediaCompressionMode.compatible =>
+                        dialogContext.l10n.mediaPlayer_compressionCompatible,
+                      MediaCompressionMode.screen =>
+                        dialogContext.l10n.mediaPlayer_compressionScreen,
+                      MediaCompressionMode.efficient =>
+                        dialogContext.l10n.mediaPlayer_compressionEfficient,
+                    }),
+                    Text(switch (option) {
+                      MediaCompressionMode.compatible =>
+                        dialogContext
+                            .l10n
+                            .mediaPlayer_compressionCompatibleHint,
+                      MediaCompressionMode.screen =>
+                        dialogContext.l10n.mediaPlayer_compressionScreenHint,
+                      MediaCompressionMode.efficient =>
+                        dialogContext.l10n.mediaPlayer_compressionEfficientHint,
+                    }, style: Theme.of(dialogContext).textTheme.bodySmall),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (selected == null || !context.mounted) return null;
+    mode = selected;
   }
   final tempDir = await getTemporaryDirectory();
   if (!context.mounted) return null;
 
+  final cancellation = MediaCompressionCancellation();
   final status = ValueNotifier<String>('准备压缩…');
   final resultFuture = compressMediaToFit(
     transcoder,
     path,
     isAudio: isAudio,
     outputDir: tempDir.path,
+    maxBytes: maxBytes,
+    voice: voice,
+    mode: mode,
+    forceTranscode: forceCompatible,
+    cancellation: cancellation,
     onStatus: (s) => status.value = s,
   );
 
-  final result = await showDialog<CompressResult>(
+  final result = await showInteractionDialog<CompressResult>(
     context: context,
     barrierDismissible: false,
     builder: (dialogCtx) => _CompressProgressDialog(
       transcoder: transcoder,
+      cancellation: cancellation,
       status: status,
       resultFuture: resultFuture,
     ),
   );
-  status.dispose();
-  // 对话框被意外关闭(极端路径)也要等结果收尾
+  // 意外关闭时等待任务结束后再释放状态，避免迟到进度写入已销毁 notifier。
   final r = result ?? await resultFuture;
+  status.dispose();
   if (r.isOk) return r.path;
   if (!r.cancelled && r.error != null && context.mounted) {
     ScaffoldMessenger.maybeOf(context)
@@ -204,14 +415,29 @@ Future<String?> compressMediaWithDialog(
   return null;
 }
 
+@visibleForTesting
+Widget buildCompressProgressDialogForTest({
+  required MediaTranscoder transcoder,
+  required MediaCompressionCancellation cancellation,
+  required ValueNotifier<String> status,
+  required Future<CompressResult> resultFuture,
+}) => _CompressProgressDialog(
+  transcoder: transcoder,
+  cancellation: cancellation,
+  status: status,
+  resultFuture: resultFuture,
+);
+
 class _CompressProgressDialog extends StatefulWidget {
   const _CompressProgressDialog({
     required this.transcoder,
+    required this.cancellation,
     required this.status,
     required this.resultFuture,
   });
 
   final MediaTranscoder transcoder;
+  final MediaCompressionCancellation cancellation;
   final ValueNotifier<String> status;
   final Future<CompressResult> resultFuture;
 
@@ -223,15 +449,23 @@ class _CompressProgressDialog extends StatefulWidget {
 class _CompressProgressDialogState extends State<_CompressProgressDialog> {
   Timer? _timer;
   double _progress = 0;
+  bool _completed = false;
 
   @override
   void initState() {
     super.initState();
     _timer = Timer.periodic(const Duration(milliseconds: 300), (_) async {
-      final p = await widget.transcoder.progress();
-      if (mounted) setState(() => _progress = p);
+      try {
+        final p = await widget.transcoder.progress(
+          taskId: widget.cancellation.taskId,
+        );
+        if (mounted) setState(() => _progress = p);
+      } catch (_) {
+        // 进度查询失败不应中断实际转码任务。
+      }
     });
     widget.resultFuture.then((r) {
+      _completed = true;
       if (mounted) Navigator.of(context).pop(r);
     });
   }
@@ -239,6 +473,14 @@ class _CompressProgressDialogState extends State<_CompressProgressDialog> {
   @override
   void dispose() {
     _timer?.cancel();
+    widget.cancellation.cancel();
+    if (!_completed) {
+      unawaited(
+        widget.transcoder
+            .cancel(taskId: widget.cancellation.taskId)
+            .catchError((_) {}),
+      );
+    }
     super.dispose();
   }
 
@@ -264,7 +506,14 @@ class _CompressProgressDialogState extends State<_CompressProgressDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => widget.transcoder.cancel(),
+          onPressed: () async {
+            widget.cancellation.cancel();
+            try {
+              await widget.transcoder.cancel(
+                taskId: widget.cancellation.taskId,
+              );
+            } catch (_) {}
+          },
           child: const Text('取消'),
         ),
       ],

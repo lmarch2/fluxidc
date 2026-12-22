@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 
 import '../../../l10n/s.dart';
 import '../../../services/network/vpn_auto_toggle_service.dart';
+
 import 'package:common_ui/common_ui.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 
@@ -30,13 +31,15 @@ class VpnAutoToggleCard extends StatelessWidget {
 
         return SegmentedCardGroup(
           children: [
-            SwitchListTile(
+            M3eSwitchListTile(
               title: Text(context.l10n.vpnToggle_title),
               subtitle: Text(context.l10n.vpnToggle_subtitle),
               secondary: Icon(
                 Symbols.swap_horiz_rounded,
                 fill: enabled ? 1 : 0,
-                color: enabled ? theme.colorScheme.primary : null,
+                color: enabled
+                    ? context.emphasis.selected
+                    : theme.colorScheme.onSurfaceVariant,
               ),
               value: enabled,
               onChanged: (value) => service.setEnabled(value),
@@ -49,8 +52,8 @@ class VpnAutoToggleCard extends StatelessWidget {
                 trailing: SwipeDismissiblePopupMenuButton<VpnDetectionMode>(
                   tooltip: context.l10n.vpnToggle_detectionMode,
                   offset: const Offset(0, 36),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(12),
                   ),
                   onSelected: service.setDetectionMode,
                   itemBuilder: (context) => [
@@ -63,7 +66,7 @@ class VpnAutoToggleCard extends StatelessWidget {
                               Icon(
                                 Symbols.check_rounded,
                                 size: 18,
-                                color: theme.colorScheme.primary,
+                                color: context.emphasis.selected,
                               )
                             else
                               const SizedBox(width: 18),
@@ -132,14 +135,14 @@ class VpnAutoToggleCard extends StatelessWidget {
                     Icon(
                       Symbols.info_rounded,
                       size: 16,
-                      color: theme.colorScheme.primary,
+                      color: context.emphasis.accent,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         _buildSuppressedText(dohSuppressed, proxySuppressed),
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.primary,
+                          color: context.emphasis.accent,
                         ),
                       ),
                     ),

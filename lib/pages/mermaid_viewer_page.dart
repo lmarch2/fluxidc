@@ -1,9 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 
+import '../theme/app_colors.dart';
 import '../l10n/s.dart';
+import '../services/webview_settings.dart';
 import 'package:common_ui/common_ui.dart';
 import 'image_viewer_page.dart';
 
@@ -41,7 +43,7 @@ class MermaidViewerPage extends StatefulWidget {
   }) {
     Navigator.push(
       context,
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => MermaidViewerPage(
           svgUrl: svgUrl,
           fallbackImageUrl: fallbackImageUrl,
@@ -63,22 +65,15 @@ class _MermaidViewerPageState extends State<MermaidViewerPage> {
   void _openAsImage() {
     Navigator.pushReplacement(
       context,
-      PageRouteBuilder(
+      InteractionPageRouteBuilder(
         opaque: false,
         barrierColor: Colors.transparent,
         pageBuilder: (_, _, _) => ImageViewerPage(
           imageUrl: widget.fallbackImageUrl,
           enableShare: true,
         ),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-            buildPredictiveBackPageTransitions(
-              context,
-              animation,
-              secondaryAnimation,
-              child,
-              transitionBuilder: (_, animation, _, child) =>
-                  FadeTransition(opacity: animation, child: child),
-            ),
+        transitionsBuilder: (_, animation, _, child) =>
+            FadeTransition(opacity: animation, child: child),
       ),
     );
   }
@@ -86,11 +81,9 @@ class _MermaidViewerPageState extends State<MermaidViewerPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    // 内容底色对齐 mermaid 块容器灰底(282a36/f6f8fa):kroki SVG 背景
+    // 内容底色对齐 mermaid 块容器底色(主题代码块底色):kroki SVG 背景
     // 透明,dark 主题图形浅色线条,必须深底才可读。
-    final canvasColor =
-        isDark ? const Color(0xff282a36) : const Color(0xfff6f8fa);
+    final canvasColor = context.appColors.codeBackground;
 
     return Scaffold(
       appBar: AppBar(
@@ -112,6 +105,8 @@ class _MermaidViewerPageState extends State<MermaidViewerPage> {
                 child: InAppWebView(
                   key: ValueKey('mermaid-svg-$_attempt'),
                   initialUrlRequest: URLRequest(url: WebUri(widget.svgUrl)),
+                  onReceivedServerTrustAuthRequest: (controller, challenge) =>
+                      WebViewSettings.handleServerTrustAuthRequest(challenge),
                   initialSettings: InAppWebViewSettings(
                     // 纯 SVG 静态文档,无需 JS
                     javaScriptEnabled: false,

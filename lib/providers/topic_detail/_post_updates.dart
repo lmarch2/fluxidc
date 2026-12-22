@@ -23,13 +23,44 @@ bool resolveCanBoostAfterRealtimeBoost({
       : currentCanBoost;
 }
 
+class _PendingPostRefreshRetry {
+  const _PendingPostRefreshRetry({
+    required this.preserveCooked,
+    required this.updatedAt,
+  });
+
+  final bool preserveCooked;
+
+  /// 为 null 表示至少有一次合并请求要求无条件刷新（跳过 updatedAt 短路）。
+  final DateTime? updatedAt;
+
+  _PendingPostRefreshRetry merge({
+    required bool preserveCooked,
+    required DateTime? updatedAt,
+  }) {
+    final mergedPreserveCooked = this.preserveCooked && preserveCooked;
+    final DateTime? mergedUpdatedAt;
+    if (this.updatedAt == null || updatedAt == null) {
+      mergedUpdatedAt = null;
+    } else {
+      mergedUpdatedAt = updatedAt.isAfter(this.updatedAt!)
+          ? updatedAt
+          : this.updatedAt;
+    }
+    return _PendingPostRefreshRetry(
+      preserveCooked: mergedPreserveCooked,
+      updatedAt: mergedUpdatedAt,
+    );
+  }
+}
+
 /// 帖子和话题更新相关方法
 extension PostUpdateMethods on TopicDetailNotifier {
   /// 正在请求中的 postId 集合，防止同一 postId 并发请求。
   /// 对齐 Discourse 官方 triggerChangedPost：同一 postId 同时只有一个在途请求，
   /// 如果在途期间又收到新消息，标记需要「尾部重试」一次以获取最新状态。
   static final _pendingRefresh = <int>{};
-  static final _needsRetry = <int>{};
+  static final _needsRetry = <int, _PendingPostRefreshRetry>{};
 
   /// 刷新单个帖子（用于 MessageBus revised/acted 等消息）
   /// 与 Discourse 官方一致，使用 /posts/{id}.json 单帖接口获取完整数据
@@ -51,9 +82,18 @@ extension PostUpdateMethods on TopicDetailNotifier {
       return;
     }
 
-    // 同一 postId 已有在途请求 → 标记尾部重试，不发新请求
+    // 同一 postId 已有在途请求 → 合并尾部重试条件，不发新请求
     if (!_pendingRefresh.add(postId)) {
-      _needsRetry.add(postId);
+      final existing = _needsRetry[postId];
+      _needsRetry[postId] = existing == null
+          ? _PendingPostRefreshRetry(
+              preserveCooked: preserveCooked,
+              updatedAt: updatedAt,
+            )
+          : existing.merge(
+              preserveCooked: preserveCooked,
+              updatedAt: updatedAt,
+            );
       return;
     }
 
@@ -67,9 +107,15 @@ extension PostUpdateMethods on TopicDetailNotifier {
       debugPrint('[TopicDetail] 刷新帖子 $postId 失败: $e');
     } finally {
       _pendingRefresh.remove(postId);
-      // 在途期间有新消息到达 → 自动重试一次获取最新状态
-      if (_needsRetry.remove(postId) && ref.mounted) {
-        refreshPost(postId);
+      // 在途期间有新消息到达 → 带回合并后的 updatedAt / preserveCooked，
+      // 若本次响应已覆盖最新 updatedAt 则自然短路，避免重复拉取。
+      final retry = _needsRetry.remove(postId);
+      if (retry != null && ref.mounted) {
+        refreshPost(
+          postId,
+          preserveCooked: retry.preserveCooked,
+          updatedAt: retry.updatedAt,
+        );
       }
     }
   }
@@ -85,11 +131,6 @@ extension PostUpdateMethods on TopicDetailNotifier {
     final currentPosts = currentDetail.postStream.posts;
     final index = currentPosts.indexWhere((p) => p.id == postId);
     if (index == -1) return;
-
-    // refreshPost 网络响应落地(msgbus acted/revised/deleted 的真正
-    // 高度变化时刻,与发起请求隔了一次网络往返):在这里武装锚定哨兵
-    // 才能覆盖到落地帧;在消息分发处武装会因异步而错帧失效。
-    AnchorGuardSliver.arm();
 
     final oldPost = currentPosts[index];
 
@@ -154,8 +195,79 @@ extension PostUpdateMethods on TopicDetailNotifier {
   }
 
   /// 标记帖子已恢复（用于 MessageBus recovered 消息）
-  void markPostRecovered(int postId) {
-    refreshPost(postId);
+  /// 对齐 Discourse triggerRecoveredPost：已在当前窗口时刷新单帖；
+  /// 不在当前窗口（例如进入话题时处于软删除状态）时拉取并按序插回 stream/posts。
+  Future<void> markPostRecovered(int postId) async {
+    final currentDetail = state.value;
+    if (currentDetail == null) return;
+
+    final currentPosts = currentDetail.postStream.posts;
+    if (currentPosts.any((p) => p.id == postId)) {
+      await refreshPost(postId);
+      return;
+    }
+
+    if (_isFilteredMode) return;
+
+    try {
+      final service = ref.read(discourseServiceProvider);
+      final recoveredPost = await service.getPost(postId);
+      if (!ref.mounted) return;
+
+      final latestDetail = state.value;
+      if (latestDetail == null || latestDetail.id != currentDetail.id) return;
+
+      final latestPosts = latestDetail.postStream.posts;
+      final latestStream = latestDetail.postStream.stream;
+
+      if (latestPosts.any((p) => p.id == recoveredPost.id)) {
+        _applyPostUpdate(recoveredPost.id, recoveredPost);
+        return;
+      }
+
+      // 按 id 升序插回 stream（与 Discourse triggerRecoveredPost 一致）
+      final newStream = [...latestStream];
+      final alreadyInStream = newStream.contains(recoveredPost.id);
+      if (!alreadyInStream) {
+        var insertIndex = 0;
+        while (insertIndex < newStream.length &&
+            newStream[insertIndex] < recoveredPost.id) {
+          insertIndex++;
+        }
+        newStream.insert(insertIndex, recoveredPost.id);
+      }
+
+      var newPosts = latestPosts;
+      final shouldInsertIntoPosts = latestPosts.isEmpty ||
+          (recoveredPost.postNumber >= latestPosts.first.postNumber &&
+              recoveredPost.postNumber <= latestPosts.last.postNumber) ||
+          (!_hasMoreBefore &&
+              recoveredPost.postNumber < latestPosts.first.postNumber) ||
+          (!_hasMoreAfter &&
+              recoveredPost.postNumber > latestPosts.last.postNumber);
+
+      if (shouldInsertIntoPosts) {
+        newPosts = [...latestPosts, recoveredPost]
+          ..sort((a, b) => a.postNumber.compareTo(b.postNumber));
+      }
+
+      _updateBoundaryState(newPosts, newStream);
+
+      state = AsyncValue.data(
+        latestDetail.copyWith(
+          postsCount: alreadyInStream
+              ? latestDetail.postsCount
+              : latestDetail.postsCount + 1,
+          postStream: PostStream(
+            posts: newPosts,
+            stream: newStream,
+            gaps: latestDetail.postStream.gaps,
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('[TopicDetail] 恢复帖子 $postId 失败: $e');
+    }
   }
 
   /// 更新帖子点赞数（用于 MessageBus liked/unliked 消息）
@@ -309,14 +421,25 @@ extension PostUpdateMethods on TopicDetailNotifier {
       newStream.add(post.id);
     }
 
-    if (!_hasMoreAfter || wasAtBottom) {
+    // 对齐 Discourse commitPost：仅当当前已在底部，或打开回复框时在底部且
+    // 尾部未加载的只有自己这条（MessageBus created 抢跑）才直接拼到 posts 末尾；
+    // 若编辑期间别人发了新楼尚未加载进 posts，不跳过它们强行拼接，避免锁死 _hasMoreAfter=false。
+    final onlySelfAfterLoadedTail = currentPosts.isEmpty
+        ? (newStream.length == 1 && newStream.first == post.id)
+        : () {
+            final lastLoadedIndex = newStream.indexOf(currentPosts.last.id);
+            return lastLoadedIndex != -1 &&
+                lastLoadedIndex == newStream.length - 2 &&
+                newStream.last == post.id;
+          }();
+
+    final newPostsCount = alreadyInStream
+        ? currentDetail.postsCount
+        : currentDetail.postsCount + 1;
+
+    if (!_hasMoreAfter || (wasAtBottom && onlySelfAfterLoadedTail)) {
       final newPosts = [...currentPosts, post];
       newPosts.sort((a, b) => a.postNumber.compareTo(b.postNumber));
-
-      // onNewPostCreated 可能已递增过 postsCount，避免双重递增
-      final newPostsCount = alreadyInStream
-          ? currentDetail.postsCount
-          : currentDetail.postsCount + 1;
 
       state = AsyncValue.data(
         currentDetail.copyWith(
@@ -340,7 +463,7 @@ extension PostUpdateMethods on TopicDetailNotifier {
     } else {
       state = AsyncValue.data(
         currentDetail.copyWith(
-          postsCount: currentDetail.postsCount + 1,
+          postsCount: newPostsCount,
           postStream: PostStream(
             posts: currentPosts,
             stream: newStream,
@@ -348,6 +471,7 @@ extension PostUpdateMethods on TopicDetailNotifier {
           ),
         ),
       );
+      _updateBoundaryState(currentPosts, newStream);
       return false;
     }
   }
@@ -487,7 +611,11 @@ extension PostUpdateMethods on TopicDetailNotifier {
           .setTopicNotificationLevel(currentDetail.id, level);
       if (!ref.mounted) return;
 
-      state = AsyncValue.data(currentDetail.copyWith(notificationLevel: level));
+      // 请求在途期间可能有 MessageBus 新回复落地，必须基于最新 detail 更新
+      final latestDetail = state.value;
+      if (latestDetail == null || latestDetail.id != currentDetail.id) return;
+
+      state = AsyncValue.data(latestDetail.copyWith(notificationLevel: level));
     } catch (e) {
       debugPrint('[TopicDetail] 更新订阅级别失败: $e');
       rethrow;
@@ -514,25 +642,49 @@ extension PostUpdateMethods on TopicDetailNotifier {
     );
   }
 
-  /// 添加话题书签
+  /// 添加话题书签（乐观高亮，接口失败自动回滚）
   Future<int> addTopicBookmark() async {
     final currentDetail = state.value;
-    if (currentDetail == null)
+    if (currentDetail == null) {
       throw Exception(S.current.error_topicDetailEmpty);
+    }
 
-    final service = ref.read(discourseServiceProvider);
-    final newBookmarkId = await service.bookmarkTopic(currentDetail.id);
-    if (!ref.mounted) throw Exception(S.current.error_providerDisposed);
+    final previousBookmarked = currentDetail.bookmarked;
+    final previousBookmarkId = currentDetail.bookmarkId;
+    final previousBookmarkName = currentDetail.bookmarkName;
+    final previousBookmarkReminderAt = currentDetail.bookmarkReminderAt;
 
-    // 写穿透:静默拉书签列表第一页,新书签立刻进本地缓存
-    unawaited(
-      ref.read(bookmarkSyncControllerProvider.notifier).pullFirstPage(),
-    );
+    // 乐观更新：点击瞬间点亮书签图标，消除等待网络往返的迟滞感
+    state = AsyncValue.data(currentDetail.copyWith(bookmarked: true));
 
-    state = AsyncValue.data(
-      currentDetail.copyWith(bookmarked: true, bookmarkId: newBookmarkId),
-    );
-    return newBookmarkId;
+    try {
+      final service = ref.read(discourseServiceProvider);
+      final newBookmarkId = await service.bookmarkTopic(currentDetail.id);
+      if (!ref.mounted) throw Exception(S.current.error_providerDisposed);
+
+      // 写穿透:静默拉书签列表第一页,新书签立刻进本地缓存
+      unawaited(
+        ref.read(bookmarkSyncControllerProvider.notifier).pullFirstPage(),
+      );
+
+      state = AsyncValue.data(
+        (state.value ?? currentDetail).copyWith(
+          bookmarked: true,
+          bookmarkId: newBookmarkId,
+        ),
+      );
+      return newBookmarkId;
+    } catch (_) {
+      if (ref.mounted) {
+        restoreTopicBookmarkLocally(
+          bookmarked: previousBookmarked,
+          bookmarkId: previousBookmarkId,
+          bookmarkName: previousBookmarkName,
+          bookmarkReminderAt: previousBookmarkReminderAt,
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<void> _purgeBookmarkCache(int bookmarkId) {
@@ -542,7 +694,7 @@ extension PostUpdateMethods on TopicDetailNotifier {
         .purgeLocal(bookmarkId);
   }
 
-  /// 删除话题书签
+  /// 删除话题书签（乐观熄灭，接口失败自动回滚）
   Future<void> removeTopicBookmark() async {
     final currentDetail = state.value;
     if (currentDetail == null) return;
@@ -550,11 +702,35 @@ extension PostUpdateMethods on TopicDetailNotifier {
     final bookmarkId = currentDetail.bookmarkId;
     if (bookmarkId == null) return;
 
-    final service = ref.read(discourseServiceProvider);
-    await service.deleteBookmark(bookmarkId);
-    if (!ref.mounted) return;
-    // 写穿透:书签列表 Hive 缓存同步删除
-    unawaited(_purgeBookmarkCache(bookmarkId));
+    final previousBookmarked = currentDetail.bookmarked;
+    final previousBookmarkName = currentDetail.bookmarkName;
+    final previousBookmarkReminderAt = currentDetail.bookmarkReminderAt;
+
+    clearTopicBookmarkLocally();
+
+    try {
+      final service = ref.read(discourseServiceProvider);
+      await service.deleteBookmark(bookmarkId);
+      if (!ref.mounted) return;
+      // 写穿透:书签列表 Hive 缓存同步删除
+      unawaited(_purgeBookmarkCache(bookmarkId));
+    } catch (_) {
+      if (ref.mounted) {
+        restoreTopicBookmarkLocally(
+          bookmarked: previousBookmarked,
+          bookmarkId: bookmarkId,
+          bookmarkName: previousBookmarkName,
+          bookmarkReminderAt: previousBookmarkReminderAt,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  /// 本地立即清除话题级书签状态（无需再发起二次拉取详情请求）
+  void clearTopicBookmarkLocally() {
+    final currentDetail = state.value;
+    if (currentDetail == null) return;
 
     state = AsyncValue.data(
       currentDetail.copyWith(
@@ -562,6 +738,107 @@ extension PostUpdateMethods on TopicDetailNotifier {
         clearBookmarkId: true,
         clearBookmarkName: true,
         clearBookmarkReminderAt: true,
+      ),
+    );
+  }
+
+  /// 恢复话题级书签状态（乐观增删失败时回滚）
+  void restoreTopicBookmarkLocally({
+    required bool bookmarked,
+    int? bookmarkId,
+    String? bookmarkName,
+    DateTime? bookmarkReminderAt,
+  }) {
+    final currentDetail = state.value;
+    if (currentDetail == null) return;
+
+    state = AsyncValue.data(
+      currentDetail.copyWith(
+        bookmarked: bookmarked,
+        bookmarkId: bookmarkId,
+        clearBookmarkId: bookmarkId == null,
+        bookmarkName: bookmarkName,
+        clearBookmarkName: bookmarkName == null,
+        bookmarkReminderAt: bookmarkReminderAt,
+        clearBookmarkReminderAt: bookmarkReminderAt == null,
+      ),
+    );
+  }
+
+  /// 本地立即清除指定帖子的书签状态；若当前无话题级书签且不再有其他已书签帖子，
+  /// 一并清除话题顶层 bookmarked 标记，让底栏图标同步熄灭。
+  void clearPostBookmarkLocally(int postId) {
+    final currentDetail = state.value;
+    if (currentDetail == null) return;
+
+    final currentPosts = currentDetail.postStream.posts;
+    final index = currentPosts.indexWhere((p) => p.id == postId);
+    final newPosts = index == -1
+        ? currentPosts
+        : [
+            ...currentPosts.sublist(0, index),
+            currentPosts[index].copyWith(
+              bookmarked: false,
+              clearBookmarkId: true,
+              clearBookmarkName: true,
+              clearBookmarkReminderAt: true,
+            ),
+            ...currentPosts.sublist(index + 1),
+          ];
+
+    final hasOtherBookmarkedPost = newPosts.any((p) => p.bookmarked);
+    final nextTopicBookmarked =
+        currentDetail.bookmarkId != null || hasOtherBookmarkedPost;
+
+    state = AsyncValue.data(
+      currentDetail.copyWith(
+        bookmarked: nextTopicBookmarked,
+        postStream: index == -1
+            ? currentDetail.postStream
+            : PostStream(
+                posts: newPosts,
+                stream: currentDetail.postStream.stream,
+                gaps: currentDetail.postStream.gaps,
+              ),
+      ),
+    );
+  }
+
+  /// 恢复单条帖子的书签状态（乐观删除失败时回滚）
+  void restorePostBookmarkLocally(
+    Post? previousPost, {
+    required bool previousTopicBookmarked,
+  }) {
+    final currentDetail = state.value;
+    if (currentDetail == null) return;
+
+    PostStream nextStream = currentDetail.postStream;
+    if (previousPost != null) {
+      final currentPosts = currentDetail.postStream.posts;
+      final index = currentPosts.indexWhere((p) => p.id == previousPost.id);
+      if (index != -1) {
+        final newPosts = [...currentPosts];
+        newPosts[index] = currentPosts[index].copyWith(
+          bookmarked: previousPost.bookmarked,
+          bookmarkId: previousPost.bookmarkId,
+          clearBookmarkId: previousPost.bookmarkId == null,
+          bookmarkName: previousPost.bookmarkName,
+          clearBookmarkName: previousPost.bookmarkName == null,
+          bookmarkReminderAt: previousPost.bookmarkReminderAt,
+          clearBookmarkReminderAt: previousPost.bookmarkReminderAt == null,
+        );
+        nextStream = PostStream(
+          posts: newPosts,
+          stream: currentDetail.postStream.stream,
+          gaps: currentDetail.postStream.gaps,
+        );
+      }
+    }
+
+    state = AsyncValue.data(
+      currentDetail.copyWith(
+        bookmarked: previousTopicBookmarked,
+        postStream: nextStream,
       ),
     );
   }
@@ -672,11 +949,22 @@ extension PostUpdateMethods on TopicDetailNotifier {
       if (!ref.mounted) return;
       // 只更新元数据，保留当前帖子列表
       state = AsyncValue.data(
-        currentDetail.copyWith(
+        (state.value ?? currentDetail).copyWith(
           title: newDetail.title,
           slug: newDetail.slug,
           closed: newDetail.closed,
           archived: newDetail.archived,
+          slowModeSeconds: newDetail.slowModeSeconds,
+          topicTimer: newDetail.topicTimer,
+          clearTopicTimer: newDetail.topicTimer == null,
+          visible: newDetail.visible,
+          visibilityReasonId: newDetail.visibilityReasonId,
+          isWarning: newDetail.isWarning,
+          queuedPostsCount: newDetail.queuedPostsCount,
+          wordCount: newDetail.wordCount,
+          participantCount: newDetail.participantCount,
+          participants: newDetail.participants,
+          links: newDetail.links,
           tags: newDetail.tags,
           categoryId: newDetail.categoryId,
           notificationLevel: newDetail.notificationLevel,

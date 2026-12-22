@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:common_ui/common_ui.dart';
+
 import '../../providers/topic_list/filter_provider.dart';
 import '../../providers/topic_list/sort_provider.dart';
 import '../../providers/topic_list/tab_state_provider.dart';
@@ -69,6 +70,10 @@ class TopicFilterMenuButton extends ConsumerStatefulWidget {
     this.titlePrefix,
   });
 
+  /// 仅供测试：观测 TopicFilterMenuButton build 次数。
+  @visibleForTesting
+  static VoidCallback? debugOnBuild;
+
   @override
   ConsumerState<TopicFilterMenuButton> createState() =>
       _TopicFilterMenuButtonState();
@@ -85,33 +90,35 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
 
   @override
   Widget build(BuildContext context) {
+    assert(() {
+      TopicFilterMenuButton.debugOnBuild?.call();
+      return true;
+    }());
     final colorScheme = Theme.of(context).colorScheme;
 
-    // 读取追踪状态计数（与原 FilterDropdown 同源）
-    final trackingNotifier = ref.watch(topicTrackingStateProvider.notifier);
-    final categoryId = ref.watch(currentTabCategoryIdProvider);
-    // watch state 本身以触发 rebuild
-    ref.watch(topicTrackingStateProvider);
-    final newCount = widget.isLoggedIn
-        ? trackingNotifier.countNew(categoryId: categoryId)
+    // 精准 .select 仅订阅当前按钮真实展示所需的计数；未登录或不展示计数的筛选模式不订阅。
+    final needsButtonCount =
+        widget.isLoggedIn &&
+        (widget.currentFilter == TopicListFilter.newTopics ||
+            widget.currentFilter == TopicListFilter.unread);
+    final categoryId = needsButtonCount
+        ? ref.watch(currentTabCategoryIdProvider)
+        : null;
+    final buttonCount = needsButtonCount
+        ? ref.watch(
+            topicTrackingCountsProvider(categoryId).select(
+              (counts) => _countForFilter(
+                widget.currentFilter,
+                counts.newCount,
+                counts.unreadCount,
+              ),
+            ),
+          )
         : 0;
-    final unreadCount = widget.isLoggedIn
-        ? trackingNotifier.countUnread(categoryId: categoryId)
-        : 0;
-
-    String optionLabel(TopicListFilter filter, String baseLabel) {
-      final count = _countForFilter(filter, newCount, unreadCount);
-      return count > 0 ? '$baseLabel ($count)' : baseLabel;
-    }
 
     String buttonLabel() {
       final base = filterLabel(widget.currentFilter);
-      final count = _countForFilter(
-        widget.currentFilter,
-        newCount,
-        unreadCount,
-      );
-      return count > 0 ? '$base ($count)' : base;
+      return buttonCount > 0 ? '$base ($buttonCount)' : base;
     }
 
     final orderActive = widget.currentOrder != TopicSortOrder.defaultOrder;
@@ -140,9 +147,27 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
         }
       },
       offset: const Offset(0, 36),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(12),
+      ),
       tooltip: S.current.topic_filterTooltip(filterLabel(widget.currentFilter)),
       itemBuilder: (context) {
+        final menuCategoryId = widget.isLoggedIn
+            ? ref.read(currentTabCategoryIdProvider)
+            : null;
+        final menuCounts = widget.isLoggedIn
+            ? ref.read(topicTrackingCountsProvider(menuCategoryId))
+            : (newCount: 0, unreadCount: 0);
+
+        String optionLabel(TopicListFilter filter, String baseLabel) {
+          final count = _countForFilter(
+            filter,
+            menuCounts.newCount,
+            menuCounts.unreadCount,
+          );
+          return count > 0 ? '$baseLabel ($count)' : baseLabel;
+        }
+
         final items = <PopupMenuEntry<Object>>[];
 
         // —— 筛选模式 ——
@@ -163,7 +188,7 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
                     Icon(
                       Symbols.check_rounded,
                       size: 16,
-                      color: colorScheme.primary,
+                      color: context.emphasis.selected,
                     )
                   else
                     const SizedBox(width: 16),
@@ -189,7 +214,7 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
                       Icon(
                         Symbols.check_rounded,
                         size: 16,
-                        color: colorScheme.primary,
+                        color: context.emphasis.selected,
                       )
                     else
                       const SizedBox(width: 16),
@@ -211,7 +236,7 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
           ExpandablePopupMenuEntry<Object>(
             icon: Symbols.sort_rounded,
             label: S.current.topic_sortTooltip(widget.currentOrder.label),
-            iconColor: orderActive ? colorScheme.primary : null,
+            iconColor: orderActive ? context.emphasis.selected : null,
             labelColor: orderActive ? colorScheme.primary : null,
             children: [
               for (final order in TopicSortOrder.values)
@@ -319,13 +344,13 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
                     curve: Curves.easeOut,
                     width: 20,
                     height: 20,
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: _menuOpen
                           ? colorScheme.secondaryContainer
                           : colorScheme.surfaceContainerHighest.withValues(
                               alpha: 0.6,
                             ),
-                      shape: BoxShape.circle,
+                      shape: context.shapes.circle(),
                     ),
                     child: AnimatedRotation(
                       turns: _menuOpen ? 0.5 : 0,
@@ -346,11 +371,13 @@ class _TopicFilterMenuButtonState extends ConsumerState<TopicFilterMenuButton> {
             )
           : Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
+              decoration: ShapeDecoration(
                 color: colorScheme.surfaceContainerHighest.withValues(
                   alpha: 0.5,
                 ),
-                borderRadius: BorderRadius.circular(8),
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(8),
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,

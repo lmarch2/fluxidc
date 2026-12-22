@@ -4,8 +4,8 @@ import 'package:flutter/widgets.dart';
 import 'package:native_animated_image/native_animated_image.dart'
     show NativeAnimatedImageProvider;
 
-import '../../services/blob_image_cache.dart';
 import '../../services/discourse_cache_manager.dart';
+import '../../services/image_decode_spec_memo.dart';
 import '../../services/sticker_thumbnail_provider.dart';
 
 /// 统一的缓存网络图片组件
@@ -13,7 +13,7 @@ import '../../services/sticker_thumbnail_provider.dart';
 /// 自动按 URL 后缀 + 是否有 target size 选 backend:
 ///
 /// **有 [memCacheWidth] / [memCacheHeight] 的 sticker 场景**(grid thumbnail):
-/// - `.avif` / `.gif` / `.webp` / `.apng` → [StickerThumbnailProvider]
+/// - `.avif` / `.gif` / `.webp` / `.apng`(贴纸 bucket 为任意格式)→ [StickerThumbnailProvider]
 ///   首次解码 → 缩放 → PNG cache → 后续直接 Flutter 内置 PNG codec
 ///   (毫秒级,完全跳过 AV1 / GIF disposal 等慢路径)
 ///
@@ -37,6 +37,9 @@ class CachedImage extends StatelessWidget {
   /// emoji 传 emoji)。
   final String bucket;
 
+  /// 用户正在操作的前景市场可越过后台预取队列。
+  final DownloadPriority priority;
+
   /// 限制图片在内存中的解码尺寸。
   ///
   /// 对静态图：通过 [ResizeImage] 让 codec 按目标尺寸解码。
@@ -53,6 +56,10 @@ class CachedImage extends StatelessWidget {
   /// 贴内图片(`discourse_image`)等需要完整动画的场景必须留 false —
   /// 否则 GIF / 动画 WebP 只显示第一帧,动画丢失。
   final bool thumbnailMode;
+
+  /// 缩略图优先使用的展示地址(表情市场条目的 `displayUrl`),仅
+  /// [thumbnailMode] 下生效;缓存仍以 [url] 为键。
+  final String? thumbnailDisplayUrl;
 
   /// 图片加载中显示的占位组件
   final WidgetBuilder? placeholder;
@@ -73,9 +80,11 @@ class CachedImage extends StatelessWidget {
     this.height,
     this.fit,
     this.bucket = BlobImageCache.contentBucket,
+    this.priority = DownloadPriority.normal,
     this.memCacheWidth,
     this.memCacheHeight,
     this.thumbnailMode = false,
+    this.thumbnailDisplayUrl,
     this.placeholder,
     this.errorBuilder,
     this.fadeInDuration = const Duration(milliseconds: 300),
@@ -85,10 +94,14 @@ class CachedImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hasTargetSize = memCacheWidth != null || memCacheHeight != null;
-    final targetSize =
-        hasTargetSize ? (memCacheWidth ?? memCacheHeight)! : null;
+    final targetSize = hasTargetSize
+        ? (memCacheWidth ?? memCacheHeight)!
+        : null;
 
-    final provider = _resolveProvider(hasTargetSize, targetSize);
+    final provider = ImageDecodeSpecMemo.remember(
+      url,
+      _resolveProvider(hasTargetSize, targetSize),
+    );
 
     return Image(
       image: provider,
@@ -115,14 +128,17 @@ class CachedImage extends StatelessWidget {
   }
 
   ImageProvider _resolveProvider(bool hasTargetSize, int? targetSize) {
-    // sticker thumbnail 场景:任意动态格式都走统一的 thumbnail PNG cache
+    // sticker thumbnail 场景:动态格式(以及贴纸 bucket 的任何格式)都走
+    // 统一的 thumbnail PNG cache
     if (thumbnailMode &&
         hasTargetSize &&
-        StickerThumbnailProvider.supports(url)) {
+        StickerThumbnailProvider.handles(url, bucket)) {
       return StickerThumbnailProvider(
         url,
         targetSize: targetSize!,
+        displayUrl: thumbnailDisplayUrl,
         bucket: bucket,
+        priority: priority,
       );
     }
 
@@ -144,13 +160,17 @@ class CachedImage extends StatelessWidget {
         lower.endsWith('.webp') ||
         lower.endsWith('.apng')) {
       return NativeAnimatedImageProvider.fromBytesProvider(
-        loader: () => BlobImageCache.fetch(bucket, url),
+        loader: () => BlobImageCache.fetch(bucket, url, priority: priority),
         tag: url,
       );
     }
 
     // 静态格式:blob 直寻址 + ResizeImage(节省内存)
-    ImageProvider provider = BlobImageProvider(url, bucket: bucket);
+    ImageProvider provider = BlobImageProvider(
+      url,
+      bucket: bucket,
+      priority: priority,
+    );
     if (hasTargetSize) {
       provider = ResizeImage(
         provider,

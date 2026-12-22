@@ -20,8 +20,8 @@ void main() {
       expect(FluxRequestKeys.skipNetworkLog, 'skipNetworkLog');
       expect(FluxRequestKeys.skipSessionStateSync, 'skipSessionStateSync');
       expect(FluxRequestKeys.skipWebViewAdapter, 'skipWebViewAdapter');
-      expect(FluxRequestKeys.skipRhttpAdapter, 'skipRhttpAdapter');
       expect(FluxRequestKeys.skipScheduler, 'skipScheduler');
+      expect(FluxRequestKeys.allowCoalescing, 'allowCoalescing');
       expect(FluxRequestKeys.allowRedirectSetCookie, 'allowRedirectSetCookie');
       expect(FluxRequestKeys.skipCfChallenge, 'skipCfChallenge');
       expect(FluxRequestKeys.skipCfBlock, 'skipCfBlock');
@@ -53,8 +53,8 @@ void main() {
       expect(spec.skipNetworkLog, isFalse);
       expect(spec.skipSessionStateSync, isFalse);
       expect(spec.skipWebViewAdapter, isFalse);
-      expect(spec.skipRhttpAdapter, isFalse);
       expect(spec.skipScheduler, isFalse);
+      expect(spec.allowCoalescing, isFalse);
       expect(spec.allowRedirectSetCookie, isFalse);
       expect(spec.skipCfChallenge, isFalse);
       expect(spec.skipCfBlock, isFalse);

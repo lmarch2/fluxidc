@@ -1,15 +1,20 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../../l10n/s.dart';
 import '../../../pages/webview_page.dart';
 import '../../../utils/dialog_utils.dart';
 import '../../../services/toast_service.dart';
 import '../providers/ldc_reward_provider.dart';
+import '../../../theme/app_colors.dart';
 
 /// LDC 打赏凭证配置卡片（元宇宙页面用）
 class LdcRewardConfigTile extends ConsumerWidget {
-  const LdcRewardConfigTile({super.key});
+  const LdcRewardConfigTile({super.key, this.embedded = false});
+
+  final bool embedded;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -18,19 +23,42 @@ class LdcRewardConfigTile extends ConsumerWidget {
 
     final isConfigured = credentialsAsync.value != null;
 
+    if (embedded) {
+      return ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+        leading: Icon(
+          Symbols.volunteer_activism_rounded,
+          color: context.emphasis.accent,
+        ),
+        title: Text(context.l10n.reward_title),
+        subtitle: Text(
+          isConfigured
+              ? context.l10n.reward_configured
+              : context.l10n.reward_notConfigured,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        trailing: const Icon(Symbols.chevron_right_rounded, size: 20),
+        onTap: () => _showConfigDialog(context, ref, isConfigured),
+      );
+    }
+
     return Card(
       elevation: 0,
       color: theme.colorScheme.surfaceContainerHigh,
       margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(24),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(24),
         side: BorderSide(
           color: theme.colorScheme.outlineVariant.withValues(alpha: 0.2),
         ),
       ),
       child: InkWell(
         onTap: () => _showConfigDialog(context, ref, isConfigured),
-        borderRadius: BorderRadius.circular(24),
+        customBorder: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(24),
+        ),
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Row(
@@ -38,9 +66,11 @@ class LdcRewardConfigTile extends ConsumerWidget {
               Container(
                 width: 64,
                 height: 64,
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: theme.colorScheme.secondaryContainer,
-                  borderRadius: BorderRadius.circular(16),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(16),
+                  ),
                 ),
                 child: Icon(
                   Symbols.volunteer_activism_rounded,
@@ -77,7 +107,7 @@ class LdcRewardConfigTile extends ConsumerWidget {
                     ? Symbols.check_circle_rounded
                     : Symbols.settings_rounded,
                 color: isConfigured
-                    ? Colors.green
+                    ? context.appColors.green
                     : theme.colorScheme.onSurfaceVariant,
               ),
             ],
@@ -130,7 +160,6 @@ class LdcRewardConfigTile extends ConsumerWidget {
                 controller: clientIdController,
                 decoration: const InputDecoration(
                   labelText: 'Client ID',
-                  border: OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
@@ -140,7 +169,6 @@ class LdcRewardConfigTile extends ConsumerWidget {
                 obscureText: true,
                 decoration: const InputDecoration(
                   labelText: 'Client Secret',
-                  border: OutlineInputBorder(),
                   isDense: true,
                 ),
               ),

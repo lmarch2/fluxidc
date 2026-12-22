@@ -7,7 +7,9 @@ import 'package:flutter/foundation.dart';
 import '../constants.dart';
 import '../utils/client_id_generator.dart';
 import '../utils/scroll_busy_signal.dart';
+import 'message_bus_latency_probe.dart';
 import 'network/discourse_dio.dart';
+import 'network/flux_request_spec.dart';
 import 'preloaded_data_service.dart';
 
 /// compute 入口:isolate 内解析大 chunk(结果经 Isolate.exit 转移,
@@ -20,11 +22,15 @@ class MessageBusMessage {
   final int messageId;
   final dynamic data;
 
+  /// 客户端收到的时刻（协议层解析时打点，早于滚动期延迟投递）
+  final DateTime receivedAt;
+
   MessageBusMessage({
     required this.channel,
     required this.messageId,
     required this.data,
-  });
+    DateTime? receivedAt,
+  }) : receivedAt = receivedAt ?? DateTime.now();
 
   factory MessageBusMessage.fromJson(Map<String, dynamic> json) {
     return MessageBusMessage(
@@ -37,6 +43,10 @@ class MessageBusMessage {
 
 /// MessageBus 频道订阅
 typedef MessageBusCallback = void Function(MessageBusMessage message);
+
+/// 创建 MessageBus 轮询用 [Dio] 的工厂签名（测试可覆写）
+typedef MessageBusDioFactory =
+    Dio Function({String? baseUrl, String? sharedSessionKey});
 
 class _ChannelSubscription {
   final String channel;
@@ -64,6 +74,8 @@ class MessageBusService {
   factory MessageBusService() => _instance;
 
   Dio _dio;
+  bool _ownsDio;
+  final MessageBusDioFactory _dioFactory;
 
   final Map<String, _ChannelSubscription> _subscriptions = {};
   final String _clientId;
@@ -72,6 +84,8 @@ class MessageBusService {
   bool _shouldStop = false;
   int _pollGeneration = 0; // 每次启动轮询递增,旧循环通过比对自动退出
   bool _backgroundMode = false;
+  bool _disposed = false;
+  final Set<Object> _pollingPauses = {};
   CancelToken? _currentCancelToken;
   int _failureCount = 0;
   int _totalPollCalls = 0; // 对齐官方 totalAjaxCalls,用于 __seq
@@ -92,6 +106,9 @@ class MessageBusService {
   String? _baseUrl;
   String? _sharedSessionKey;
 
+  // /latest 投递时效诊断(聚合后落日志,见 MessageBusLatencyProbe)
+  final _latencyProbe = MessageBusLatencyProbe();
+
   // 消息流(用于全局监听)
   final _messageController = StreamController<MessageBusMessage>.broadcast();
   Stream<MessageBusMessage> get messageStream => _messageController.stream;
@@ -100,7 +117,17 @@ class MessageBusService {
 
   MessageBusService._internal()
       : _clientId = ClientIdGenerator.generate(),
-        _dio = _createPollingDio();
+        _dioFactory = _createPollingDio,
+        _dio = _createPollingDio(),
+        _ownsDio = true;
+
+  @visibleForTesting
+  MessageBusService.withDio(
+    this._dio, {
+    this._ownsDio = false,
+    MessageBusDioFactory? dioFactory,
+  }) : _clientId = ClientIdGenerator.generate(),
+       _dioFactory = dioFactory ?? _createPollingDio;
 
   /// 当前前台/后台轮询间隔(从 PreloadedDataService 读取站点设置)
   Duration get _callbackInterval {
@@ -137,16 +164,30 @@ class MessageBusService {
 
   /// 配置 MessageBus 独立域名(登录后从预加载数据获取)
   void configure({String? baseUrl, String? sharedSessionKey}) {
+    if (_disposed) return;
     final changed = _baseUrl != baseUrl || _sharedSessionKey != sharedSessionKey;
     _baseUrl = baseUrl;
     _sharedSessionKey = sharedSessionKey;
 
     if (changed && baseUrl != null) {
-      _dio = _createPollingDio(baseUrl: baseUrl, sharedSessionKey: sharedSessionKey);
+      _replaceDio(
+        _dioFactory(baseUrl: baseUrl, sharedSessionKey: sharedSessionKey),
+      );
       debugPrint('[MessageBus] 配置独立域名: $baseUrl');
     } else if (changed && baseUrl == null) {
-      _dio = _createPollingDio(sharedSessionKey: sharedSessionKey);
+      _replaceDio(_dioFactory(sharedSessionKey: sharedSessionKey));
       debugPrint('[MessageBus] 恢复主站轮询');
+    }
+  }
+
+  /// 切换为新的自建轮询 [Dio]，并在旧实例归本服务所有时关闭它以释放适配器与监听。
+  void _replaceDio(Dio nextDio) {
+    final previousDio = _dio;
+    final ownedPrevious = _ownsDio;
+    _dio = nextDio;
+    _ownsDio = true;
+    if (ownedPrevious) {
+      previousDio.close(force: false);
     }
   }
 
@@ -227,6 +268,17 @@ class MessageBusService {
     }
   }
 
+  /// 查询频道当前记录的 lastMessageId（未订阅时返回 null）
+  int? lastMessageIdFor(String channel) => _subscriptions[channel]?.lastMessageId;
+
+  /// 单调推进已订阅频道的 lastMessageId（不重复注册回调、不倒退游标）
+  void advanceLastMessageId(String channel, int messageId) {
+    final sub = _subscriptions[channel];
+    if (sub != null && messageId > sub.lastMessageId) {
+      sub.lastMessageId = messageId;
+    }
+  }
+
   /// 使用指定的 messageId 订阅
   void subscribeWithMessageId(String channel, MessageBusCallback callback, int messageId) {
     if (_subscriptions.containsKey(channel)) {
@@ -250,7 +302,7 @@ class MessageBusService {
   }
 
   void _startPolling() {
-    if (_isPolling) return;
+    if (_isPolling || _disposed || _pollingPauses.isNotEmpty) return;
     _isPolling = true;
     _shouldStop = false;
     _pollGeneration++;
@@ -299,7 +351,7 @@ class MessageBusService {
   ///
   /// 策略:
   /// - 前台优先 chunked,服务端 flush 即到,延迟 <500ms
-  /// - iOS 后台改用 Dont-Chunk,让 URLSession 系统级 suspend 接管,省电
+  /// - iOS 后台改用 Dont-Chunk:服务端攒到消息或超时才整包返回,唤醒次数少,省电
   ///   (后台用户看不到 UI,差几秒到达不影响体验,exitBackgroundMode 时会立刻 poll
   ///   一次取回积压消息)
   /// - chunked 首 chunk 超时(代理缓冲、stream 不可靠)时临时降级,30 次后自愈
@@ -362,10 +414,10 @@ class MessageBusService {
             responseType: ResponseType.stream,
             headers: extraHeaders,
             extra: {
-              'isSilent': true,
-              'skipCsrf': true,
-              'skipNetworkLog': true,
-              'skipRhttpAdapter': true,
+              FluxRequestKeys.isSilent: true,
+              FluxRequestKeys.skipCsrf: true,
+              FluxRequestKeys.skipNetworkLog: true,
+              FluxRequestKeys.requestTag: 'message-bus',
             },
           ),
         );
@@ -381,8 +433,9 @@ class MessageBusService {
           gotData = await _readWholeBodyResponse(response, cancelToken);
         }
 
-        _failureCount = 0;
+        if (generation == _pollGeneration) _failureCount = 0;
       } on DioException catch (e) {
+        if (generation != _pollGeneration) break;
         if (e.type == DioExceptionType.cancel) {
           abortedByClient = true;
         } else if (e.response?.statusCode == 429) {
@@ -400,12 +453,16 @@ class MessageBusService {
           debugPrint('[MessageBus] 轮询失败: ${e.type}, ${e.message}');
         }
       } catch (e, stack) {
+        if (generation != _pollGeneration) break;
         requestFailed = true;
         _failureCount += 1;
         debugPrint('[MessageBus] 未知错误: $e');
         debugPrint('[MessageBus] $stack');
       } finally {
-        _currentCancelToken = null;
+        // 暂停后可能已经启动新一代轮询，旧请求结束不能清掉新请求的取消令牌。
+        if (identical(_currentCancelToken, cancelToken)) {
+          _currentCancelToken = null;
+        }
       }
 
       if (_shouldStop || generation != _pollGeneration) break;
@@ -507,6 +564,10 @@ class MessageBusService {
   ) async {
     var gotData = false;
     final buffer = StringBuffer();
+    // 流式 UTF-8 解码：多字节字符跨 TCP 分片时由解码器缓存残余字节，
+    // 对齐浏览器 XHR responseText 行为，避免单包 decode 切坏字符或 JSON。
+    final utf8Sink = const Utf8Decoder(allowMalformed: true)
+        .startChunkedConversion(StringConversionSink.fromStringSink(buffer));
     var pending = '';
     var receivedAnyChunk = false;
 
@@ -523,11 +584,7 @@ class MessageBusService {
         if (cancelToken.isCancelled) break;
         receivedAnyChunk = true;
 
-        try {
-          buffer.write(utf8.decode(chunk, allowMalformed: true));
-        } catch (_) {
-          continue;
-        }
+        utf8Sink.add(chunk);
 
         pending = buffer.toString();
         var consumed = 0;
@@ -536,7 +593,9 @@ class MessageBusService {
           if (next == null) break;
           consumed = next.endOffset;
           if (next.payload.isNotEmpty) {
-            if (await _processChunk(next.payload)) gotData = true;
+            if (await _processChunk(next.payload, chunked: true)) {
+              gotData = true;
+            }
           }
         }
 
@@ -547,13 +606,14 @@ class MessageBusService {
       }
     } finally {
       firstChunkTimer.cancel();
+      utf8Sink.close();
     }
 
     // 流结束时如果还剩"完整 JSON 但缺末尾分隔符"的内容,作为一个块处理。
     // 服务端 long_polling 25s 超时无数据时,返回的是 `[]` 而不会带分隔符。
     final tail = buffer.toString().trim();
     if (tail.isNotEmpty && !cancelToken.isCancelled) {
-      if (await _processChunk(tail)) gotData = true;
+      if (await _processChunk(tail, chunked: true)) gotData = true;
     }
 
     return gotData;
@@ -572,7 +632,7 @@ class MessageBusService {
     if (bytes.isEmpty) return false;
     final body = utf8.decode(bytes, allowMalformed: true).trim();
     if (body.isEmpty) return false;
-    return _processChunk(body);
+    return _processChunk(body, chunked: false);
   }
 
   /// 提取下一个 chunk 块,返回 `(payload, endOffset)`;无完整 chunk 时返回 null
@@ -610,7 +670,7 @@ class MessageBusService {
   static const int _isolateDecodeThreshold = 32 * 1024;
 
   /// 处理单个消息块,返回是否产生了实际的数据消息
-  Future<bool> _processChunk(String chunk) async {
+  Future<bool> _processChunk(String chunk, {required bool chunked}) async {
     try {
       final parsed = chunk.length >= _isolateDecodeThreshold
           ? await compute(_decodeJsonChunk, chunk)
@@ -623,6 +683,7 @@ class MessageBusService {
       for (final item in parsed) {
         if (item is Map<String, dynamic>) {
           final message = MessageBusMessage.fromJson(item);
+          _latencyProbe.onReceived(message, chunked: chunked);
           _handleMessage(message);
           if (message.channel != '/__status') got = true;
         }
@@ -645,8 +706,15 @@ class MessageBusService {
           final channelName = entry.key;
           final lastId = entry.value;
           if (_subscriptions.containsKey(channelName) && lastId is int) {
+            final previousId = _subscriptions[channelName]!.lastMessageId;
             _subscriptions[channelName]!.lastMessageId = lastId;
-            debugPrint('[MessageBus] 更新频道 $channelName 的 lastMessageId: $lastId');
+            if (previousId >= 0 && lastId != previousId) {
+              debugPrint(
+                '[MessageBus] 服务端重置频道 $channelName 游标: $previousId -> $lastId',
+              );
+            } else {
+              debugPrint('[MessageBus] 更新频道 $channelName 的 lastMessageId: $lastId');
+            }
           }
         }
       }
@@ -701,6 +769,7 @@ class MessageBusService {
 
   /// 投递给订阅回调与消息流(与协议推进分离,可被滚动期延迟)
   void _deliverMessage(MessageBusMessage message) {
+    _latencyProbe.onDelivered(message);
     final sub = _subscriptions[message.channel];
     if (sub != null) {
       for (final callback in sub.callbacks) {
@@ -717,6 +786,17 @@ class MessageBusService {
 
   /// 当前是否正在轮询
   bool get isPolling => _isPolling;
+
+  /// 网络恢复期间停止请求，保留订阅和已收消息序号；最后一个暂停权释放后续接。
+  VoidCallback suspendForNetworkRecovery() {
+    final pause = Object();
+    _pollingPauses.add(pause);
+    _stopPolling();
+    return () {
+      if (!_pollingPauses.remove(pause)) return;
+      if (_subscriptions.isNotEmpty) _startPolling();
+    };
+  }
 
   /// 进入后台模式:下一轮使用 backgroundCallbackInterval
   void enterBackgroundMode() {
@@ -750,10 +830,18 @@ class MessageBusService {
 
   /// 释放资源
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     _stopPolling();
     _restartPollTimer?.cancel();
+    _restartPollTimer = null;
     _deferredDrainTimer?.cancel();
+    _deferredDrainTimer = null;
     _deferredMessages.clear();
+    if (_ownsDio) {
+      _ownsDio = false;
+      _dio.close(force: true);
+    }
     _messageController.close();
   }
 }

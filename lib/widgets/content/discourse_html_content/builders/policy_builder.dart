@@ -1,4 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:fluxdo_render/fluxdo_render.dart'
+    show ContentTapTarget, RenderStateSlot;
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:html/dom.dart' as dom;
@@ -30,6 +33,7 @@ import '../current_post_scope.dart';
 /// widget.post 传参——那条路径会被 HtmlWidget 的子树复用冻住。
 Widget buildPolicy({
   required BuildContext context,
+  String? nodeId,
   required ThemeData theme,
   required dom.Element element,
   required Post post,
@@ -51,18 +55,23 @@ Widget buildPolicy({
   final revokeLabel = element.attributes['data-revoke'];
 
   return _PolicyWidget(
+    nodeId: nodeId,
     initialPost: post,
     topicId: topicId,
     bodyHtml: bodyHtml,
-    acceptLabel:
-        (acceptLabel == null || acceptLabel.isEmpty) ? '接受' : acceptLabel,
-    revokeLabel:
-        (revokeLabel == null || revokeLabel.isEmpty) ? '撤销' : revokeLabel,
+    acceptLabel: (acceptLabel == null || acceptLabel.isEmpty)
+        ? '接受'
+        : acceptLabel,
+    revokeLabel: (revokeLabel == null || revokeLabel.isEmpty)
+        ? '撤销'
+        : revokeLabel,
     htmlBuilder: htmlBuilder,
   );
 }
 
 class _PolicyWidget extends ConsumerStatefulWidget {
+  final String? nodeId;
+
   /// 首次 mount 时的 Post；后续以 [CurrentPostScope.of] 为准
   final Post initialPost;
 
@@ -75,6 +84,7 @@ class _PolicyWidget extends ConsumerStatefulWidget {
   final Widget Function(String html, TextStyle? textStyle) htmlBuilder;
 
   const _PolicyWidget({
+    required this.nodeId,
     required this.initialPost,
     required this.topicId,
     required this.bodyHtml,
@@ -88,6 +98,8 @@ class _PolicyWidget extends ConsumerStatefulWidget {
 }
 
 class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
+  static final _notAcceptedTab = RenderStateSlot<bool>();
+
   // 本地乐观状态（初值跟随 post；操作后实时 flip）
   late bool _accepted;
   late bool _revoked;
@@ -120,6 +132,16 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
     super.initState();
     _trackedPost = widget.initialPost;
     _syncFromPost(_trackedPost);
+    final id = widget.nodeId;
+    if (id != null && _notAcceptedCount > 0) {
+      _showNotAccepted = _notAcceptedTab.read(context, id) ?? false;
+    }
+  }
+
+  void _selectTab(bool notAccepted) {
+    setState(() => _showNotAccepted = notAccepted);
+    final id = widget.nodeId;
+    if (id != null) _notAcceptedTab.write(context, id, notAccepted);
   }
 
   @override
@@ -141,7 +163,8 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
     _revoked = post.policyRevoked;
     _canAccept = post.policyCanAccept;
     _canRevoke = post.policyCanRevoke;
-    _hasStats = post.policyAcceptedByCount != null ||
+    _hasStats =
+        post.policyAcceptedByCount != null ||
         post.policyNotAcceptedByCount != null;
     _acceptedCount = post.policyAcceptedByCount ?? 0;
     _notAcceptedCount = post.policyNotAcceptedByCount ?? 0;
@@ -152,8 +175,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
   bool get _hasAnyUsers =>
       _hasStats && (_acceptedCount > 0 || _notAcceptedCount > 0);
 
-  bool get _hasFooter =>
-      _canAccept || _canRevoke || _hasAnyUsers;
+  bool get _hasFooter => _canAccept || _canRevoke || _hasAnyUsers;
 
   /// accept/revoke 成功后回写 provider(post-voting 控件同款):copyWith 产出
   /// 新 post → CurrentPostScope 广播 → 滚出滚回/嵌套视图等所有同帖视图同步。
@@ -165,15 +187,17 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
     final params = TopicDetailNotifier.activeParamsFor(topicId);
     if (params == null) return;
     try {
-      ref.read(topicDetailProvider(params).notifier).updatePostPolicy(
-        _postId,
-        accepted: _accepted,
-        revoked: _revoked,
-        canAccept: _canAccept,
-        canRevoke: _canRevoke,
-        acceptedByCount: _hasStats ? _acceptedCount : null,
-        notAcceptedByCount: _hasStats ? _notAcceptedCount : null,
-      );
+      ref
+          .read(topicDetailProvider(params).notifier)
+          .updatePostPolicy(
+            _postId,
+            accepted: _accepted,
+            revoked: _revoked,
+            canAccept: _canAccept,
+            canRevoke: _canRevoke,
+            acceptedByCount: _hasStats ? _acceptedCount : null,
+            notAcceptedByCount: _hasStats ? _notAcceptedCount : null,
+          );
     } catch (e, s) {
       AppErrorHandler.handleUnexpected(e, s);
     }
@@ -272,19 +296,18 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 8),
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+      decoration: ShapeDecoration(
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(6),
+          side: BorderSide(
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+          ),
         ),
-        borderRadius: BorderRadius.circular(6),
       ),
       clipBehavior: Clip.hardEdge,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildBody(theme),
-          if (_hasFooter) _buildFooter(theme),
-        ],
+        children: [_buildBody(theme), if (_hasFooter) _buildFooter(theme)],
       ),
     );
   }
@@ -336,8 +359,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
               ?actions,
               if (actions != null && userLists != null) const Spacer(),
               if (actions == null && userLists != null) const Spacer(),
-              if (userLists != null)
-                Flexible(child: userLists),
+              if (userLists != null) Flexible(child: userLists),
             ],
           );
         },
@@ -376,8 +398,9 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
                 label: Text(widget.revokeLabel),
                 style: FilledButton.styleFrom(
                   foregroundColor: theme.colorScheme.error,
-                  backgroundColor:
-                      theme.colorScheme.errorContainer.withValues(alpha: 0.6),
+                  backgroundColor: theme.colorScheme.errorContainer.withValues(
+                    alpha: 0.6,
+                  ),
                 ),
               )
             : OutlinedButton.icon(
@@ -389,11 +412,13 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
     }
     if (_isLoading) {
       children.add(const SizedBox(width: 12));
-      children.add(const SizedBox(
-        width: 14,
-        height: 14,
-        child: CircularProgressIndicator(strokeWidth: 2),
-      ));
+      children.add(
+        const SizedBox(
+          width: 14,
+          height: 14,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
     }
 
     return Wrap(
@@ -415,7 +440,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
             icon: Symbols.account_circle_rounded,
             count: _acceptedCount,
             active: !_showNotAccepted,
-            onTap: () => setState(() => _showNotAccepted = false),
+            onTap: () => _selectTab(false),
             color: theme.colorScheme.primary,
           ),
         if (_acceptedCount > 0 && _notAcceptedCount > 0)
@@ -431,7 +456,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
             icon: Symbols.cancel_rounded,
             count: _notAcceptedCount,
             active: _showNotAccepted,
-            onTap: () => setState(() => _showNotAccepted = true),
+            onTap: () => _selectTab(true),
             color: theme.colorScheme.error,
           ),
         const SizedBox(width: 12),
@@ -464,7 +489,9 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
   }) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
+      customBorder: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(14),
+      ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
         child: Row(
@@ -511,7 +538,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
         itemBuilder: (context, index) {
           if (index < users.length) {
             final u = users[index];
-            return GestureDetector(
+            return ContentTapTarget(
               onTap: () => EmbeddedStackScope.openProfile(context, u.username),
               child: SmartAvatar(
                 imageUrl: u.getAvatarUrl(size: 48),
@@ -538,13 +565,17 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
     final theme = Theme.of(context);
     return InkWell(
       onTap: isLoading ? null : onTap,
-      borderRadius: BorderRadius.circular(12),
+      customBorder: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(12),
+      ),
       child: Container(
         constraints: const BoxConstraints(minWidth: 32, minHeight: 24),
         padding: const EdgeInsets.symmetric(horizontal: 8),
-        decoration: BoxDecoration(
+        decoration: ShapeDecoration(
           color: theme.colorScheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(12),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(12),
+          ),
         ),
         alignment: Alignment.center,
         child: isLoading
@@ -553,10 +584,7 @@ class _PolicyWidgetState extends ConsumerState<_PolicyWidget> {
                 height: 12,
                 child: CircularProgressIndicator(strokeWidth: 1.5),
               )
-            : Text(
-                '+$remaining',
-                style: theme.textTheme.labelSmall,
-              ),
+            : Text('+$remaining', style: theme.textTheme.labelSmall),
       ),
     );
   }

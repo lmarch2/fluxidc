@@ -3,6 +3,15 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  override func application(_ sender: NSApplication, open urls: [URL]) {
+    let remaining = urls.filter { !PluginFileHandler.shared.open($0) }
+    if remaining.count < urls.count {
+      mainFlutterWindow?.makeKeyAndOrderFront(self)
+      sender.activate(ignoringOtherApps: true)
+    }
+    if !remaining.isEmpty { super.application(sender, open: remaining) }
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return false  // 关闭窗口时不退出，保持 MessageBus 运行
   }
@@ -10,9 +19,8 @@ class AppDelegate: FlutterAppDelegate {
   // 点击 Dock 图标时重新显示窗口
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
-      for window in sender.windows {
-        window.makeKeyAndOrderFront(self)
-      }
+      // 已关闭的子窗口可能仍被插件引用，Dock 唤起只恢复社区主窗口。
+      mainFlutterWindow?.makeKeyAndOrderFront(self)
     }
     return true
   }

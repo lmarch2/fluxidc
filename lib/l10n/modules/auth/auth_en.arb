@@ -8,6 +8,7 @@
   "auth_ldcConfirmMessage": "Linux.do Credit will access your basic info. Allow?",
   "auth_ldcConfirmTitle": "Authorization",
   "auth_logSubject": "Auth log",
+  "auth_loggedOutByServer": "You have been logged out by the server, please log in again",
   "auth_loginExpiredRelogin": "Session expired, please log in again",
   "auth_loginExpiredTitle": "Session expired",
   "auth_oauthExpired": "{serviceName} authorization expired",
@@ -56,5 +57,41 @@
   "oauth_noRedirectResponse": "Authorization service did not return a redirect",
   "onboarding_guestAccess": "Guest access",
   "onboarding_networkSettings": "Network settings",
-  "onboarding_slogan": "Sincere · Friendly · United · Professional"
+  "onboarding_slogan": "Sincere · Friendly · United · Professional",
+  "login_captchaTitle": "Sign-in verification",
+  "login_captchaCheckbox": "Select the hCaptcha checkbox to continue signing in.",
+  "login_captchaSubmitting": "Signing in…",
+  "login_confirmingVerification": "Verifying…",
+  "captcha_loading": "Loading verification…",
+  "captcha_challengeHint": "Complete the challenge below.",
+  "captcha_expired": "Verification expired. Please try again.",
+  "captcha_unavailable": "Couldn't load verification. Please try again.",
+  "login_identifier": "Username / email",
+  "login_password": "Password",
+  "login_showPassword": "Show password",
+  "login_hidePassword": "Hide password",
+  "login_rememberPassword": "Remember password",
+  "login_forgotPassword": "Forgot password?",
+  "login_clearSavedCredentials": "Clear saved account",
+  "login_savedCredentialsCleared": "Saved account and password cleared",
+  "login_or": "or",
+  "login_browserAuth": "Sign in with browser authorization",
+  "login_otherMethods": "Other sign-in options (OAuth / Passkey / Sign up)",
+  "login_cfIncomplete": "Cloudflare verification incomplete. Please try again.",
+  "login_totpHint": "Enter the 6-digit code from your authenticator app",
+  "login_secondFactorRequired": "This account requires two-factor authentication",
+  "login_invalidCredentials": "Incorrect username or password",
+  "login_secondFactorFailed": "Two-factor authentication failed",
+  "login_notActivated": "Account not activated. Check {email} to activate it.",
+  "login_notApproved": "Your account has not been approved yet",
+  "login_passwordExpired": "Your password has expired. Sign in through a browser to reset it.",
+  "login_networkError": "Network error",
+  "login_failed": "Sign-in failed",
+  "@login_notActivated": {
+    "placeholders": {
+      "email": {
+        "type": "String"
+      }
+    }
+  }
 }

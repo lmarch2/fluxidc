@@ -1,8 +1,24 @@
 {
   "@@locale": "zh_TW",
+  "livePhoto_label": "LIVE",
+  "livePhoto_uploadAsLive": "以原況照片上傳",
+  "livePhoto_missingVideo": "原況照片缺少視訊軌道，無法上傳動態片段",
+  "livePhoto_editedStill": "照片已編輯，將僅上傳處理後的靜態照片。",
+  "livePhoto_gridStill": "圖片組僅支援靜態圖片，將上傳此原況照片的封面。",
+  "livePhoto_playHint": "播放原況照片",
+  "livePhoto_stop": "停止播放",
+  "livePhoto_playFailed": "動態片段載入失敗，點擊重試",
+  "livePhoto_uploadTooLarge": "媒體超過網站上傳限制，請重新壓縮後上傳",
   "codeBlock_chart": "圖表",
   "codeBlock_chartLoadFailed": "圖表載入失敗",
   "codeBlock_code": "程式碼",
+  "codeBlock_copied": "已複製",
+  "codeBlock_wrapOn": "開啟自動換行",
+  "codeBlock_wrapOff": "關閉自動換行",
+  "codeBlock_expand": "展開全部",
+  "codeBlock_collapse": "收起程式碼",
+  "codeBlock_plainText": "純文字",
+  "codeBlock_linesCount": "{count} 行",
   "codeBlock_renderFailed": "程式碼塊渲染失敗: {error}",
   "@codeBlock_renderFailed": {
     "placeholders": {
@@ -19,6 +35,22 @@
       }
     }
   },
+  "composer_draftLocal": "草稿已存於本機，待同步",
+  "composer_draftConflict": "草稿版本衝突",
+  "composer_draftConflictTitle": "草稿版本衝突",
+  "composer_draftConflictBody": "本機和雲端都有修改。使用雲端版本會取代本機目前內容；覆蓋雲端會上傳本機目前內容。取消可繼續保留本機內容。",
+  "composer_draftOverwrite": "覆蓋雲端",
+  "composer_draftAutoSave": "草稿自動儲存",
+  "composer_draftPending": "草稿待儲存",
+  "composer_draftSaving": "正在儲存草稿",
+  "composer_draftSaved": "草稿已儲存",
+  "composer_draftError": "草稿儲存失敗",
+  "composer_discardChangesTitle": "放棄未儲存的修改？",
+  "composer_discardChangesBody": "關閉後，未儲存的修改將遺失。",
+  "composer_closeSyncFailed": "最新修改暫時無法儲存。你可以繼續編輯並重試，或放棄未儲存的修改並關閉。",
+  "composer_discardAndClose": "放棄修改並關閉",
+  "composer_syncFailed": "內文暫時無法同步，請稍後重試。目前編輯內容已保留。",
+  "composer_richSwitchFailed": "目前內容包含暫不支援富文字編輯的語法，已保持原始碼模式。",
   "draft_untitled": "無標題",
   "drafts_deleteContent": "確定要刪除這個草稿嗎？",
   "drafts_deleteDraft": "刪除草稿",
@@ -49,6 +81,24 @@
   "drafts_title": "我的草稿",
   "editor_hintText": "說點什麼吧... (支援 Markdown)",
   "editor_noContent": "（無內容）",
+  "editor_copyPlainText": "複製純文字",
+  "editor_invalidTimezone": "請輸入有效的時區（例如 Asia/Shanghai）",
+  "editor_invalidDateRange": "結束時間不能早於開始時間",
+  "editor_invalidLinkUrl": "請輸入有效的連結網址",
+  "editor_shortcutPastePlainText": "貼上為純文字",
+  "editor_shortcutUnderline": "底線",
+  "editor_shortcutHorizontalRule": "分隔線",
+  "editor_shortcutSwitchMode": "切換富文字 / 原始碼",
+  "editor_shortcutClearHeading": "正文段落",
+  "editor_linkPreviewFailed": "載入預覽失敗",
+  "editor_linkPreviewLimitReached": "已達到單帖連結預覽上限",
+  "editor_moveBlockUp": "上移",
+  "editor_moveBlockDown": "下移",
+  "editor_imageAlt": "替代文字",
+  "editor_imageAltHint": "描述圖片內容",
+  "editor_exitSelection": "退出選取",
+  "editor_typeAfterObject": "在後方輸入",
+  "editor_continueWriting": "續寫",
   "link_insertTitle": "插入連結",
   "link_textHint": "顯示的文字",
   "link_textLabel": "連結文字",
@@ -56,7 +106,7 @@
   "link_urlRequired": "請輸入 URL",
   "mention_group": "群組",
   "mention_noUserFound": "未找到匹配使用者",
-  "mention_searchHint": "輸入使用者名稱搜尋",
+  "mention_searchHint": "輸入使用者名稱或暱稱搜尋",
   "template_empty": "暫無可用範本",
   "template_insertTitle": "插入範本",
   "template_loadError": "載入範本失敗",
@@ -66,6 +116,12 @@
   "toolPanel_bold": "粗體",
   "toolPanel_bulletList": "無序清單",
   "toolPanel_callout": "標注",
+  "editor_aiContent": "AI 內容",
+  "editor_aiCode": "AI 程式碼區塊",
+  "editor_aiQuote": "AI 引用",
+  "editor_aiDetails": "AI 摺疊詳情",
+  "editor_aiDescription": "此內容部分或全部由 AI 生成。",
+  "editor_aiDetailsTitle": "摺疊詳情",
   "toolPanel_codeBlock": "程式碼區塊",
   "toolPanel_customize": "自訂",
   "toolPanel_customizeHint": "點擊工具，切換是否常駐工具列",
@@ -76,6 +132,8 @@
   "toolPanel_italic": "斜體",
   "toolPanel_link": "連結",
   "toolPanel_numberedList": "有序清單",
+  "toolPanel_indentList": "增加縮排",
+  "toolPanel_outdentList": "減少縮排",
   "toolPanel_quote": "引用",
   "toolPanel_spoiler": "劇透",
   "toolPanel_strikethrough": "刪除線",
@@ -87,20 +145,202 @@
   "toolbar_codePlaceholder": "在此處鍵入或貼上程式碼",
   "toolbar_gridMinImages": "需要至少 2 張圖片才能建立網格",
   "toolbar_gridNeedConsecutive": "需要至少 2 張連續的圖片才能建立網格",
+  "toolbar_paragraph": "內文",
   "toolbar_h1": "H1 - 一級標題",
   "toolbar_h2": "H2 - 二級標題",
   "toolbar_h3": "H3 - 三級標題",
   "toolbar_h4": "H4 - 四級標題",
   "toolbar_h5": "H5 - 五級標題",
+  "toolbar_h6": "H6 - 六級標題",
   "toolbar_imageGridTooltip": "圖片網格",
   "toolbar_imagesAlreadyInGrid": "這些圖片已經在網格中了",
   "toolbar_italicPlaceholder": "斜體文字",
   "toolbar_mixOptimize": "混排最佳化",
+  "toolbar_clearFormatting": "清除格式",
   "toolbar_moreTools": "更多工具",
   "toolbar_quotePlaceholder": "引用文字",
+  "composerView_preview": "預覽",
+  "composerView_rich": "富文字",
+  "composerView_source": "原始碼",
+  "composerView_switch": "切換檢視",
+  "toolbar_contentActions": "內容操作",
+  "toolbar_cut": "剪下",
+  "toolbar_selectAll": "全選",
+  "toolbar_redo": "重做",
+  "toolbar_undo": "復原",
   "toolbar_spoilerPlaceholder": "劇透內容",
   "toolbar_spoilerTooltip": "劇透",
   "toolbar_calloutPlaceholder": "內容",
   "toolbar_calloutTooltip": "插入標注",
-  "toolbar_strikethroughPlaceholder": "刪除線文字"
+  "toolbar_strikethroughPlaceholder": "刪除線文字",
+  "composer_searchTools": "搜尋全部工具",
+  "composer_noTools": "沒有符合的工具",
+  "composer_cursorLeft": "向左移動",
+  "composer_cursorRight": "向右移動",
+  "composer_cursorUp": "向上移動",
+  "composer_cursorDown": "向下移動",
+  "composer_cursorSelect": "擴展選取範圍",
+  "composer_cursorHintSelect": "滑動移動游標 · 單擊切換選取",
+  "composer_cursorHintMenu": "滑動移動游標 · 單擊開啟方向選單",
+  "composer_cursorHintSelecting": "選取模式：滑動即選取文字",
+  "composer_cursorSemantics": "按住滑動移動游標，單擊進入選取模式",
+  "composer_cursorSemanticsMenu": "按住滑動移動游標，單擊開啟方向選單",
+  "composer_cursorSemanticsSelecting": "選取模式：滑動選取文字，單擊退出",
+  "composer_cursorSemanticsSelectingMenu": "選取模式：滑動選取文字，單擊開啟方向選單",
+  "composer_kindTopic": "建立話題",
+  "composer_kindQuestion": "建立問答",
+  "composer_toolsNavigate": "選擇",
+  "composer_toolsApply": "套用",
+  "composer_toolsFormat": "格式",
+  "composer_toolsInsert": "插入",
+  "composer_toolsEditing": "編輯",
+  "composer_quickPanel": "快捷面板",
+  "composer_expandToolbar": "展開工具列",
+  "composer_collapseToolbar": "收起工具列",
+  "composer_draftUseRemote": "使用雲端版本",
+  "composer_draftResolve": "選擇版本",
+  "composer_draftReloadFailed": "無法載入雲端草稿，已保留本機內容",
+  "table_operations": "表格操作",
+  "table_position": "第 {row} 行 · 第 {column} 欄",
+  "table_row_before": "上方插入行",
+  "table_row_after": "下方插入行",
+  "table_column_before": "左側插入欄",
+  "table_column_after": "右側插入欄",
+  "table_delete_row": "刪除此行",
+  "table_delete_column": "刪除此欄",
+  "table_align_left": "靠左對齊",
+  "table_align_center": "置中對齊",
+  "table_align_right": "靠右對齊",
+  "table_close": "關閉",
+  "table_cancel": "取消",
+  "table_confirm_delete": "刪除",
+  "table_delete_warning": "將刪除整行或整欄內容，可透過復原恢復。",
+  "table_changed": "表格已變更或操作失敗，請重新操作。",
+  "table_keep_row": "至少保留一行",
+  "table_keep_column": "至少保留一欄",
+  "table_select_cell": "點選儲存格後操作行欄",
+  "@table_position": {
+    "placeholders": {
+      "row": {
+        "type": "int"
+      },
+      "column": {
+        "type": "int"
+      }
+    }
+  },
+  "table_row_target": "第 {number} 行",
+  "table_column_target": "第 {number} 欄",
+  "table_format_unavailable": "暫不支援儲存格文字格式",
+  "@table_row_target": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      }
+    }
+  },
+  "@table_column_target": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_title": "表格",
+  "tableViewer_dimensions": "{rows} 列 · {columns} 欄",
+  "@tableViewer_dimensions": {
+    "placeholders": {
+      "rows": {
+        "type": "int"
+      },
+      "columns": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_matchedCount": "符合 {matched} / {total} 列",
+  "@tableViewer_matchedCount": {
+    "placeholders": {
+      "matched": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_search": "表內搜尋",
+  "tableViewer_searchHint": "搜尋儲存格內容…",
+  "tableViewer_clearSearch": "清除搜尋",
+  "tableViewer_noMatches": "找不到符合的資料列",
+  "tableViewer_freezeFirstColumn": "凍結首欄",
+  "tableViewer_zebraStripes": "斑馬紋",
+  "tableViewer_displayOptions": "顯示選項",
+  "tableViewer_fontSize": "字級縮放",
+  "tableViewer_clearSort": "恢復原序",
+  "tableViewer_landscape": "橫向檢視",
+  "tableViewer_exitLandscape": "退出橫向",
+  "tableViewer_export": "複製 / 匯出",
+  "tableViewer_copyMarkdown": "複製為 Markdown",
+  "tableViewer_copyCsv": "複製為 CSV",
+  "tableViewer_copyTsv": "複製為定位字元 (Excel)",
+  "tableViewer_copiedMarkdown": "已複製為 Markdown 表格",
+  "tableViewer_copiedCsv": "已複製為 CSV",
+  "tableViewer_copiedTsv": "已複製為定位字元文字",
+  "tableViewer_cellCopied": "已複製儲存格內容",
+  "tableViewer_rowCopied": "已複製整列內容",
+  "tableViewer_copyCell": "複製儲存格",
+  "tableViewer_copyRow": "複製整列",
+  "tableViewer_clearSelection": "取消選取",
+  "tableViewer_cellCoord": "第 {row} 列 · {column}",
+  "@tableViewer_cellCoord": {
+    "placeholders": {
+      "row": {
+        "type": "int"
+      },
+      "column": {
+        "type": "String"
+      }
+    }
+  },
+  "tableViewer_filteredColumnsDimensions": "{rows} 列 · {visible}/{total} 欄",
+  "@tableViewer_filteredColumnsDimensions": {
+    "placeholders": {
+      "rows": {
+        "type": "int"
+      },
+      "visible": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_viewGrid": "表格檢視",
+  "tableViewer_viewCards": "卡片檢視",
+  "tableViewer_columns": "顯示欄",
+  "tableViewer_columnsHint": "勾選需要對照的欄",
+  "tableViewer_showAllColumns": "全選",
+  "tableViewer_keepOneColumn": "至少保留一欄",
+  "tableViewer_numericSummary": "共 {count} 項 · 合計 {sum} · 平均 {avg} · 範圍 {min}~{max}",
+  "@tableViewer_numericSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "sum": {
+        "type": "String"
+      },
+      "avg": {
+        "type": "String"
+      },
+      "min": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  }
 }

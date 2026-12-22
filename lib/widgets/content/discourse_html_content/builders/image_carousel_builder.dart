@@ -2,32 +2,46 @@ import 'dart:async' show unawaited;
 import 'dart:math' as math;
 import 'dart:ui' show PointerDeviceKind;
 
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:fluxdo_render/fluxdo_render.dart'
+    show ContentTapTarget, RenderStateSlot;
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:m3e_ui/m3e_ui.dart';
+
 import '../../../../services/discourse_cache_manager.dart';
 import '../../../../services/image_decode_spec_memo.dart';
+import '../../../../utils/hero_visibility_controller.dart';
+import '../../../../utils/image_zoom_cursor.dart';
 import '../../../common/hero_image.dart';
 import '../image_utils.dart';
+import '../../svg_view.dart';
 import 'image_grid_builder.dart';
 
-/// 轮播单页的展示方式:contain 完整展示(圆角属于轨道 ClipRRect,不是单图)。
+/// 轮播单页的展示方式:contain 完整展示(圆角属于轨道 ClipRSuperellipse,不是单图)。
 /// 一处给出,同时约束源端与 openViewer 两侧参数(见 ViewerSourceStyle)。
 const _slideStyle = ViewerSourceStyle.contain();
+
+int? _galleryIndex(GalleryInfo gallery, GridImageData image) =>
+    gallery.findIndex(image.src) ?? gallery.findIndex(image.fullSrc);
 
 /// 构建 Discourse 图片轮播 (d-image-grid mode=carousel)
 Widget buildImageCarousel({
   required BuildContext context,
+  String? nodeId,
   required ThemeData theme,
   required List<GridImageData> images,
   required GalleryInfo galleryInfo,
+  Widget? Function(BuildContext context, int index)? linkedImageBuilder,
 }) {
   return Padding(
     padding: const EdgeInsets.symmetric(vertical: 8),
     child: _ImageCarousel(
+      nodeId: nodeId,
       theme: theme,
       images: images,
       galleryInfo: galleryInfo,
+      linkedImageBuilder: linkedImageBuilder,
     ),
   );
 }
@@ -35,14 +49,18 @@ Widget buildImageCarousel({
 /// 图片轮播组件
 /// 参考 Discourse image-carousel.gjs 实现
 class _ImageCarousel extends StatefulWidget {
+  final String? nodeId;
   final ThemeData theme;
   final List<GridImageData> images;
   final GalleryInfo galleryInfo;
+  final Widget? Function(BuildContext context, int index)? linkedImageBuilder;
 
   const _ImageCarousel({
+    required this.nodeId,
     required this.theme,
     required this.images,
     required this.galleryInfo,
+    this.linkedImageBuilder,
   });
 
   @override
@@ -59,6 +77,7 @@ class _ImageCarouselState extends State<_ImageCarousel> {
   /// 预加载范围：当前页 ± _preloadRange
   static const int _preloadRange = 1;
 
+  static final _page = RenderStateSlot<int>();
   late final PageController _pageController;
   int _currentIndex = 0;
 
@@ -68,7 +87,17 @@ class _ImageCarouselState extends State<_ImageCarousel> {
   @override
   void initState() {
     super.initState();
-    _pageController = PageController();
+    final id = widget.nodeId;
+    if (id != null && widget.images.isNotEmpty) {
+      _currentIndex = (_page.read(context, id) ?? 0).clamp(
+        0,
+        widget.images.length - 1,
+      );
+    }
+    _pageController = PageController(
+      initialPage: _currentIndex,
+      keepPage: id == null,
+    );
     _initResolvedUrls();
     _resolveUploadUrls();
   }
@@ -108,8 +137,9 @@ class _ImageCarouselState extends State<_ImageCarousel> {
     }
 
     // 按距当前页的距离排序，优先解析近的
-    pending.sort((a, b) =>
-        (a - _currentIndex).abs().compareTo((b - _currentIndex).abs()));
+    pending.sort(
+      (a, b) => (a - _currentIndex).abs().compareTo((b - _currentIndex).abs()),
+    );
 
     for (final i in pending) {
       if (!mounted) return;
@@ -131,10 +161,8 @@ class _ImageCarouselState extends State<_ImageCarousel> {
     final end = math.min(widget.images.length - 1, centerIndex + _preloadRange);
     for (int i = start; i <= end; i++) {
       final url = _resolvedUrls[i];
-      if (url != null) {
-        unawaited(
-          BlobImageCache.precache(BlobImageCache.contentBucket, url),
-        );
+      if (url != null && !DiscourseSvgView.isKnownSvg(url)) {
+        unawaited(BlobImageCache.precache(BlobImageCache.contentBucket, url));
       }
     }
   }
@@ -153,16 +181,21 @@ class _ImageCarouselState extends State<_ImageCarousel> {
 
   void _onPageChanged(int index) {
     setState(() => _currentIndex = index);
+    final id = widget.nodeId;
+    if (id != null) _page.write(context, id, index);
     _preloadAdjacent(index);
   }
 
-  void _openViewer(BuildContext context, int imageIndex, String resolvedFullUrl) {
+  Future<void> _openViewer(
+    BuildContext context,
+    int imageIndex,
+    String resolvedFullUrl,
+    ImageProvider provider,
+  ) async {
     final imageData = widget.images[imageIndex];
     final galleryImages = widget.galleryInfo.images;
     final heroTags = widget.galleryInfo.heroTags;
-    final globalIndex = widget.galleryInfo.findIndex(imageData.src)
-        ?? widget.galleryInfo.findIndex(imageData.fullSrc)
-        ?? -1;
+    final globalIndex = _galleryIndex(widget.galleryInfo, imageData) ?? -1;
 
     final heroTag = globalIndex >= 0 && globalIndex < heroTags.length
         ? heroTags[globalIndex]
@@ -172,26 +205,53 @@ class _ImageCarouselState extends State<_ImageCarousel> {
         .map((url) => DiscourseImageUtils.getOriginalUrl(url))
         .toList();
     if (globalIndex >= 0 && globalIndex < resolvedGalleryImages.length) {
-      resolvedGalleryImages[globalIndex] =
-          DiscourseImageUtils.getOriginalUrl(resolvedFullUrl);
+      resolvedGalleryImages[globalIndex] = DiscourseImageUtils.getOriginalUrl(
+        resolvedFullUrl,
+      );
     }
 
-    DiscourseImageUtils.openViewer(
-      context: context,
-      imageUrl: DiscourseImageUtils.getOriginalUrl(resolvedFullUrl),
-      heroTag: heroTag,
-      thumbnailUrl: resolvedFullUrl,
-      galleryImages: resolvedGalleryImages,
-      thumbnailUrls: galleryImages,
-      heroTags: heroTags,
-      initialIndex: globalIndex >= 0 ? globalIndex : 0,
-      filenames: widget.galleryInfo.filenames,
-      // 与源端同源:contain 源的 fit 为 null(传了会让飞行体做多余的
-      // cover→contain 窗口插值),圆角/圆形也一并由 style 给出
-      heroSourceFit: _slideStyle.openViewerArgs.fit,
-      heroSourceRadius: _slideStyle.openViewerArgs.radius,
-      heroSourceCircular: _slideStyle.openViewerArgs.circular,
-    );
+    // 未挂载的远端页没有 Hero 可供 ensureVisible 定位。只在本轮查看期间
+    // 跟随画廊页码，确保关闭时目标页已经恢复，平时无需保留整条轮播。
+    final visibility = HeroVisibilityController.instance;
+    void syncPage() {
+      final tag = visibility.hiddenHeroTag;
+      if (tag == null ||
+          visibility.isPopping ||
+          !mounted ||
+          !_pageController.hasClients) {
+        return;
+      }
+      final galleryIndex = heroTags.indexOf(tag);
+      if (galleryIndex < 0) return;
+      final target = widget.images.indexWhere(
+        (image) => _galleryIndex(widget.galleryInfo, image) == galleryIndex,
+      );
+      if (target < 0 || target == _currentIndex) return;
+      _pageController.jumpToPage(target);
+    }
+
+    visibility.addListener(syncPage);
+    try {
+      await DiscourseImageUtils.openViewer(
+        context: context,
+        imageUrl: DiscourseImageUtils.getOriginalUrl(resolvedFullUrl),
+        heroTag: heroTag,
+        thumbnailUrl: resolvedFullUrl,
+        thumbnailProvider: provider,
+        galleryImages: resolvedGalleryImages,
+        thumbnailUrls: galleryImages,
+        heroTags: heroTags,
+        initialIndex: globalIndex >= 0 ? globalIndex : 0,
+        filenames: widget.galleryInfo.filenames,
+        // 与源端同源:contain 源的 fit 为 null(传了会让飞行体做多余的
+        // cover→contain 窗口插值),圆角/圆形也一并由 style 给出
+        heroSourceFit: _slideStyle.openViewerArgs.fit,
+        heroSourceRadius: _slideStyle.openViewerArgs.radius,
+        heroSourceCircular: _slideStyle.openViewerArgs.circular,
+      );
+    } finally {
+      visibility.removeListener(syncPage);
+    }
   }
 
   @override
@@ -202,8 +262,8 @@ class _ImageCarouselState extends State<_ImageCarousel> {
         // 轮播轨道
         SizedBox(
           height: _carouselHeight,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
+          child: ClipRSuperellipse(
+            borderRadius: context.shapes.borderRadius(8),
             child: Stack(
               children: [
                 // 背景色
@@ -224,19 +284,22 @@ class _ImageCarouselState extends State<_ImageCarousel> {
                       PointerDeviceKind.stylus,
                     },
                   ),
-                  child: PageView.builder(
+                  child: DirectionalPageView.builder(
                     controller: _pageController,
                     itemCount: widget.images.length,
                     onPageChanged: _onPageChanged,
                     itemBuilder: (context, index) {
                       return _CarouselSlide(
                         index: index,
+                        keepAlive:
+                            (index - _currentIndex).abs() <= _preloadRange,
                         resolvedUrl: _resolvedUrls[index],
                         imageData: widget.images[index],
                         galleryInfo: widget.galleryInfo,
                         carouselHeight: _carouselHeight,
                         theme: widget.theme,
                         onTap: _openViewer,
+                        linkedImageBuilder: widget.linkedImageBuilder,
                       );
                     },
                   ),
@@ -298,24 +361,34 @@ class _ImageCarouselState extends State<_ImageCarousel> {
   }
 }
 
-/// 单张轮播幻灯片（带 KeepAlive，避免滑回时重新加载）
+/// 只在当前页附近保留轮播页，远端图片流随页面释放。
 class _CarouselSlide extends StatefulWidget {
   final int index;
+  final bool keepAlive;
   final String? resolvedUrl;
   final GridImageData imageData;
   final GalleryInfo galleryInfo;
   final double carouselHeight;
   final ThemeData theme;
-  final void Function(BuildContext context, int imageIndex, String resolvedFullUrl) onTap;
+  final Widget? Function(BuildContext context, int index)? linkedImageBuilder;
+  final void Function(
+    BuildContext context,
+    int imageIndex,
+    String resolvedFullUrl,
+    ImageProvider provider,
+  )
+  onTap;
 
   const _CarouselSlide({
     required this.index,
+    required this.keepAlive,
     required this.resolvedUrl,
     required this.imageData,
     required this.galleryInfo,
     required this.carouselHeight,
     required this.theme,
     required this.onTap,
+    this.linkedImageBuilder,
   });
 
   @override
@@ -325,31 +398,41 @@ class _CarouselSlide extends StatefulWidget {
 class _CarouselSlideState extends State<_CarouselSlide>
     with AutomaticKeepAliveClientMixin {
   @override
-  bool get wantKeepAlive => true;
+  bool get wantKeepAlive => widget.keepAlive;
 
+  @override
+  void didUpdateWidget(_CarouselSlide oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.keepAlive != widget.keepAlive) updateKeepAlive();
+  }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
 
+    final linkedImage = widget.linkedImageBuilder?.call(context, widget.index);
+    if (linkedImage != null) {
+      // 链接图片复用正文的 SVG、加载占位和点击处理；尺寸仍按轮播槽位收拢。
+      final aspect = _imageAspect;
+      return aspect == null
+          ? SizedBox.expand(child: linkedImage)
+          : Center(child: AspectRatio(aspectRatio: aspect, child: linkedImage));
+    }
+
     final url = widget.resolvedUrl;
     if (url == null) {
       // URL 还在解析中
-      return const Center(
-        child: LoadingSpinner(size: 24),
-      );
+      return const Center(child: LoadingSpinner(size: 24));
     }
 
-    final globalIndex = widget.galleryInfo.findIndex(widget.imageData.src)
-        ?? widget.galleryInfo.findIndex(widget.imageData.fullSrc)
-        ?? -1;
-    final heroTags = widget.galleryInfo.heroTags;
-    final heroTag = globalIndex >= 0 && globalIndex < heroTags.length
-        ? heroTags[globalIndex]
+    final globalIndex =
+        _galleryIndex(widget.galleryInfo, widget.imageData) ?? -1;
+    final images = widget.galleryInfo.images;
+    final heroTag = globalIndex >= 0 && globalIndex < images.length
+        ? DiscourseImageUtils.generateGalleryHeroTag(images, globalIndex)
         : 'carousel_${widget.imageData.src.hashCode}';
 
-    // 解码尺寸双向 cap(decode-time ResizeImage,engine 下采样,全格式
-    // 生效)。不要走 CachedNetworkImageProvider 的 maxWidth/maxHeight ——
+    // 解码尺寸双向 cap(decode-time ResizeImage,engine 下采样，支持 Flutter 解码的静态格式)。不要走 CachedNetworkImageProvider 的 maxWidth/maxHeight ——
     // 那是 flutter_cache_manager 的 resize 路径:webp 不在
     // supportedFileNames 里直接原图返回(等于没约束);jpg/png 则解码后
     // PNG 重编码再写第二份磁盘缓存,首次加载反而多付几百 ms。
@@ -357,7 +440,14 @@ class _CarouselSlideState extends State<_CarouselSlide>
     final cacheWidth = (MediaQuery.sizeOf(context).width * dpr).round();
     final cacheHeight = (widget.carouselHeight * dpr).round();
     // 登记解码参数:查看器缩略图占位同参重建 → 同 key 命中缓存
-    ImageDecodeSpecMemo.remember(url, cacheWidth, cacheHeight);
+    final provider = ImageDecodeSpecMemo.remember(
+      url,
+      resizeContentImage(
+        discourseImageProvider(url),
+        width: cacheWidth,
+        height: cacheHeight,
+      ),
+    );
 
     final aspect = _imageAspect;
 
@@ -372,13 +462,11 @@ class _CarouselSlideState extends State<_CarouselSlide>
       heroTag: heroTag,
       style: _slideStyle,
       aspectRatio: aspect,
-      flightImage: discourseImageProvider(url),
-      onTap: () => widget.onTap(context, widget.index, url),
-      child: _buildImage(
-        url,
-        cacheWidth,
-        cacheHeight,
-        fillSlot: aspect == null,
+      flightImage: provider,
+      onTap: () => widget.onTap(context, widget.index, url, provider),
+      child: MouseRegion(
+        cursor: imageZoomCursor,
+        child: _buildImage(provider, fillSlot: aspect == null),
       ),
     );
   }
@@ -391,20 +479,9 @@ class _CarouselSlideState extends State<_CarouselSlide>
     return w / h;
   }
 
-
-  Widget _buildImage(
-    String url,
-    int cacheWidth,
-    int cacheHeight, {
-    required bool fillSlot,
-  }) {
+  Widget _buildImage(ImageProvider provider, {required bool fillSlot}) {
     return Image(
-      image: ResizeImage(
-        discourseImageProvider(url),
-        width: cacheWidth,
-        height: cacheHeight,
-        policy: ResizeImagePolicy.fit,
-      ),
+      image: provider,
       // 盒子已由 AspectRatio 收成图片比例,此时 contain 与 fill 等效。
       // 但**必须用 contain**:AspectRatio 用的是 <img> 声明的宽高,而
       // Discourse 那个值偶尔与实际文件不符 —— 用 fill 会拉伸变形,
@@ -443,15 +520,12 @@ class _NavButton extends StatelessWidget {
   final IconData icon;
   final VoidCallback? onTap;
 
-  const _NavButton({
-    required this.icon,
-    required this.onTap,
-  });
+  const _NavButton({required this.icon, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return GestureDetector(
+    return ContentTapTarget(
       onTap: onTap,
       child: AnimatedOpacity(
         duration: const Duration(milliseconds: 200),
@@ -459,21 +533,17 @@ class _NavButton extends StatelessWidget {
         child: Container(
           width: 32,
           height: 32,
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: theme.colorScheme.surface.withValues(alpha: 0.8),
-            shape: BoxShape.circle,
-            boxShadow: [
+            shadows: [
               BoxShadow(
                 color: Colors.black.withValues(alpha: 0.1),
                 blurRadius: 4,
               ),
             ],
+            shape: context.shapes.circle(),
           ),
-          child: Icon(
-            icon,
-            size: 20,
-            color: theme.colorScheme.onSurface,
-          ),
+          child: Icon(icon, size: 20, color: theme.colorScheme.onSurface),
         ),
       ),
     );
@@ -500,18 +570,20 @@ class _DotsIndicator extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.center,
       children: List.generate(count, (index) {
         final isActive = index == currentIndex;
-        return GestureDetector(
+        return ContentTapTarget(
           onTap: () => onTap(index),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 250),
             margin: const EdgeInsets.symmetric(horizontal: 3),
             width: isActive ? 20.0 : 8.0,
             height: 8.0,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(4),
+            decoration: ShapeDecoration(
               color: isActive
                   ? theme.colorScheme.primary
                   : theme.colorScheme.outlineVariant,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(4),
+              ),
             ),
           ),
         );

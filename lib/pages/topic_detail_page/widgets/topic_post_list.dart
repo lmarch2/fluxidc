@@ -1,13 +1,17 @@
 import 'dart:async' show Timer;
+import 'package:common_ui/common_ui.dart';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+
 import '../../../utils/idle_task.dart';
+
 import 'package:app_icons/app_icons.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:positioned_sliver_list/positioned_sliver_list.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
+
 import '../../../l10n/s.dart';
 import '../../../models/topic.dart';
 import '../../../models/pending_post.dart';
@@ -16,55 +20,59 @@ import '../../../services/toast_service.dart';
 import '../../../utils/frame_jank_monitor.dart';
 import '../../../utils/responsive.dart';
 import '../../../utils/scroll_busy_signal.dart';
+import '../../../utils/scroll_semantics.dart';
 import '../../../utils/time_utils.dart';
-import '../../../widgets/common/anchor_guard_sliver.dart';
+import '../controllers/topic_detail_controller.dart'
+    show PostSegmentRange, topicPostListLeadingItemCount;
+import '../../../widgets/common/positioned_stream_list.dart';
 import '../../../widgets/post/post_item/widgets/post_voting_answer_header.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
 import 'package:fluxdo_render/fluxdo_render.dart'
     show
         BlockNode,
+        GlyphPrebaker,
         HeadingAnchorRegistry,
         HeadingAnchorScope,
         HtmlChunk,
         ParagraphWarmup,
-        ParagraphWarmupProbe;
+        ParagraphWarmupScope,
+        ParagraphWarmupTracker,
+        ScrollReplayScope,
+        TableWarmupCursor;
+
 import '../../../widgets/post/post_item/post_item.dart';
 import '../../../widgets/post/post_item/render_parse_cache.dart';
 import '../../../widgets/post/post_item/segmented_long_post.dart';
+import '../../../widgets/post/post_interaction_scope.dart';
+import '../../../widgets/post/post_typography.dart';
 import '../../../widgets/post/small_action_item.dart' show PostTypes;
 import '../../../widgets/post/quote_image_scope.dart';
 import 'topic_detail_header.dart';
 import 'shared_issue_button.dart';
 import 'topic_more_topics.dart';
+import 'topic_status_notices.dart';
 import 'typing_indicator.dart';
 import 'pending_posts_section.dart';
-import 'private_message_participants.dart';
+import 'topic_bottom_bar.dart';
+import 'table_slice_keep_alive.dart';
 
 /// 话题帖子列表
 /// 负责构建 CustomScrollView 及其 Slivers
 ///
-/// Before-center 和 after-center 帖子使用 SliverList.builder 实现虚拟化：
-/// Flutter 会在 item 离开 viewport + cacheExtent 范围时自动 dispose 对应 widget，
-/// 释放视频播放器、WebView 等资源。
-/// 长帖子内部的 HTML 分块由 ChunkedHtmlContent 的 Column + SelectionArea 处理，
-/// 保留跨块文本选择能力。
+/// 帖子分块、标题和推荐区共享一个正向虚拟列表。
+/// 引擎负责动态高度锚定和精确索引定位，离开缓存范围的媒体照常回收。
 class TopicPostList extends StatefulWidget {
   final TopicDetail detail;
   final AutoScrollController scrollController;
-  final GlobalKey centerKey;
+  final ListController listController;
+  final int positionRevision;
   final GlobalKey headerKey;
 
-  /// 视口 anchor（0 = center 顶对齐；>0 时 center 零点下移，
-  /// 用于目标帖靠近话题末尾时的底部贴齐）
-  final double viewportAnchor;
   final int? selectedPostNumber;
   final int? highlightPostNumber;
   final bool isLoggedIn;
-  final int? removingPrivateMessageParticipantId;
-  final String? removingPrivateMessageGroupName;
-  final ValueChanged<TopicUser>? onRemovePrivateMessageParticipant;
-  final ValueChanged<TopicGroup>? onRemovePrivateMessageGroup;
-  final VoidCallback? onInvitePrivateMessageParticipants;
+  final VoidCallback? onShowMembers;
   final bool hasMoreBefore;
   final bool hasMoreAfter;
 
@@ -76,9 +84,12 @@ class TopicPostList extends StatefulWidget {
   final ValueListenable<bool> loadPreviousFailedListenable;
   final VoidCallback? onRetryLoadMore;
   final VoidCallback? onRetryLoadPrevious;
-  final int centerPostIndex;
+  final int initialPostIndex;
   final int? dividerPostIndex;
   final void Function(int postNumber) onFirstVisiblePostChanged;
+
+  /// 以楼层为单位的连续阅读位置。楼层顶部为起点，楼内按视线的位置推进。
+  final ValueChanged<double>? onReadingProgress;
   final void Function(Set<int> visiblePostNumbers)? onVisiblePostsChanged;
   final void Function(Map<int, int>)? onScrollIndexMappingChanged;
   final void Function(Map<int, int>)? onScrollIndexToPostNumberChanged;
@@ -98,6 +109,7 @@ class TopicPostList extends StatefulWidget {
   /// 图片引用回调（长按图片 → 引用）
   final void Function(String quote, Post post)? onQuoteImage;
   final bool Function(ScrollNotification) onScrollNotification;
+  final VoidCallback? onLayoutChanged;
   final ValueChanged<double>? onPointerScroll;
 
   /// Gap 回调（拉黑用户帖子加载）
@@ -116,6 +128,13 @@ class TopicPostList extends StatefulWidget {
   /// 待审核回复操作回调(撤回 / 撤回并重新编辑);任一为 null 则不显示待审块
   final void Function(PendingPost pending)? onWithdrawPendingPost;
   final void Function(PendingPost pending)? onWithdrawAndEditPendingPost;
+
+  /// 帖子流读到底后的内联回复入口（宽屏阅读栏形态下提供）
+  final Widget? trailingReplyEntry;
+
+  /// 额外的末尾留白（宽屏停靠编辑器打开时的高度），编辑器开着也能把
+  /// 最后的帖子滚到它上方
+  final ValueListenable<double>? extraBottomInset;
 
   /// 高亮指定用户的 boost（从 boost 通知跳转时使用）
   final String? highlightBoostUsername;
@@ -138,20 +157,16 @@ class TopicPostList extends StatefulWidget {
     super.key,
     required this.detail,
     required this.scrollController,
-    required this.centerKey,
+    required this.listController,
+    required this.positionRevision,
     required this.headerKey,
-    this.viewportAnchor = 0.0,
     required this.selectedPostNumber,
     required this.highlightPostNumber,
     this.highlightBoostUsername,
     this.hideHeaderTitle = false,
     this.canAssignPost = false,
     required this.isLoggedIn,
-    this.removingPrivateMessageParticipantId,
-    this.removingPrivateMessageGroupName,
-    this.onRemovePrivateMessageParticipant,
-    this.onRemovePrivateMessageGroup,
-    this.onInvitePrivateMessageParticipants,
+    this.onShowMembers,
     required this.hasMoreBefore,
     required this.hasMoreAfter,
     required this.loadingPreviousListenable,
@@ -160,9 +175,10 @@ class TopicPostList extends StatefulWidget {
     required this.loadPreviousFailedListenable,
     this.onRetryLoadMore,
     this.onRetryLoadPrevious,
-    required this.centerPostIndex,
+    required this.initialPostIndex,
     required this.dividerPostIndex,
     required this.onFirstVisiblePostChanged,
+    this.onReadingProgress,
     this.onVisiblePostsChanged,
     this.onScrollIndexMappingChanged,
     this.onScrollIndexToPostNumberChanged,
@@ -179,6 +195,7 @@ class TopicPostList extends StatefulWidget {
     this.onQuoteSelection,
     this.onQuoteImage,
     required this.onScrollNotification,
+    this.onLayoutChanged,
     this.onPointerScroll,
     this.onFillGapBefore,
     this.onFillGapAfter,
@@ -187,6 +204,8 @@ class TopicPostList extends StatefulWidget {
     this.onShowPostDetail,
     this.onWithdrawPendingPost,
     this.onWithdrawAndEditPendingPost,
+    this.trailingReplyEntry,
+    this.extraBottomInset,
     this.isActivitySort = false,
     this.onAnswerSortChanged,
     this.headingAnchorRegistry,
@@ -197,14 +216,32 @@ class TopicPostList extends StatefulWidget {
 }
 
 class _TopicPostListState extends State<TopicPostList> {
+  final _tableWindow = TableSliceWindow();
+
+  void _onItemPositionsChanged() {
+    if (!mounted) return;
+    if (_hasTableSlices) {
+      _tableWindow.update(
+        widget.listController.itemPositions.value,
+        scrolling:
+            scrollController.hasClients &&
+            scrollController.position.isScrollingNotifier.value,
+      );
+    }
+    _updateFirstVisiblePost();
+    // 精确跳转和高度修正发生在布局期，不发 ScrollController 通知。
+    // 同步通知宿主检查分页边界、标题可见性和阅读进度。
+    widget.onLayoutChanged?.call();
+  }
+
   int? _lastReportedPostNumber;
-  bool _isThrottled = false;
+  Map<int, PostSegmentRange> _segmentRanges = const {};
+  ({List<int> stream, int id, int? nextId, int start, int end})? _readingRange;
 
   /// TYPING 诊断日志去重:上次记录的 typing 人数(见 build 内 Consumer)
   int? _lastLoggedTypingCount;
   List<_PostRenderSegment> _renderSegments = const [];
   Map<int, int> _postIndexToScrollIndex = const {};
-  Map<int, int> _scrollIndexToPostNumber = const {};
 
   /// segments 记忆化依据：posts / gaps 均为不可变数据(riverpod 状态更新
   /// 总是换新实例)，身份不变即内容不变，build 时可跳过整个重建
@@ -214,10 +251,6 @@ class _TopicPostListState extends State<TopicPostList> {
   /// postNumber → postIndex 反查表（避免 indexWhere 线性查找）
   Map<int, int> _postNumberToIndex = const {};
 
-  /// segments 结构签名:增删帖/翻页/gap 填充/长帖分块数变化都会改变它,
-  /// 锚定哨兵据此作废基线(sliver child 按 index 复用,结构变化 = 同一
-  /// RenderBox 换内容,不能再按旧基线修正)。纯数据更新(点赞等)不改。
-  int _segmentsStructureHash = 0;
   final Map<int, _LongPostRenderCacheEntry> _longPostRenderCache = {};
 
   /// shortPost 段的 widget 实例缓存(key: post.id):构建输入未变化时
@@ -232,102 +265,72 @@ class _TopicPostListState extends State<TopicPostList> {
   /// 长帖正文 chunk 的 widget 实例缓存(key: (post.id, chunkIndex)),
   /// 语义同上;data 实例由 [_longPostDataFor] 的内容签名保证稳定。
   final Map<(int, int), _ChunkWidgetCacheEntry> _chunkWidgetCache = {};
-
-  /// 渐进物化上限(段数,null = 不限制)。before/after 两条 SliverList
-  /// 各一份:翻页只发生在一侧,单值会误截另一侧已物化的段。
-  ///
-  /// 生产归因日志:数据到达帧一次物化 viewport+cacheExtent 内的 8~10 帖,
-  /// build 25~29ms(120Hz 预算 8.3ms)。两个时机启用:
-  /// - 挂载初期:首帧 2 段起步;滚动繁忙时每帧 +1,空闲时 +2,
-  ///   追平即置 null。列表只向外增长,已布局项不动、零跳变。
-  /// - 翻页落地:尾部追加/头部插入大量新段时对新增侧重启(旧段数 +
-  ///   当前步长起步,cap ≥ 旧 childCount,已物化段绝不被卸载),见
-  ///   [_maybeStartPagingMaterialize];gap 填充/整页替换不启用。
-  int? _materializeCapBefore;
-  int? _materializeCapAfter;
-  bool _materializeTicking = false;
-  static const int _materializeBusyStep = 1;
-  static const int _materializeIdleStep = 2;
-  static const int _materializeMinPagingSegments = 8;
-
-  int get _currentMaterializeStep =>
-      ScrollBusySignal.isBusy ? _materializeBusyStep : _materializeIdleStep;
-
-  PrivateMessageParticipants _buildPrivateMessageParticipants(
-    PrivateMessageParticipantsLocation location,
-  ) {
-    return PrivateMessageParticipants.fromDetail(
-      location: location,
-      detail: detail,
-      removingParticipantId: widget.removingPrivateMessageParticipantId,
-      removingGroupName: widget.removingPrivateMessageGroupName,
-      onRemoveParticipant: widget.onRemovePrivateMessageParticipant,
-      onRemoveGroup: widget.onRemovePrivateMessageGroup,
-      onInvite: widget.onInvitePrivateMessageParticipants,
-    );
-  }
-
-  void _scheduleMaterializeStep() {
-    if (_materializeTicking) return;
-    _materializeTicking = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _materializeTicking = false;
-      if (!mounted) return;
-      final centerScrollIndex =
-          _postIndexToScrollIndex[widget.centerPostIndex] ?? 0;
-      final step = _currentMaterializeStep;
-      var advanced = false;
-
-      final capBefore = _materializeCapBefore;
-      if (capBefore != null) {
-        if (capBefore >= centerScrollIndex) {
-          // childCount 已是全量(min 取总数),置 null 无需重建
-          _materializeCapBefore = null;
-        } else {
-          _materializeCapBefore = capBefore + step;
-          advanced = true;
-        }
-      }
-
-      final capAfter = _materializeCapAfter;
-      if (capAfter != null) {
-        final afterTotal = _renderSegments.length - centerScrollIndex;
-        if (capAfter >= afterTotal) {
-          _materializeCapAfter = null;
-        } else {
-          _materializeCapAfter = capAfter + step;
-          advanced = true;
-        }
-      }
-
-      if (advanced) {
-        setState(() {});
-        _scheduleMaterializeStep();
-      }
-    });
-  }
+  final _interactionSegments = PostInteractionSegments();
 
   @override
   void initState() {
     super.initState();
-    // 首屏渐进物化:顶部/跳转进入都启用。跳转进入时 center 在 after
-    // 列表 index 0、before 列表 index 0 离 center 最近 —— cap 截断的
-    // 都是两侧**远端**,center 及近邻首帧即物化,定位不受影响。
-    _materializeCapBefore = _materializeIdleStep;
-    _materializeCapAfter = _materializeIdleStep;
-    _scheduleMaterializeStep();
-    // 首帧渲染后触发一次可见性检测，确保进入页面时即上报阅读状态
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _updateFirstVisiblePost();
-      }
-    });
+    widget.listController.itemPositions.addListener(_onItemPositionsChanged);
+    _listenToPreviousLoading();
+    // 新列表首帧会发布位置。复用控制器且位置不变时不会重复发布，补报一次。
+    if (widget.listController.itemPositions.value.isNotEmpty) {
+      _tableWindow.update(
+        widget.listController.itemPositions.value,
+        scrolling: false,
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          final items = widget.listController.computeItemPositions();
+          if (items != null) _updateFirstVisiblePost(items);
+        }
+      });
+    }
     // 滚动回跳探针:捕捉"滚动中内容被反向拉回"。单帧内 offset 反向
     // 跳变通常来自布局高度记账不一致触发的 scroll offset correction
-    // (双向列表 before-center 楼层重挂载时高度与上次不同等)。
+    // (如重挂载的媒体尺寸与缓存中的高度不同)。
     // 事件经 FrameJankMonitor 汇入诊断时间轴(监控关闭时零输出),
     // listener 本体每帧只做几次数值比较,release 常驻注册无碍。
     widget.scrollController.addListener(_scrollJumpProbe);
+  }
+
+  late Listenable _previousLoadingChanges;
+
+  void _listenToPreviousLoading() {
+    _previousLoadingChanges = Listenable.merge([
+      widget.loadingPreviousListenable,
+      widget.loadPreviousFailedListenable,
+    ]);
+    _previousLoadingChanges.addListener(_onPreviousLoadingChanged);
+  }
+
+  void _onPreviousLoadingChanged() {
+    final controller = widget.listController;
+    if (!controller.isAttached || controller.numberOfItems == 0) return;
+    // 空闲时页首行高度为 0，离开缓存后可能不再挂载。
+    // 从列表外使高度缓存失效，下一轮加载和失败重试才能重新显示。
+    controller.invalidateExtent(0);
+  }
+
+  @override
+  void didUpdateWidget(covariant TopicPostList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.listController != oldWidget.listController) {
+      oldWidget.listController.itemPositions.removeListener(
+        _onItemPositionsChanged,
+      );
+      widget.listController.itemPositions.addListener(_onItemPositionsChanged);
+      _tableWindow.update(
+        widget.listController.itemPositions.value,
+        scrolling: false,
+      );
+    }
+    if (widget.loadingPreviousListenable !=
+            oldWidget.loadingPreviousListenable ||
+        widget.loadPreviousFailedListenable !=
+            oldWidget.loadPreviousFailedListenable) {
+      _previousLoadingChanges.removeListener(_onPreviousLoadingChanged);
+      _listenToPreviousLoading();
+    }
   }
 
   double? _probeLastPixels;
@@ -394,7 +397,13 @@ class _TopicPostListState extends State<TopicPostList> {
 
   @override
   void dispose() {
+    _previousLoadingChanges.removeListener(_onPreviousLoadingChanged);
+    widget.listController.itemPositions.removeListener(_onItemPositionsChanged);
+    _tableWindow.dispose();
     widget.scrollController.removeListener(_scrollJumpProbe);
+    _cancelWarmUp();
+    _glyphBaker.dispose();
+    _warmupTracker.reset();
     _parseWarmUpRetry?.cancel();
     super.dispose();
   }
@@ -402,7 +411,6 @@ class _TopicPostListState extends State<TopicPostList> {
   // 便捷 getter，简化 widget.xxx 访问
   TopicDetail get detail => widget.detail;
   AutoScrollController get scrollController => widget.scrollController;
-  GlobalKey get centerKey => widget.centerKey;
   GlobalKey get headerKey => widget.headerKey;
   int? get selectedPostNumber => widget.selectedPostNumber;
   int? get highlightPostNumber => widget.highlightPostNumber;
@@ -411,7 +419,7 @@ class _TopicPostListState extends State<TopicPostList> {
   bool get hasMoreAfter => widget.hasMoreAfter;
   VoidCallback? get onRetryLoadMore => widget.onRetryLoadMore;
   VoidCallback? get onRetryLoadPrevious => widget.onRetryLoadPrevious;
-  int get centerPostIndex => widget.centerPostIndex;
+  int get initialPostIndex => widget.initialPostIndex;
   int? get dividerPostIndex => widget.dividerPostIndex;
   void Function(int postNumber) get onJumpToPost => widget.onJumpToPost;
   void Function(Post? replyToPost, {String? initialContent}) get onReply =>
@@ -448,12 +456,9 @@ class _TopicPostListState extends State<TopicPostList> {
   /// - 接近底部的最后一个视口距离内，eyeline 逐渐从顶部移向底部
   /// - 滚到最底时，eyeline 在视口底部，确保能显示最后一个帖子
   /// 这使得进度指示器在整个滚动过程中平滑过渡，无需硬编码特殊情况。
-  void _updateFirstVisiblePost() {
+  void _updateFirstVisiblePost([List<ItemPosition>? initialItems]) {
     final posts = detail.postStream.posts;
     if (posts.isEmpty) return;
-
-    final tagMap = scrollController.tagMap;
-    if (tagMap.isEmpty) return;
 
     if (!scrollController.hasClients) return;
     final position = scrollController.position;
@@ -463,11 +468,25 @@ class _TopicPostListState extends State<TopicPostList> {
     // closest 兜底必命中它 —— 进度条瞬跳到 N/N(或视口顶帖),回弹才
     // 恢复;visiblePosts 误报更会经 screenTrack 把末帖标记已读,污染
     // 服务端 lastRead。回界后滚动通知会再次触发本方法,无需补偿。
-    if (position.outOfRange) return;
+    if (!position.hasContentDimensions || position.outOfRange) return;
     final viewportHeight = position.viewportDimension;
+    final items = initialItems ?? widget.listController.itemPositions.value;
+    if (items.isEmpty) return;
+    // 列表已在布局后给出可见项相对于视口的位置。全局工具栏只需换算一次，
+    // 不再逐个向根节点查询挂载项的变换矩阵，也不计入预热或保活的离屏分段。
+    final viewport = context.findRenderObject();
+    if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize) {
+      return;
+    }
+    final viewportTop = viewport.localToGlobal(Offset.zero).dy;
+    if (!viewportTop.isFinite) return;
 
-    // 视口可见区域的上下边界
-    final topBoundary = kToolbarHeight + MediaQuery.of(context).padding.top;
+    // 视口可见区域的上下边界（在回调中仅瞬时读取顶部安全区，避免给整棵列表 State
+    // 注册全量 MediaQuery/padding 依赖导致软键盘动画每帧触发列表重建）
+    final topPadding =
+        context.getInheritedWidgetOfExactType<MediaQuery>()?.data.padding.top ??
+        MediaQuery.paddingOf(context).top;
+    final topBoundary = kToolbarHeight + topPadding;
     final bottomBoundary = viewportHeight;
 
     // === 计算 eyeline 位置 ===
@@ -489,95 +508,115 @@ class _TopicPostListState extends State<TopicPostList> {
     }
 
     // === 找到 eyeline 所在的帖子并收集可见帖子 ===
-    int? eyelinePostIndex;
+    int? readingSegment;
+    double withinSegment = 0;
     final visiblePostNumbers = <int>{};
     double closestDistance = double.infinity;
-    int? closestPostIndex;
 
-    for (final entry in tagMap.entries) {
-      final postNumber = _scrollIndexToPostNumber[entry.key];
-      if (postNumber == null) continue;
+    for (final item in items) {
+      final index = item.index - topicPostListLeadingItemCount;
+      if (index < 0 || index >= _renderSegments.length) continue;
 
-      final ctx = entry.value.context;
-      if (!ctx.mounted) continue;
-
-      // ctx.mounted 仅意味着 element 不为 null,但 inactive 状态下
-      // (element 已从树中拆除,等待 unmount) findRenderObject 仍会抛
-      // "Cannot get renderObject of inactive element"。
-      // 唯一可靠的做法是 try-catch + 跳过,避免一条死 tag 中断整个循环
-      // 让进度卡在最后一次成功的 post。
-      final RenderBox? renderBox;
-      try {
-        renderBox = ctx.findRenderObject() as RenderBox?;
-      } catch (_) {
-        continue;
-      }
-      if (renderBox == null || !renderBox.hasSize || !renderBox.attached) {
-        continue;
-      }
-
-      final topY = renderBox.localToGlobal(Offset.zero).dy;
-      final bottomY = topY + renderBox.size.height;
+      final topY = viewportTop + item.itemLeadingEdge * viewportHeight;
+      final bottomY = viewportTop + item.itemTrailingEdge * viewportHeight;
 
       // 收集可见帖子（帖子与视口有交集）
       if (topY < viewportHeight && bottomY > topBoundary) {
-        visiblePostNumbers.add(postNumber);
+        visiblePostNumbers.add(_renderSegments[index].post.postNumber);
       }
 
-      // 帖子包含 eyeline → 即为当前帖子
-      if (topY <= eyeline && bottomY > eyeline) {
-        eyelinePostIndex = _postNumberToIndex[postNumber];
-      }
-
-      // 记录距 eyeline 最近的帖子（兜底用）
+      // 优先取包含视线的段，帖子间隙与底部留白取最近的一段。
       final distance = topY > eyeline
           ? topY - eyeline
           : (bottomY < eyeline ? eyeline - bottomY : 0.0);
-      if (distance < closestDistance) {
+      if (distance < closestDistance ||
+          (topY <= eyeline && eyeline < bottomY)) {
         closestDistance = distance;
-        closestPostIndex = _postNumberToIndex[postNumber];
+        readingSegment = index;
+        final height = bottomY - topY;
+        withinSegment = height > 0
+            ? ((eyeline - topY) / height).clamp(0.0, 1.0)
+            : 0;
       }
     }
-
-    // 没有帖子包含 eyeline 时（如处于帖子间隙或底部留白），取最近的帖子
-    eyelinePostIndex ??= closestPostIndex;
 
     // 通知可见帖子变化（用于 screenTrack）
     if (visiblePostNumbers.isNotEmpty) {
       onVisiblePostsChanged?.call(visiblePostNumbers);
     }
 
-    if (eyelinePostIndex != null) {
-      final reportPostNumber = posts[eyelinePostIndex].postNumber;
-
-      // 防止重复报告相同的帖子
-      if (reportPostNumber != _lastReportedPostNumber) {
-        _lastReportedPostNumber = reportPostNumber;
-        widget.onFirstVisiblePostChanged(reportPostNumber);
+    if (readingSegment != null) {
+      final number = _renderSegments[readingSegment].post.postNumber;
+      if (number != _lastReportedPostNumber) {
+        _lastReportedPostNumber = number;
+        widget.onFirstVisiblePostChanged(number);
       }
     }
+    _reportReadingProgress(position, readingSegment, withinSegment);
   }
 
-  /// 处理滚动通知，同时更新可见帖子
-  bool _handleScrollNotification(ScrollNotification notification) {
-    // 先调用原有的滚动通知处理
-    final result = onScrollNotification(notification);
+  void _reportReadingProgress(
+    ScrollPosition position,
+    int? segmentIndex,
+    double withinSegment,
+  ) {
+    final report = widget.onReadingProgress;
+    final stream = detail.postStream.stream;
+    if (report == null || stream.isEmpty) return;
+    // 可见区域可能全是话题标题或帖后的推荐区，仍要能到达进度两端。
+    if (!hasMoreAfter && position.pixels >= position.maxScrollExtent) {
+      report(stream.length.toDouble());
+      return;
+    }
+    if (!hasMoreBefore && position.pixels <= position.minScrollExtent) {
+      report(0);
+      return;
+    }
+    if (segmentIndex == null) return;
+    final segment = _renderSegments[segmentIndex];
+    final post = segment.post;
+    final posts = detail.postStream.posts;
+    final nextIndex = segment.postIndex + 1;
+    final nextId = nextIndex < posts.length ? posts[nextIndex].id : null;
+    // 同一楼内逐帧复用索引。遇到屏蔽楼层时，连续衔接到下一篇可见帖子。
+    var range = _readingRange;
+    if (range == null ||
+        !identical(range.stream, stream) ||
+        range.id != post.id ||
+        range.nextId != nextId) {
+      final start = stream.indexOf(post.id);
+      if (start < 0) return;
+      var end = start + 1;
+      if (nextId != null && (end >= stream.length || stream[end] != nextId)) {
+        final next = stream.indexOf(nextId);
+        if (next >= 0) end = next;
+      }
+      range = _readingRange = (
+        stream: stream,
+        id: post.id,
+        nextId: nextId,
+        start: start,
+        end: end,
+      );
+    }
 
-    // 在滚动更新时检测可见帖子（节流 16ms）
-    if (notification is ScrollUpdateNotification && !_isThrottled) {
-      _isThrottled = true;
-      Future.delayed(const Duration(milliseconds: 16), () {
-        if (mounted) {
-          _isThrottled = false;
-          _updateFirstVisiblePost();
-        }
-      });
+    // 长帖的段可能已被回收，用稳定的段序号衔接各段的实测位置。
+    final segments = _segmentRanges[post.postNumber]!;
+    final count = segments.lastScrollIndex - segments.firstScrollIndex + 1;
+    final throughPost =
+        (segmentIndex - segments.firstScrollIndex + withinSegment) / count;
+    final start = segment.postIndex == 0 && !hasMoreBefore ? 0 : range.start;
+    final end = nextId == null && !hasMoreAfter ? stream.length : range.end;
+    report(start + (end - start) * throughPost);
+  }
+
+  /// 可见性由引擎布局后的 itemPositions 统一更新。
+  bool _handleScrollNotification(ScrollNotification notification) {
+    ScrollBusySignal.onScrollNotification(notification);
+    final result = onScrollNotification(notification);
+    if (notification is ScrollStartNotification) {
+      _cancelWarmUp();
     } else if (notification is ScrollEndNotification) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _updateFirstVisiblePost();
-        }
-      });
       _scheduleChunkWarmUp();
     }
 
@@ -585,25 +624,52 @@ class _TopicPostListState extends State<TopicPostList> {
   }
 
   /// 滚动停下后空闲预热,两级流水(单 idle task 只做一小步,不与滚动帧
-  /// 抢主线程;新滚动开始 _warmUpGeneration 递增即全部停):
+  /// 抢主线程;新滚动开始 _warmUpGeneration 递增并取消在途任务):
   ///
   /// 1. **chunk 预解析**(原有):把已进列表的长帖中尚未解析的 chunk
   ///    逐块解析(1-3ms/块),再滚到时 parse 命中 RenderParseCache;
-  /// 2. **段落预 flatten + 预排版**(笔2 新增):对滚动方向前方的楼层,
-  ///    把顶层段落 flatten 进 FlattenCache、纯文字段落排版进
-  ///    ParagraphLayoutCache —— 首次滚到也全程查表(直绘零排版)。
-  ///    缓存 key 经 ParagraphWarmupProbe 探针取自真实挂载(theme/
-  ///    baseStyle/env/宽度全同源,不手工重建);探针未收敛(首屏尚无
-  ///    直绘块挂载)则本轮只跑第 1 级。
+  /// 2. **段落与表格预排版**：对视口前方的段落和表格分批测列宽、
+  ///    展平和排版，交互对象留给实际挂载的组件。
+  ///    缓存 key 经本列表专属 [ParagraphWarmupTracker] 取自当前页真实挂载
+  ///    (theme/baseStyle/env/宽度全同源,不与上一页互相污染)。
   int _warmUpGeneration = 0;
+  IdleTaskHandle? _pendingWarmUpHandle;
+  final ParagraphWarmupTracker _warmupTracker = ParagraphWarmupTracker();
+  final GlyphPrebaker _glyphBaker = GlyphPrebaker(
+    shouldDefer: () => isIdleTaskUserInteracting,
+  );
+  Object? _lastWarmupEnvKey;
 
-  /// 段落预热游标:(postId, nodeIndex);楼层列表变化后从头再扫
+  /// 段落预热游标:(postId, nodeIndex);楼层列表或布局环境变化后从头再扫
   /// (已热的段落是缓存命中,重扫只付查表成本)。
   int? _warmPostCursor;
   int _warmNodeCursor = 0;
+  TableWarmupCursor? _tableCursor;
+  bool _hasTableSlices = false;
+  int _warmFromSegment = 0;
+
+  void _cancelWarmUp() {
+    _warmUpGeneration++;
+    _tableCursor = null;
+    _pendingWarmUpHandle?.cancel();
+    _pendingWarmUpHandle = null;
+    _glyphBaker.clear();
+  }
 
   void _scheduleChunkWarmUp() {
+    _pendingWarmUpHandle?.cancel();
+    _pendingWarmUpHandle = null;
     final generation = ++_warmUpGeneration;
+    final visible = widget.listController.itemPositions.value;
+    final start = !_hasTableSlices || visible.isEmpty
+        ? 0
+        : visible.last.index + 1 - topicPostListLeadingItemCount;
+    if (_warmFromSegment != start) {
+      _warmFromSegment = start;
+      _warmPostCursor = null;
+      _warmNodeCursor = 0;
+    }
+    _tableCursor = TableWarmupCursor();
     void step() {
       if (!mounted || generation != _warmUpGeneration) return;
       // ---- 级 1:未解析 chunk ----
@@ -619,13 +685,11 @@ class _TopicPostListState extends State<TopicPostList> {
         // scheduleIdleTask 是我们自己包的安全版:Flutter 3.44 的
         // SchedulerBinding.scheduleTask(idle) 撞上持续动画会让事件循环
         // 忙等活锁(Windows 上表现为窗口卡死),原生 scheduleTask 不能用。
-        scheduleIdleTask(
-          () {
-            pending!.warmUpOneChunk();
-            step();
-          },
-          isCanceled: () => !mounted || generation != _warmUpGeneration,
-        );
+        _pendingWarmUpHandle = scheduleIdleTask(() {
+          _pendingWarmUpHandle = null;
+          pending!.warmUpOneChunk();
+          step();
+        }, isCanceled: () => !mounted || generation != _warmUpGeneration);
         return;
       }
       // ---- 级 2:方向前方楼层的段落 flatten + 排版 ----
@@ -638,8 +702,14 @@ class _TopicPostListState extends State<TopicPostList> {
   /// 段落预热一步:取滚动方向前方(向下读 = 当前楼层之后)最近的
   /// 未热完楼层,预热其顶层段落;单步预算 4ms,步进由 idle task 驱动。
   void _scheduleParagraphWarmUp(int generation) {
-    final snapshot = ParagraphWarmupProbe.snapshot();
+    final snapshot = _warmupTracker.snapshot();
     if (snapshot == null) return; // 探针未收敛,等下次滚动停止再试
+    final envKey = snapshot.environmentKey;
+    if (_lastWarmupEnvKey != envKey) {
+      _lastWarmupEnvKey = envKey;
+      _warmPostCursor = null;
+      _warmNodeCursor = 0;
+    }
     final posts = detail.postStream.posts;
     if (posts.isEmpty) return;
 
@@ -653,8 +723,17 @@ class _TopicPostListState extends State<TopicPostList> {
     // scheduleIdleTask 是我们自己包的安全版,原因见 _scheduleChunkWarmUp
     // 顶部注释(原生 SchedulerBinding.scheduleTask(idle) 撞持续动画会
     // 活锁)。
-    scheduleIdleTask(
-      () {
+    _pendingWarmUpHandle = scheduleIdleTask(() {
+      _pendingWarmUpHandle = null;
+      // 每次真正执行前再取一次本页实时快照，防止等待期间窗口/主题已变化
+      final currentSnapshot = _warmupTracker.snapshot();
+      if (currentSnapshot == null) return;
+      final currentEnvKey = currentSnapshot.environmentKey;
+      if (_lastWarmupEnvKey != currentEnvKey) {
+        _lastWarmupEnvKey = currentEnvKey;
+        _warmPostCursor = null;
+        _warmNodeCursor = 0;
+      }
       // 找目标楼层:游标楼层仍有效则续,否则从 startIndex 起第一个
       // 已有解析产物的楼层(不为预热触发解析 —— 短帖解析很便宜但
       // 语义上归级 1/首建;这里只吃现成 AST)。
@@ -684,23 +763,21 @@ class _TopicPostListState extends State<TopicPostList> {
 
       final next = ParagraphWarmup.warmParagraphs(
         nodes: nodes,
-        ctx: snapshot,
+        ctx: currentSnapshot,
         context: context,
-        // 预热产物按 (inlines 身份, style, theme) 进全局缓存,handler 用
-        // 共享 static(emoji/mention/localDate/math/download)+ 无 post
-        // 语境的兜底即可 —— 挂载时若 handler 语义不同也不影响:内容同
-        // 身份 → 命中的是 span/排版,recognizer 行为经 mount 桥现取活
-        // context,linkHandler 闭包冻结的 post.id 仅用于点击追踪,预热
-        // 段落全部来自「该 post 自己的 AST」,forPost 语义一致。
         totalImagesInPost: 0,
+        glyphBaker: _glyphBaker,
+        tableCursor: _tableCursor,
+        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
         startIndex: _warmNodeCursor,
         budgetMicros: 4000,
       );
       if (next == -1) {
         // 本楼层热完,游标移到下一楼层(下一步找)。
         final idx = posts.indexWhere((p) => p.id == postId);
-        _warmPostCursor =
-            (idx >= 0 && idx + 1 < posts.length) ? posts[idx + 1].id : null;
+        _warmPostCursor = (idx >= 0 && idx + 1 < posts.length)
+            ? posts[idx + 1].id
+            : null;
         _warmNodeCursor = 0;
         if (_warmPostCursor == null) return; // 到底了
       } else {
@@ -708,22 +785,25 @@ class _TopicPostListState extends State<TopicPostList> {
         _warmNodeCursor = next;
       }
       _scheduleParagraphWarmUp(generation); // 下一 idle 步
-      },
-      isCanceled: () => !mounted || generation != _warmUpGeneration,
-    );
+    }, isCanceled: () => !mounted || generation != _warmUpGeneration);
   }
 
   /// 楼层的现成 AST(只取已解析的,不触发解析):
   /// - 短帖:RenderParseCache.shortPost(命中即回;未解析过的短帖
   ///   解析本身 1-3ms,顺带做了也无妨 —— shortPost 内部会解析并缓存);
-  /// - 长帖:各 chunk 均已由级 1 热过,拼接全部 chunk 节点。
+  /// - 长帖：跳过已经看过的分段，避免后半篇停滚仍在反复预热开头的表格。
   List<BlockNode>? _warmNodesFor(Post post) {
     final longEntry = _longPostRenderCache[post.id];
     final parseData = longEntry?.newEngineData?.parseData;
     if (parseData != null) {
       if (!parseData.fullyParsed) return null; // 级 1 尚未完成,先跳过
       final all = <BlockNode>[];
-      for (var i = 0; i < parseData.chunks.length; i++) {
+      final postIndex = _postNumberToIndex[post.postNumber];
+      final header = _postIndexToScrollIndex[postIndex];
+      final start = header == null
+          ? 0
+          : (_warmFromSegment - header - 1).clamp(0, parseData.chunks.length);
+      for (var i = start; i < parseData.chunks.length; i++) {
         all.addAll(parseData.parsedChunkAt(i));
       }
       return all;
@@ -734,9 +814,8 @@ class _TopicPostListState extends State<TopicPostList> {
   String _segmentKey(_PostRenderSegment segment) {
     switch (segment.type) {
       case _PostRenderSegmentType.shortPost:
-        return 'post-${segment.post.id}';
       case _PostRenderSegmentType.longHeader:
-        return 'long-header-${segment.post.id}';
+        return 'post-${segment.post.id}';
       case _PostRenderSegmentType.longChunk:
         return 'long-chunk-${segment.post.id}-${segment.chunkIndex}';
       case _PostRenderSegmentType.longFooter:
@@ -770,8 +849,6 @@ class _TopicPostListState extends State<TopicPostList> {
       return;
     }
     final oldPosts = _segmentsSourcePosts;
-    final oldSegmentsLength = _renderSegments.length;
-    final oldIndexMap = _postIndexToScrollIndex;
     _segmentsSourcePosts = posts;
     _segmentsSourceGaps = gaps;
     // 计时归因:分页落地帧的「build 33ms 无构建记录」嫌疑之一(全量
@@ -900,20 +977,23 @@ class _TopicPostListState extends State<TopicPostList> {
     // 不再持有 widget 配置树;翻页只增不减,不受影响
     _shortPostCache.removeWhere((postId, _) => !activePostIds.contains(postId));
     _chunkWidgetCache.removeWhere((key, _) => !activePostIds.contains(key.$1));
-    var structureHash = 0;
-    for (final s in segments) {
-      structureHash = Object.hash(
-        structureHash,
-        s.type,
-        s.post.id,
-        s.chunkIndex ?? -1,
-      );
-    }
-    _segmentsStructureHash = structureHash;
     _renderSegments = segments;
     _postIndexToScrollIndex = postIndexToScrollIndex;
-    _scrollIndexToPostNumber = scrollIndexToPostNumber;
+    _segmentRanges = postSegmentRanges;
     _postNumberToIndex = postNumberToIndex;
+    _hasTableSlices = segments.any((s) => s.chunkData?.tableRows != null);
+    if (_hasTableSlices) {
+      // 首次进入长帖也利用阅读时的空闲时间，不必等用户先滑一次。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !identical(_renderSegments, segments) ||
+            !scrollController.hasClients ||
+            scrollController.position.isScrollingNotifier.value) {
+          return;
+        }
+        _scheduleChunkWarmUp();
+      });
+    }
     segmentsStopwatch.stop();
     if (segmentsStopwatch.elapsedMilliseconds >= 4) {
       FrameJankMonitor.logEvent(
@@ -925,75 +1005,16 @@ class _TopicPostListState extends State<TopicPostList> {
     widget.onScrollIndexMappingChanged?.call(postIndexToScrollIndex);
     widget.onScrollIndexToPostNumberChanged?.call(scrollIndexToPostNumber);
     widget.onPostSegmentRangesChanged?.call(postSegmentRanges);
-    _maybeStartPagingMaterialize(
-      oldPosts,
-      posts,
-      oldSegmentsLength,
-      oldIndexMap,
-    );
-  }
-
-  /// 翻页落地的渐进物化 + 新帖解析预热。
-  ///
-  /// loadMore/loadPrevious 一次落地十几帖时,落在 cacheExtent 内的新段
-  /// 会被同帧全部物化(单帖 build 6~20ms,叠加即 UI 大帧/STALL 的组成
-  /// 部分)。检测"尾部追加/头部插入"型结构变化,对新增侧重启渐进
-  /// cap:旧段数 + 当前步长起步(≥ 旧 childCount,已物化段绝不被卸载),
-  /// 滚动繁忙时每帧 +1、空闲时 +2 追平。中间 gap 填充(首尾都不变)
-  /// 与整页替换(首尾都变)不启用,维持旧行为。
-  void _maybeStartPagingMaterialize(
-    List<Post>? oldPosts,
-    List<Post> newPosts,
-    int oldSegmentsLength,
-    Map<int, int> oldIndexMap,
-  ) {
-    if (oldPosts == null || oldPosts.isEmpty || oldSegmentsLength == 0) return;
-    if (newPosts.length <= oldPosts.length) return;
-    final sameFirst = newPosts.first.id == oldPosts.first.id;
-    final sameLast = newPosts.last.id == oldPosts.last.id;
-    if (sameFirst == sameLast) return; // gap 填充(都同)/整页替换(都变)
-
-    final addedSegments = _renderSegments.length - oldSegmentsLength;
-    final fewAdded = addedSegments < _materializeMinPagingSegments;
-
-    if (sameFirst) {
-      // 尾部追加:append 不改 center 的 postIndex 与 scrollIndex
-      if (!fewAdded && _materializeCapAfter == null) {
-        final oldCenter = oldIndexMap[widget.centerPostIndex] ?? 0;
-        final oldAfterCount = oldSegmentsLength - oldCenter;
-        if (oldAfterCount >= 0) {
-          _materializeCapAfter = oldAfterCount + _currentMaterializeStep;
-          _scheduleMaterializeStep();
-          // 汇入诊断时间轴:对照 SCROLL-PROBE,定案"内容区回跳是否
-          // 与 cap 渐进窗口(extent 逐帧长全)重合"
-          FrameJankMonitor.logEvent(
-            'MATERIALIZE',
-            'after cap=$_materializeCapAfter +$addedSegments段',
-          );
-        }
-      }
-      _schedulePostParseWarmUp(newPosts.sublist(oldPosts.length));
-    } else {
-      // 头部插入:prepend 使 centerPostIndex 平移了新增帖数
-      final shift = newPosts.length - oldPosts.length;
-      if (!fewAdded && _materializeCapBefore == null) {
-        final oldCenter = oldIndexMap[widget.centerPostIndex - shift];
-        if (oldCenter != null) {
-          _materializeCapBefore = oldCenter + _currentMaterializeStep;
-          _scheduleMaterializeStep();
-          FrameJankMonitor.logEvent(
-            'MATERIALIZE',
-            'before cap=$_materializeCapBefore +$addedSegments段',
-          );
-        }
-      }
-      _schedulePostParseWarmUp(newPosts.sublist(0, shift));
+    if (oldPosts != null && posts.length > oldPosts.length) {
+      final previousIds = oldPosts.map((post) => post.id).toSet();
+      _schedulePostParseWarmUp(
+        posts.where((post) => !previousIds.contains(post.id)).toList(),
+      );
     }
   }
 
   /// 新落地帖子的解析预热:idle 时间逐帖跑 [RenderParseCache.shortPost]
-  /// (preprocess + DOM parse,单帖 1~5ms),配合渐进 cap 后,物化帧只剩
-  /// 纯 widget 构建。长帖跳过(chunk 懒解析 + 滚动停止后的
+  /// (preprocess + DOM parse,单帖 1~5ms)。长帖跳过(chunk 懒解析 + 滚动停止后的
   /// [_scheduleChunkWarmUp] 已覆盖)。新一轮落地推进 generation,旧队列
   /// 自动作废;LRU 命中即免费,与物化竞争不会重复付费。
   ///
@@ -1107,269 +1128,211 @@ class _TopicPostListState extends State<TopicPostList> {
   Widget build(BuildContext context) {
     final posts = detail.postStream.posts;
     final hasFirstPost = posts.isNotEmpty && posts.first.postNumber == 1;
+    final previousSegments = _renderSegments;
     _buildRenderSegments(posts);
-    final centerScrollIndex = _postIndexToScrollIndex[centerPostIndex] ?? 0;
-    // 锚定哨兵的结构签名:segments 结构 + center 分割点(center 变化会让
-    // before/after 两个 SliverList 的 index↔内容映射整体重排)
-    final anchorSignature = Object.hash(
-      _segmentsStructureHash,
-      centerScrollIndex,
-    );
+    final initialSegment = _postIndexToScrollIndex[initialPostIndex] ?? 0;
+    final itemKeys = <String>[
+      'load-previous',
+      'topic-header',
+      for (final segment in _renderSegments) _segmentKey(segment),
+      'pending-posts',
+      'typing',
+      'load-more',
+      'topic-status-notices',
+      'suggested-topics',
+      'bottom-padding',
+    ];
 
-    // 不再包系统 SelectionArea:正文选区全部由 FluxdoRender 自研选区承担
-    // (含未登录场景 —— toolbar 降级只留「复制」)。header/footer 等普通
-    // Widget 不创建系统选区节点,省掉手势竞技场竞争与 registrar 树维护。
-    //
-    // QuoteImageScope:图片长按菜单的「引用」handler 在 tap 时刻就近现取
-    // (flatten 产物进全局缓存后,callbacks 闭包里的冻结引用可能指向已
-    // 销毁页面的 State,见 QuoteImageScope 文档)。
-    return QuoteImageScope(
-      handler: widget.onQuoteImage,
-      child: NotificationListener<ScrollNotification>(
-      onNotification: _handleScrollNotification,
-      child: Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerSignal: (event) {
-          if (event is PointerScrollEvent) {
-            widget.onPointerScroll?.call(event.scrollDelta.dy);
-          }
-        },
-        child: CustomScrollView(
-          controller: scrollController,
-          center: centerKey,
-          anchor: widget.viewportAnchor,
-          scrollCacheExtent: ScrollCacheExtent.pixels(
-            Responsive.isMobile(context) ? 300 : 500,
-          ),
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: BouncingScrollPhysics(),
-          ),
-          slivers: [
-            // 滚动锚定哨兵(before 区):位于 center 之前 = reverse 增长区,
-            // 该区布局序从近 center 向外推进,首位哨兵最后布局,能读到
-            // 本区兄弟的新鲜位置。作用见 AnchorGuardSliver 文档。
-            AnchorGuardSliver(structureSignature: anchorSignature),
-            // 向上加载骨架屏 / 失败重试(ListenableBuilder 就地切换,
-            // 分页起止只重建这一个 sliver,不整页 rebuild)
-            if (hasMoreBefore)
-              ListenableBuilder(
-                listenable: Listenable.merge([
-                  widget.loadingPreviousListenable,
-                  widget.loadPreviousFailedListenable,
-                ]),
-                builder: (context, _) {
-                  if (widget.loadPreviousFailedListenable.value) {
-                    return SliverToBoxAdapter(
-                      child: _LoadFailedRetry(onRetry: onRetryLoadPrevious),
-                    );
-                  }
-                  if (widget.loadingPreviousListenable.value) {
-                    return SliverToBoxAdapter(
-                      child: _wrapContent(context, const _LoadMoreIndicator()),
-                    );
-                  }
-                  return const SliverToBoxAdapter(child: SizedBox.shrink());
-                },
-              ),
-
-            // 话题 Header（centerPostIndex > 0 时放在 before-center 区域）
-            if (hasFirstPost && centerPostIndex > 0)
-              SliverToBoxAdapter(
-                child: _wrapContent(
-                  context,
-                  TopicDetailHeader(
-                    detail: detail,
-                    headerKey: headerKey,
-                    showTitle: !widget.hideHeaderTitle,
-                    onVoteChanged: onVoteChanged,
-                    onNotificationLevelChanged: onNotificationLevelChanged,
-                    onJumpToPost: onJumpToPost,
-                  ),
+    final list = ParagraphWarmupScope(
+      tracker: _warmupTracker,
+      child: QuoteImageScope(
+        handler: widget.onQuoteImage,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _handleScrollNotification,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerSignal: (event) {
+              if (event is PointerScrollEvent) {
+                widget.onPointerScroll?.call(event.scrollDelta.dy);
+              }
+            },
+            child: ScrollReplayScope(
+              child: PositionedStreamList(
+                scrollController: scrollController,
+                listController: widget.listController,
+                paintItemBackgrounds: true,
+                positionKey: (
+                  detail.id,
+                  widget.positionRevision,
+                  _renderSegments.isEmpty,
                 ),
-              ),
-
-            // Before-center 帖子（SliverList.builder 实现虚拟化回收）
-            // center 之前的 sliver 向上增长，index 0 离 center 最近，需要反转映射
-            if (centerPostIndex > 0)
-              SliverList.builder(
-                // 渐进物化:cap 截断的是远离 center 的上方远端
-                itemCount: _materializeCapBefore == null
-                    ? centerScrollIndex
-                    : (_materializeCapBefore! < centerScrollIndex
-                          ? _materializeCapBefore!
-                          : centerScrollIndex),
-                itemBuilder: (context, index) {
-                  final segmentIndex = centerScrollIndex - 1 - index;
-                  return _buildSegmentItem(
-                    context,
-                    _renderSegments[segmentIndex],
-                  );
+                itemKeys: itemKeys,
+                firstAnchorIndex: hasMoreBefore
+                    ? topicPostListLeadingItemCount
+                    : 0,
+                fallbackAnchorKeys: {
+                  for (final segment in previousSegments)
+                    _segmentKey(segment): 'post-${segment.post.id}',
                 },
-              ),
-
-            // 中心帖子 + after-center 帖子（合并为一个 SliverList.builder）
-            // SliverList 不会回收最后一个 child，所以必须合并，确保 center 帖子
-            // 是多 item 列表中的一项，滚出视口后能被正常回收。
-            // centerPostIndex == 0 且有 header 时，用 SliverMainAxisGroup 将
-            // header 和帖子列表组合为 center，保证 header 默认可见。
-            if (centerPostIndex == 0 && hasFirstPost)
-              SliverMainAxisGroup(
-                key: centerKey,
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: _wrapContent(
+                initialIndex: initialPostIndex == 0 && hasFirstPost
+                    ? 0
+                    : initialSegment + topicPostListLeadingItemCount,
+                cacheExtent: Responsive.isMobile(context) ? 300 : 500,
+                warmItem: _hasTableSlices ? _isTableSlice : null,
+                itemBuilder: (context, index) {
+                  if (index == 0) {
+                    return hasMoreBefore
+                        ? _buildLoadingRow(context, previous: true)
+                        : const SizedBox.shrink();
+                  }
+                  if (index == 1) {
+                    return hasFirstPost
+                        ? _wrapContent(
+                            context,
+                            TopicDetailHeader(
+                              detail: detail,
+                              onShowMembers: widget.onShowMembers,
+                              headerKey: headerKey,
+                              showTitle: !widget.hideHeaderTitle,
+                              onVoteChanged: onVoteChanged,
+                              onNotificationLevelChanged:
+                                  onNotificationLevelChanged,
+                              onJumpToPost: onJumpToPost,
+                            ),
+                          )
+                        : const SizedBox.shrink();
+                  }
+                  final segmentIndex = index - topicPostListLeadingItemCount;
+                  if (segmentIndex < _renderSegments.length) {
+                    return _buildSegmentItem(
                       context,
-                      TopicDetailHeader(
-                        detail: detail,
-                        headerKey: headerKey,
-                        showTitle: !widget.hideHeaderTitle,
-                        onVoteChanged: onVoteChanged,
-                        onNotificationLevelChanged: onNotificationLevelChanged,
-                        onJumpToPost: onJumpToPost,
-                      ),
-                    ),
-                  ),
-                  SliverList.builder(
-                    // 首屏渐进物化:挂载初期逐帧放开(见 _materializeCap)
-                    itemCount: _materializeCapAfter == null
-                        ? _renderSegments.length
-                        : (_materializeCapAfter! < _renderSegments.length
-                              ? _materializeCapAfter!
-                              : _renderSegments.length),
-                    itemBuilder: (context, index) =>
-                        _buildSegmentItem(context, _renderSegments[index]),
-                  ),
-                ],
-              )
-            else
-              SliverList.builder(
-                key: centerKey,
-                // 渐进物化:center 是本列表 index 0,cap 截断下方远端
-                itemCount: () {
-                  final total = _renderSegments.length - centerScrollIndex;
-                  final cap = _materializeCapAfter;
-                  return cap == null || cap >= total ? total : cap;
-                }(),
-                itemBuilder: (context, index) {
-                  final segmentIndex = centerScrollIndex + index;
-                  return _buildSegmentItem(
+                      _renderSegments[segmentIndex],
+                    );
+                  }
+                  return _buildTrailingRow(
                     context,
-                    _renderSegments[segmentIndex],
+                    segmentIndex - _renderSegments.length,
                   );
                 },
-              ),
-
-            // 当前用户的待审核回复(帖子流末尾,仅本人可见;对齐官方
-            // topic 模板的 pending-posts 块)。位于分页边界内侧:还有
-            // 更多帖子未加载时不显示,避免"待审"出现在中间位置。
-            if (!hasMoreAfter &&
-                detail.pendingPosts.isNotEmpty &&
-                widget.onWithdrawPendingPost != null &&
-                widget.onWithdrawAndEditPendingPost != null)
-              SliverToBoxAdapter(
-                child: _wrapContent(
-                  context,
-                  PendingPostsSection(
-                    pendingPosts: detail.pendingPosts,
-                    onWithdraw: widget.onWithdrawPendingPost!,
-                    onWithdrawAndEdit: widget.onWithdrawAndEditPendingPost!,
-                  ),
-                ),
-              ),
-
-            // 正在输入指示器（始终占位，通过 AnimatedSize 平滑过渡避免列表抖动）
-            // Consumer 放在 sliver 内部：typingUsers 变化只重建这一行头像，
-            // 不连累整个列表（此前 watch 在页面层，presence 消息 = 整列表 rebuild）
-            if (!hasMoreAfter)
-              SliverToBoxAdapter(
-                child: _wrapContent(
-                  context,
-                  AnimatedSize(
-                    duration: const Duration(milliseconds: 200),
-                    alignment: Alignment.topCenter,
-                    child: Consumer(
-                      builder: (context, ref, _) {
-                        final typingUsers = ref.watch(
-                          topicChannelProvider(
-                            detail.id,
-                          ).select((s) => s.typingUsers),
-                        );
-                        // 汇入性能诊断时间轴:"有人正在输入"场景的
-                        // 卡顿是否与 presence/typing 更新同时刻。
-                        // 同值去重:presence 消息风暴下重复的
-                        // "0 users" 只会淹没时间轴,不携带信息
-                        if (typingUsers.length != _lastLoggedTypingCount) {
-                          _lastLoggedTypingCount = typingUsers.length;
-                          FrameJankMonitor.logEvent(
-                            'TYPING',
-                            '${typingUsers.length} users',
-                          );
-                        }
-                        return TypingAvatars(users: typingUsers);
-                      },
-                    ),
-                  ),
-                ),
-              ),
-
-            // 底部加载骨架屏 / 失败重试(同顶部,分页起止只重建本 sliver)
-            if (hasMoreAfter)
-              ListenableBuilder(
-                listenable: Listenable.merge([
-                  widget.loadingMoreListenable,
-                  widget.loadMoreFailedListenable,
-                ]),
-                builder: (context, _) {
-                  if (widget.loadMoreFailedListenable.value) {
-                    return SliverToBoxAdapter(
-                      child: _LoadFailedRetry(onRetry: onRetryLoadMore),
-                    );
-                  }
-                  if (widget.loadingMoreListenable.value) {
-                    return SliverToBoxAdapter(
-                      child: _wrapContent(context, const _LoadMoreIndicator()),
-                    );
-                  }
-                  return const SliverToBoxAdapter(child: SizedBox.shrink());
-                },
-              ),
-
-            // 帖子流末尾的推荐区(相关话题 / 建议话题),对齐网页版
-            // more-topics:只在已加载到话题末尾时出现
-            if (!hasMoreAfter)
-              SliverToBoxAdapter(
-                child: _wrapContent(
-                  context,
-                  MoreTopicsSection(detail: detail),
-                ),
-              ),
-
-            // 对齐 Discourse bottom topic map：帖子流真正到底后再次展示私信成员。
-            if (!hasMoreAfter &&
-                PrivateMessageParticipants.shouldShowAtBottom(detail))
-              SliverToBoxAdapter(
-                child: _wrapContent(
-                  context,
-                  _buildPrivateMessageParticipants(
-                    PrivateMessageParticipantsLocation.bottom,
-                  ),
-                ),
-              ),
-
-            SliverPadding(
-              padding: EdgeInsets.only(
-                bottom: 80 + MediaQuery.of(context).padding.bottom,
               ),
             ),
-            // 滚动锚定哨兵(center/after 区):全局最后布局,守护 forward
-            // 区的空闲期高度变化(before 区约束不含对面区尺寸,单哨兵会
-            // 对 forward 区变化失明,故首尾各一)
-            AnchorGuardSliver(structureSignature: anchorSignature),
-          ],
+          ),
         ),
       ),
-    ),
     );
+    return PostTypographyScope(
+      maxWidth: Responsive.isMobile(context)
+          ? double.infinity
+          : Breakpoints.maxContentWidth,
+      horizontalInsets: PostTypography.horizontalPadding * 2,
+      child: scopeScrollSemantics(list),
+    );
+  }
+
+  bool _isTableSlice(int index) {
+    final i = index - topicPostListLeadingItemCount;
+    return i >= 0 &&
+        i < _renderSegments.length &&
+        _renderSegments[i].chunkData?.tableRows != null;
+  }
+
+  Widget _buildLoadingRow(BuildContext context, {required bool previous}) {
+    final loading = previous
+        ? widget.loadingPreviousListenable
+        : widget.loadingMoreListenable;
+    final failed = previous
+        ? widget.loadPreviousFailedListenable
+        : widget.loadMoreFailedListenable;
+    return ListenableBuilder(
+      listenable: Listenable.merge([loading, failed]),
+      builder: (context, _) {
+        if (failed.value) {
+          return _LoadFailedRetry(
+            onRetry: previous ? onRetryLoadPrevious : onRetryLoadMore,
+          );
+        }
+        return loading.value
+            ? _wrapContent(context, const _LoadMoreIndicator())
+            : const SizedBox.shrink();
+      },
+    );
+  }
+
+  Widget _buildTrailingRow(BuildContext context, int index) {
+    if (index == 5) {
+      // 末尾留出底栏展开态的高度，读到底时最后的内容不被栏遮住
+      final base = TopicBottomBarMetrics.occupiedHeight(context);
+      final extra = widget.extraBottomInset;
+      if (extra == null) return SizedBox(height: base);
+      return ValueListenableBuilder<double>(
+        valueListenable: extra,
+        builder: (context, inset, _) =>
+            SizedBox(height: inset > base ? inset : base),
+      );
+    }
+    if (hasMoreAfter) {
+      return index == 2
+          ? _buildLoadingRow(context, previous: false)
+          : const SizedBox.shrink();
+    }
+    switch (index) {
+      case 0:
+        if (detail.pendingPosts.isEmpty ||
+            widget.onWithdrawPendingPost == null ||
+            widget.onWithdrawAndEditPendingPost == null) {
+          return const SizedBox.shrink();
+        }
+        return _wrapContent(
+          context,
+          PendingPostsSection(
+            pendingPosts: detail.pendingPosts,
+            onWithdraw: widget.onWithdrawPendingPost!,
+            onWithdrawAndEdit: widget.onWithdrawAndEditPendingPost!,
+          ),
+        );
+      case 1:
+        return _wrapContent(
+          context,
+          AnimatedSize(
+            duration: const Duration(milliseconds: 200),
+            alignment: Alignment.topCenter,
+            child: Consumer(
+              builder: (context, ref, _) {
+                final users = ref.watch(
+                  topicChannelProvider(detail.id)
+                      .select((state) => state.typingUsers),
+                );
+                if (users.length != _lastLoggedTypingCount) {
+                  _lastLoggedTypingCount = users.length;
+                  FrameJankMonitor.logEvent('TYPING', '${users.length} users');
+                }
+                return TypingAvatars(users: users);
+              },
+            ),
+          ),
+        );
+      case 3:
+        final replyEntry = widget.trailingReplyEntry;
+        return _wrapContent(
+          context,
+          replyEntry == null
+              ? TopicStatusNotices(detail: detail)
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TopicStatusNotices(detail: detail),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                      child: replyEntry,
+                    ),
+                  ],
+                ),
+        );
+      case 4:
+        return _wrapContent(context, MoreTopicsSection(detail: detail));
+      default:
+        return const SizedBox.shrink();
+    }
   }
 
   /// 判断是否需要显示日期分割线
@@ -1550,6 +1513,7 @@ class _TopicPostListState extends State<TopicPostList> {
         final cachedChunk = _chunkWidgetCache[chunkKey];
         if (cachedChunk != null &&
             identical(cachedChunk.data, data) &&
+            cachedChunk.post.version == post.version &&
             cachedChunk.selected == isSelectedPost &&
             cachedChunk.highlight == highlight &&
             (ci != 0 ||
@@ -1565,10 +1529,15 @@ class _TopicPostListState extends State<TopicPostList> {
           highlight: highlight,
           chunk: segment.chunkData!,
           chunkIndex: ci,
+          chunkCount: data.chunks.length,
           // 懒解析:首次进入 cacheExtent 时才 parse 该 chunk(带前缀补齐),
           // 避免进话题/分页落地帧一次性解析长帖所有 chunk
           imageIndexOffset: data.imageOffsetAt(ci),
           parsedNodes: data.parsedChunkAt(ci),
+          previousBlock: ci > 0 ? data.parsedChunkAt(ci - 1).lastOrNull : null,
+          nextBlock: ci + 1 < data.chunks.length
+              ? data.parsedChunkAt(ci + 1).firstOrNull
+              : null,
           footnotesHtml: data.footnotesHtml,
           callbacks: data.callbacks,
           onQuoteSelection: onQuoteSelection,
@@ -1634,31 +1603,15 @@ class _TopicPostListState extends State<TopicPostList> {
         break;
     }
 
-    final childWithParticipants =
-        PrivateMessageParticipants.shouldShow(detail) &&
-            post.postNumber == 1 &&
-            (segment.type == _PostRenderSegmentType.shortPost ||
-                segment.type == _PostRenderSegmentType.longFooter)
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              child,
-              _buildPrivateMessageParticipants(
-                PrivateMessageParticipantsLocation.firstPost,
-              ),
-            ],
-          )
-        : child;
-
     // TOC 锚点作用域只挂 1 楼:节点 id 跨帖重复,其他楼的标题不能进
     // 注册表(见 HeadingAnchorRegistrar/headingAnchorKey)。
     final anchorRegistry = widget.headingAnchorRegistry;
     final scopedChild = anchorRegistry != null && post.postNumber == 1
         ? HeadingAnchorScope(
             registry: anchorRegistry,
-            child: childWithParticipants,
+            child: child,
           )
-        : childWithParticipants;
+        : child;
 
     final wrapped = _wrapContent(
       context,
@@ -1688,7 +1641,24 @@ class _TopicPostListState extends State<TopicPostList> {
       ),
     );
 
-    return wrapped;
+    // 短帖由 PostItem 自己持有，分页缺口不属于帖子的挂载部分。
+    if (segment.type == _PostRenderSegmentType.shortPost ||
+        segment.gapCount > 0) {
+      return wrapped;
+    }
+    final part = PostInteractionScope(
+      post: post,
+      segments: _interactionSegments,
+      child: wrapped,
+    );
+    if (segment.chunkData?.tableRows != null) {
+      return TableSliceKeepAlive(
+        window: _tableWindow,
+        index: segment.scrollIndex + topicPostListLeadingItemCount,
+        child: part,
+      );
+    }
+    return part;
   }
 }
 
@@ -1901,7 +1871,7 @@ class _GapIndicatorState extends State<_GapIndicator> {
                   height: 14,
                   child: CircularProgressIndicator(
                     strokeWidth: 2,
-                    color: theme.colorScheme.primary,
+                    color: context.emphasis.accent,
                   ),
                 ),
               )
@@ -1911,7 +1881,7 @@ class _GapIndicatorState extends State<_GapIndicator> {
                 child: Icon(
                   Symbols.unfold_more_rounded,
                   size: 16,
-                  color: theme.colorScheme.primary,
+                  color: context.emphasis.accent,
                 ),
               ),
             Text(
@@ -1919,7 +1889,7 @@ class _GapIndicatorState extends State<_GapIndicator> {
                   ? S.current.topicDetail_loading
                   : S.current.topicDetail_showHiddenReplies(widget.count),
               style: theme.textTheme.labelMedium?.copyWith(
-                color: theme.colorScheme.primary,
+                color: context.emphasis.accent,
               ),
             ),
           ],
@@ -1937,7 +1907,6 @@ class _LoadFailedRetry extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 24),
       child: Center(
@@ -1949,14 +1918,14 @@ class _LoadFailedRetry extends StatelessWidget {
               Icon(
                 Symbols.refresh_rounded,
                 size: 16,
-                color: theme.colorScheme.primary,
+                color: context.emphasis.accent,
               ),
               const SizedBox(width: 6),
               Text(
                 S.current.topicDetail_loadFailedTapRetry,
                 style: TextStyle(
                   fontSize: 14,
-                  color: theme.colorScheme.primary,
+                  color: context.emphasis.accent,
                 ),
               ),
             ],
@@ -1975,7 +1944,7 @@ class _LoadMoreIndicator extends StatelessWidget {
   Widget build(BuildContext context) {
     return const Padding(
       padding: EdgeInsets.symmetric(vertical: 16),
-      child: Center(child: LoadingSpinner(size: 24)),
+      child: Center(child: LoadingSpinner.standard()),
     );
   }
 }

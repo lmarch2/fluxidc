@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="LaunchTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowFullscreen">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <!-- 启动屏底色，与 Flutter 启动页首帧衔接 -->
+        <item name="android:windowBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <!-- 未登记图标主题时(Android 12、13+ 首次启动)只显示底色:
+             这两种情况拿不到当前图标,由 Flutter 启动页从空白开始描线 -->
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+    <!-- 运行时按当前图标登记的启动屏主题(Android 13+ setSplashScreenTheme)。
+         activity-alias 不能单独指定 theme，静态 LaunchTheme 拿不到当前图标。
+         图标是由 tool/gen_splash_motion.dart 生成的描线动画，与 Flutter 启动页同源。
+         icon_preferred：从通知、其他应用等入口启动时，系统默认改用无图标的纯色启动屏，
+         描线会整段丢失；声明后任何入口都显示图标。 -->
+    <style name="SplashTheme.Classic" parent="LaunchTheme">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo_classic</item>
+        <item name="android:windowSplashScreenAnimationDuration">@integer/splash_motion_duration</item>
+        <item name="android:windowSplashScreenBehavior" tools:targetApi="33">icon_preferred</item>
+    </style>
+    <style name="SplashTheme.Modern" parent="LaunchTheme">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo_modern</item>
+        <item name="android:windowSplashScreenAnimationDuration">@integer/splash_motion_duration</item>
+        <item name="android:windowSplashScreenBehavior" tools:targetApi="33">icon_preferred</item>
+    </style>
+    <style name="NormalTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">?android:colorBackground</item>
+    </style>
+</resources>

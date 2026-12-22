@@ -1,6 +1,7 @@
+import 'package:common_ui/common_ui.dart';
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:m3e_ui/m3e_ui.dart';
@@ -13,6 +14,7 @@ import '../../services/toast_service.dart';
 import '../../widgets/common/error_view.dart';
 import 'channel/chat_channel_page.dart';
 import 'chat_list_page.dart' show ChatChannelAvatar;
+import '../../widgets/common/emoji_text.dart';
 
 /// 频道浏览器:全部公共频道(含未加入),搜索 + 加入/进入
 class ChatBrowseChannelsPage extends ConsumerStatefulWidget {
@@ -101,7 +103,7 @@ class _ChatBrowseChannelsPageState
   void _open(ChatChannel channel) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => ChatChannelPage(channelId: channel.id)),
+      InteractionPageRoute(builder: (_) => ChatChannelPage(channelId: channel.id)),
     );
   }
 
@@ -131,15 +133,15 @@ class _ChatBrowseChannelsPageState
                   alpha: 0.4,
                 ),
                 border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: context.shapes.borderRadius(20),
                   borderSide: BorderSide.none,
                 ),
                 enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: context.shapes.borderRadius(20),
                   borderSide: BorderSide.none,
                 ),
                 focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: context.shapes.borderRadius(20),
                   borderSide: BorderSide.none,
                 ),
                 contentPadding: const EdgeInsets.symmetric(
@@ -182,69 +184,64 @@ class _ChatBrowseChannelsPageState
       itemBuilder: (context, index) {
         final channel = channels[index];
         final following = _isFollowing(channel);
-        return Padding(
-          padding: EdgeInsets.only(top: index == 0 ? 0 : 3),
-          child: SegmentedCardItem(
-            index: index,
-            count: channels.length,
-            child: InkWell(
-              onTap: following ? () => _open(channel) : null,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: [
-                    ChatChannelAvatar(channel: channel, radius: 22),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            channel.title ?? '',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
+        return SegmentedCardItem(
+          index: index,
+          count: channels.length,
+          gap: 3,
+          child: InkWell(
+            onTap: following ? () => _open(channel) : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(
+                children: [
+                  ChatChannelAvatar(channel: channel, radius: 22),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        EmojiText(
+                          channel.title ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
                           ),
-                          if (channel.description?.isNotEmpty == true) ...[
-                            const SizedBox(height: 2),
-                            Text(
-                              channel.description!,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                        ),
+                        if (channel.description?.isNotEmpty == true) ...[
                           const SizedBox(height: 2),
-                          Text(
-                            context.l10n.chat_memberCount(
-                              channel.membershipsCount ?? 0,
-                            ),
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.outline,
+                          EmojiText(
+                            channel.description!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
                             ),
                           ),
                         ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    following
-                        ? FilledButton.tonal(
-                            onPressed: () => _open(channel),
-                            child: Text(context.l10n.chat_enterChannel),
-                          )
-                        : FilledButton(
-                            onPressed: () => _join(channel),
-                            child: Text(context.l10n.chat_joinChannel),
+                        const SizedBox(height: 2),
+                        Text(
+                          context.l10n.chat_memberCount(
+                            channel.membershipsCount ?? 0,
                           ),
-                  ],
-                ),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  following
+                      ? FilledButton.tonal(
+                          onPressed: () => _open(channel),
+                          child: Text(context.l10n.chat_enterChannel),
+                        )
+                      : FilledButton(
+                          onPressed: () => _join(channel),
+                          child: Text(context.l10n.chat_joinChannel),
+                        ),
+                ],
               ),
             ),
           ),

@@ -6,38 +6,84 @@ import 'package:uuid/uuid.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/s.dart';
+import '../../models/cloud_bookmark.dart';
 import '../../models/topic.dart';
+import '../../providers/cloud_bookmark_providers.dart';
+import '../../providers/discourse_providers.dart';
 import '../../providers/export_history_provider.dart';
 import '../../providers/notion_config_provider.dart';
-import '../../services/discourse/discourse_service.dart';
 import '../../services/toast_service.dart';
 import '../../storage/export_history_dao.dart';
-import 'notion_client.dart';
 import 'notion_config.dart';
-import 'notion_sync_service.dart';
 
-/// 收藏后的「自动同步到 Notion」触发器。
+/// 论坛书签后的可选联动触发器：
+/// 1. 若用户开启了「收藏论坛书签时自动收入本地收藏」（默认关闭），静默记入本地收藏，
+///    并按「同时保存离线正文」开关（默认开启）保存正文；
+/// 2. 若用户配置了 Notion 并开启「加入书签时自动同步到 Notion」，推送到 Notion。
 ///
-/// 区分两种语义,严格按用户的收藏意图触发:
-/// - [tryTriggerTopic]:用户「收藏话题」时调用,按 NotionConfig.syncScope 同步
-///   (仅主帖 / 全部回复)
-/// - [tryTriggerPost]:用户「收藏单条 post」时调用,永远只同步那一条,
-///   生成独立 page,不受 syncScope 影响,即便那条 post 是 1 楼主帖
-///
-/// 两种触发都遵守 NotionConfig.autoSyncOnBookmark 开关。
-/// fire-and-forget,失败用 toast 但不抛。
+/// 优先复用当前页内存中的 [TopicDetail] / [Post]，避免重复请求 L 站。
+/// 全链路自首个 `await` 前固定原账号与认证代际：详情返回前若切号/登出直接中止，
+/// Notion 返回后若切号/登出仅显式写回原账号本地库与导出历史，绝不污染新账号。
 class NotionBookmarkAutoSync {
   NotionBookmarkAutoSync._();
+
+  /// 正在执行自动同步的 `(accountId:topicId:postId)` 集合，防止短时间重复触发并发请求与重复提示。
+  static final Set<String> _inFlightKeys = <String>{};
+
+  static String _keyOf(String accountId, int topicId, [int? postId]) =>
+      '${accountId.toLowerCase()}:$topicId:${postId ?? 0}';
+
+  /// 在发起论坛书签请求（首个 `await`）之前捕获原账号与认证代际上下文。
+  static BookmarkAccountContext? captureAccountContext(WidgetRef ref) {
+    if (!ref.context.mounted) return null;
+    final container = ProviderScope.containerOf(ref.context, listen: false);
+    return captureAccountContextForContainer(container);
+  }
+
+  /// 使用 [ProviderContainer] 同步捕获原账号与认证代际上下文。
+  static BookmarkAccountContext captureAccountContextForContainer(
+    ProviderContainer container,
+  ) {
+    return container.read(cloudBookmarksProvider.notifier).captureAccountContext();
+  }
+
+  /// 校验先前捕获的 [accountContext] 当前是否仍然有效。
+  static bool isAccountContextValid(
+    WidgetRef ref,
+    BookmarkAccountContext? accountContext,
+  ) {
+    if (accountContext == null || !ref.context.mounted) return false;
+    final container = ProviderScope.containerOf(ref.context, listen: false);
+    return isAccountContextValidForContainer(container, accountContext);
+  }
+
+  /// 使用 [ProviderContainer] 校验 [accountContext] 是否仍然有效。
+  static bool isAccountContextValidForContainer(
+    ProviderContainer container,
+    BookmarkAccountContext? accountContext,
+  ) {
+    if (accountContext == null) return false;
+    return container
+        .read(cloudBookmarksProvider.notifier)
+        .isAccountContextValid(accountContext);
+  }
 
   /// 「收藏话题」入口。
   static Future<void> tryTriggerTopic({
     required WidgetRef ref,
     required int topicId,
+    TopicDetail? detail,
+    BookmarkAccountContext? accountContext,
   }) async {
-    debugPrint('[NotionAutoSync] tryTriggerTopic topicId=$topicId');
-    final cfg = await _resolveActiveConfig(ref);
-    if (cfg == null) return;
-    unawaited(_runTopic(ref: ref, topicId: topicId, cfg: cfg));
+    if (!ref.context.mounted) return;
+    final container = ProviderScope.containerOf(ref.context, listen: false);
+    await _prepareAndTriggerTopic(
+      container: container,
+      topicId: topicId,
+      detail: detail,
+      accountContext: accountContext,
+      awaitCompletion: false,
+    );
   }
 
   /// 「收藏单条 post」入口。
@@ -45,128 +91,337 @@ class NotionBookmarkAutoSync {
     required WidgetRef ref,
     required int topicId,
     required int postId,
+    TopicDetail? detail,
+    Post? post,
+    BookmarkAccountContext? accountContext,
   }) async {
-    debugPrint(
-      '[NotionAutoSync] tryTriggerPost topicId=$topicId postId=$postId',
-    );
-    final cfg = await _resolveActiveConfig(ref);
-    if (cfg == null) return;
-    unawaited(
-      _runPost(ref: ref, topicId: topicId, postId: postId, cfg: cfg),
+    if (!ref.context.mounted) return;
+    final container = ProviderScope.containerOf(ref.context, listen: false);
+    await _prepareAndTriggerPost(
+      container: container,
+      topicId: topicId,
+      postId: postId,
+      detail: detail,
+      post: post,
+      accountContext: accountContext,
+      awaitCompletion: false,
     );
   }
 
-  /// 共用的"配置可用性"检查。返回 null 表示不触发同步。
-  static Future<NotionConfig?> _resolveActiveConfig(WidgetRef ref) async {
-    await ref.read(notionConfigProvider.notifier).ensureLoaded();
-    final cfg = ref.read(notionConfigProvider);
-    debugPrint(
-      '[NotionAutoSync] cfg autoSync=${cfg.autoSyncOnBookmark} complete=${cfg.isComplete}',
+  /// 测试入口：使用 [ProviderContainer] 运行并等待「收藏话题」自动同步完整结束。
+  @visibleForTesting
+  static Future<void> runTopicForContainer({
+    required ProviderContainer container,
+    required int topicId,
+    TopicDetail? detail,
+    BookmarkAccountContext? accountContext,
+  }) {
+    return _prepareAndTriggerTopic(
+      container: container,
+      topicId: topicId,
+      detail: detail,
+      accountContext: accountContext,
+      awaitCompletion: true,
     );
-    if (!cfg.autoSyncOnBookmark) {
-      debugPrint('[NotionAutoSync] skip: autoSyncOnBookmark is off');
+  }
+
+  /// 测试入口：使用 [ProviderContainer] 运行并等待「收藏单条 post」自动同步完整结束。
+  @visibleForTesting
+  static Future<void> runPostForContainer({
+    required ProviderContainer container,
+    required int topicId,
+    required int postId,
+    TopicDetail? detail,
+    Post? post,
+    BookmarkAccountContext? accountContext,
+  }) {
+    return _prepareAndTriggerPost(
+      container: container,
+      topicId: topicId,
+      postId: postId,
+      detail: detail,
+      post: post,
+      accountContext: accountContext,
+      awaitCompletion: true,
+    );
+  }
+
+  static Future<
+    ({
+      BookmarkAccountContext accountContext,
+      bool autoLocal,
+      NotionConfig? notionCfg,
+    })?
+  >
+  _prepareAutoSync(
+    ProviderContainer container, {
+    BookmarkAccountContext? accountContext,
+  }) async {
+    final store = container.read(cloudBookmarksProvider.notifier);
+    final initialContext = accountContext ?? store.captureAccountContext();
+    if (!store.isAccountContextValid(initialContext)) return null;
+
+    await container.read(notionConfigProvider.notifier).ensureLoaded();
+    if (!store.isAccountContextValid(initialContext)) return null;
+
+    final autoLocal = container.read(autoCollectOfficialBookmarkProvider);
+    final notionCfg = container.read(notionConfigProvider);
+    final autoNotion = notionCfg.isComplete && notionCfg.autoSyncOnBookmark;
+    if (!autoLocal && !autoNotion) return null;
+
+    final BookmarkAccountContext resolvedContext;
+    try {
+      resolvedContext = await store.resolveAccountContext(initialContext);
+    } on BookmarkAccountSwitchedException {
       return null;
     }
-    if (!cfg.isComplete) {
-      debugPrint('[NotionAutoSync] skip: config not complete');
-      return null;
+
+    return (
+      accountContext: resolvedContext,
+      autoLocal: autoLocal,
+      notionCfg: autoNotion ? notionCfg : null,
+    );
+  }
+
+  static Future<void> _prepareAndTriggerTopic({
+    required ProviderContainer container,
+    required int topicId,
+    required TopicDetail? detail,
+    required BookmarkAccountContext? accountContext,
+    required bool awaitCompletion,
+  }) async {
+    final prepared = await _prepareAutoSync(
+      container,
+      accountContext: accountContext,
+    );
+    if (prepared == null) return;
+
+    final key = _keyOf(prepared.accountContext.accountId!, topicId);
+    if (!_inFlightKeys.add(key)) return;
+
+    final task = _runTopic(
+      container: container,
+      accountContext: prepared.accountContext,
+      topicId: topicId,
+      cachedDetail: detail,
+      autoLocal: prepared.autoLocal,
+      notionCfg: prepared.notionCfg,
+    ).whenComplete(() => _inFlightKeys.remove(key));
+
+    if (awaitCompletion) {
+      await task;
+    } else {
+      unawaited(task);
     }
-    return cfg;
+  }
+
+  static Future<void> _prepareAndTriggerPost({
+    required ProviderContainer container,
+    required int topicId,
+    required int postId,
+    required TopicDetail? detail,
+    required Post? post,
+    required BookmarkAccountContext? accountContext,
+    required bool awaitCompletion,
+  }) async {
+    final prepared = await _prepareAutoSync(
+      container,
+      accountContext: accountContext,
+    );
+    if (prepared == null) return;
+
+    final key = _keyOf(prepared.accountContext.accountId!, topicId, postId);
+    if (!_inFlightKeys.add(key)) return;
+
+    final task = _runPost(
+      container: container,
+      accountContext: prepared.accountContext,
+      topicId: topicId,
+      postId: postId,
+      cachedDetail: detail,
+      cachedPost: post,
+      autoLocal: prepared.autoLocal,
+      notionCfg: prepared.notionCfg,
+    ).whenComplete(() => _inFlightKeys.remove(key));
+
+    if (awaitCompletion) {
+      await task;
+    } else {
+      unawaited(task);
+    }
   }
 
   static Future<void> _runTopic({
-    required WidgetRef ref,
+    required ProviderContainer container,
+    required BookmarkAccountContext accountContext,
     required int topicId,
-    required NotionConfig cfg,
+    required TopicDetail? cachedDetail,
+    required bool autoLocal,
+    required NotionConfig? notionCfg,
   }) async {
-    final handle = ToastService.showDownload(S.current.notion_syncing);
-    handle.updateProgress(-1);
+    final store = container.read(cloudBookmarksProvider.notifier);
     try {
-      final detail = await DiscourseService().getTopicDetail(topicId);
-      handle.updateFileName(detail.title);
-      final svc = NotionSyncService(config: cfg);
-      final result = await svc.syncTopic(
+      final detail =
+          cachedDetail ??
+          await container.read(discourseServiceProvider).getTopicDetail(topicId);
+      if (!store.isAccountContextValid(accountContext)) return;
+
+      final categoryMap = container.read(categoryMapProvider).value;
+      final siteCategoryName = categoryMap?[detail.categoryId]?.name;
+
+      final draft = CloudBookmarkItem.fromTopicDetail(
         detail: detail,
-        scope: cfg.syncScope,
-        onDuplicate: DuplicateAction.skip,
-        onProgress: (p) {
-          handle.updateFileName(_progressLabel(detail.title, p));
-          if (p.total > 0) {
-            handle.updateProgress(p.current / p.total);
-          } else {
-            handle.updateProgress(-1);
-          }
-        },
+        siteCategoryName: siteCategoryName,
       );
-      await _writeHistory(
-        ref: ref,
-        topicId: topicId,
-        title: detail.title,
-        pageUrl: result.pageUrl,
-        postCount: result.postCount,
-      );
-      handle.dismiss();
-      ToastService.showSuccess(S.current.notion_syncSucceed);
-    } on NotionApiException catch (e) {
-      handle.dismiss();
-      ToastService.showError(S.current.notion_syncFailed(e.message));
+
+      if (autoLocal) {
+        await _collectLocal(
+          container: container,
+          accountContext: accountContext,
+          draft: draft,
+          detail: detail,
+        );
+        if (!store.isAccountContextValid(accountContext)) return;
+      }
+
+      if (notionCfg != null) {
+        final saved = await store.syncToNotionSingle(
+          item: draft,
+          detail: detail,
+          syncContent: notionCfg.syncContentOnBookmark,
+          includeAllPosts: notionCfg.syncScope == NotionSyncScope.allPosts,
+          accountContext: accountContext,
+        );
+        if (saved.effectiveDocumentUrl != null) {
+          await _writeNotionHistory(
+            container: container,
+            accountContext: accountContext,
+            topicId: topicId,
+            title: detail.title,
+            pageUrl: saved.effectiveDocumentUrl!,
+            postCount: notionCfg.syncContentOnBookmark ? 1 : 0,
+          );
+        }
+      }
+    } on BookmarkAccountSwitchedException {
+      // 自动同步途中切号或登出，静默中止
     } catch (e, st) {
-      debugPrint('[NotionAutoSync] topic unexpected: $e\n$st');
-      handle.dismiss();
-      ToastService.showError(S.current.notion_syncFailed(e.toString()));
+      debugPrint('[BookmarkAutoSync] topic failed: $e\n$st');
+      if (notionCfg != null && store.isAccountContextValid(accountContext)) {
+        ToastService.showError(
+          S.current.notion_syncFailed(formatBookmarkErrorMessage(e)),
+        );
+      }
     }
   }
 
   static Future<void> _runPost({
-    required WidgetRef ref,
+    required ProviderContainer container,
+    required BookmarkAccountContext accountContext,
     required int topicId,
     required int postId,
-    required NotionConfig cfg,
+    required TopicDetail? cachedDetail,
+    required Post? cachedPost,
+    required bool autoLocal,
+    required NotionConfig? notionCfg,
   }) async {
-    final handle = ToastService.showDownload(S.current.notion_syncing);
-    handle.updateProgress(-1);
+    final store = container.read(cloudBookmarksProvider.notifier);
     try {
-      final detail = await DiscourseService().getTopicDetail(topicId);
-      final post = _findPost(detail, postId);
+      final detail =
+          cachedDetail ??
+          await container.read(discourseServiceProvider).getTopicDetail(topicId);
+      if (!store.isAccountContextValid(accountContext)) return;
+
+      final post = cachedPost ?? _findPost(detail, postId);
       if (post == null) {
-        // 列表里没拉到这条,试着按这条 post 定位一次详情
-        // 简化处理:直接报错
-        throw NotionApiException(
-          'post #$postId not found in topic detail',
-        );
+        throw StateError('post #$postId not found in topic detail');
       }
-      final headline = '${detail.title} · @${post.username} #${post.postNumber}';
-      handle.updateFileName(headline);
-      final svc = NotionSyncService(config: cfg);
-      final result = await svc.syncPost(
+
+      final headline =
+          '${detail.title} · @${post.username} #${post.postNumber}';
+
+      final categoryMap = container.read(categoryMapProvider).value;
+      final siteCategoryName = categoryMap?[detail.categoryId]?.name;
+
+      final draft = CloudBookmarkItem.fromTopicDetail(
         detail: detail,
         post: post,
-        onDuplicate: DuplicateAction.skip,
-        onProgress: (p) {
-          handle.updateFileName(_progressLabel(headline, p));
-          if (p.total > 0) {
-            handle.updateProgress(p.current / p.total);
-          } else {
-            handle.updateProgress(-1);
-          }
-        },
+        siteCategoryName: siteCategoryName,
       );
-      await _writeHistory(
-        ref: ref,
-        topicId: topicId,
-        title: headline,
-        pageUrl: result.pageUrl,
-        postCount: 1,
-      );
-      handle.dismiss();
-      ToastService.showSuccess(S.current.notion_syncSucceed);
-    } on NotionApiException catch (e) {
-      handle.dismiss();
-      ToastService.showError(S.current.notion_syncFailed(e.message));
+
+      if (autoLocal) {
+        await _collectLocal(
+          container: container,
+          accountContext: accountContext,
+          draft: draft,
+          detail: detail,
+          post: post,
+        );
+        if (!store.isAccountContextValid(accountContext)) return;
+      }
+
+      if (notionCfg != null) {
+        final saved = await store.syncToNotionSingle(
+          item: draft,
+          detail: detail,
+          post: post,
+          syncContent: notionCfg.syncContentOnBookmark,
+          includeAllPosts: false,
+          accountContext: accountContext,
+        );
+        if (saved.effectiveDocumentUrl != null) {
+          await _writeNotionHistory(
+            container: container,
+            accountContext: accountContext,
+            topicId: topicId,
+            title: headline,
+            pageUrl: saved.effectiveDocumentUrl!,
+            postCount: notionCfg.syncContentOnBookmark ? 1 : 0,
+          );
+        }
+      }
+    } on BookmarkAccountSwitchedException {
+      // 自动同步途中切号或登出，静默中止
     } catch (e, st) {
-      debugPrint('[NotionAutoSync] post unexpected: $e\n$st');
-      handle.dismiss();
-      ToastService.showError(S.current.notion_syncFailed(e.toString()));
+      debugPrint('[BookmarkAutoSync] post failed: $e\n$st');
+      if (notionCfg != null && store.isAccountContextValid(accountContext)) {
+        ToastService.showError(
+          S.current.notion_syncFailed(formatBookmarkErrorMessage(e)),
+        );
+      }
+    }
+  }
+
+  /// 收入本地收藏；开启「同时保存离线正文」时一并保存首帖或该楼正文。
+  /// 正文保存失败不影响收藏本身，也不打扰用户。
+  static Future<void> _collectLocal({
+    required ProviderContainer container,
+    required BookmarkAccountContext accountContext,
+    required CloudBookmarkItem draft,
+    required TopicDetail detail,
+    Post? post,
+  }) async {
+    final store = container.read(cloudBookmarksProvider.notifier);
+    if (!store.isAccountContextValid(accountContext)) return;
+    if (!container.read(autoCollectSaveArticleProvider)) {
+      await store.upsertLocal(draft, accountContext: accountContext);
+      return;
+    }
+    try {
+      await store.saveOfflineArticle(
+        item: draft,
+        detail: detail,
+        post: post,
+        includeAllPosts: false,
+        accountContext: accountContext,
+      );
+    } on BookmarkAccountSwitchedException {
+      rethrow;
+    } catch (e, st) {
+      debugPrint('[BookmarkAutoSync] save offline article failed: $e\n$st');
+      if (!store.isAccountContextValid(accountContext)) return;
+      // saveOfflineArticle 会先写入收藏再保存正文，这里兜底确保收藏已入库
+      await store.upsertLocal(draft, accountContext: accountContext);
     }
   }
 
@@ -177,45 +432,38 @@ class NotionBookmarkAutoSync {
     return null;
   }
 
-  static Future<void> _writeHistory({
-    required WidgetRef ref,
+  static Future<void> _writeNotionHistory({
+    required ProviderContainer container,
+    required BookmarkAccountContext accountContext,
     required int topicId,
     required String title,
     required String pageUrl,
     required int postCount,
-  }) {
-    return ref.read(exportHistoryProvider.notifier).add(
-      ExportHistoryEntry(
-        id: const Uuid().v4(),
-        sourceType: ExportHistorySource.topic,
-        sourceTopicId: topicId,
-        sourceTitle: title,
-        format: ExportHistoryFormat.notion,
-        targetType: ExportHistoryTarget.notion,
-        targetRef: pageUrl,
-        status: ExportHistoryStatus.success,
-        createdAt: DateTime.now(),
-        postCount: postCount,
-      ),
-    );
-  }
-
-  static String _progressLabel(String title, NotionSyncProgress p) {
-    final base = title.length > 30 ? '${title.substring(0, 30)}…' : title;
-    switch (p.phase) {
-      case SyncPhase.fetch:
-        if (p.total > 0) {
-          return '$base · ${S.current.notion_syncingFetch(p.current, p.total)}';
-        }
-        return '$base · ${S.current.notion_syncing}';
-      case SyncPhase.convert:
-        return '$base · ${S.current.notion_syncingConvert}';
-      case SyncPhase.create:
-        return '$base · ${S.current.notion_syncingCreate}';
-      case SyncPhase.append:
-        return '$base · ${S.current.notion_syncingAppend(p.current, p.total)}';
-      case SyncPhase.done:
-        return '$base · ${S.current.notion_syncing}';
+  }) async {
+    final expectedUsername = accountContext.username;
+    if (expectedUsername == null || expectedUsername.isEmpty) return;
+    try {
+      await container
+          .read(exportHistoryProvider.notifier)
+          .add(
+            ExportHistoryEntry(
+              id: const Uuid().v4(),
+              sourceType: ExportHistorySource.topic,
+              sourceTopicId: topicId,
+              sourceTitle: title,
+              format: ExportHistoryFormat.notion,
+              targetType: ExportHistoryTarget.notion,
+              targetRef: pageUrl,
+              status: ExportHistoryStatus.success,
+              createdAt: DateTime.now(),
+              size: 0,
+              postCount: postCount,
+            ),
+            expectedAccountId: expectedUsername,
+            expectedAuthGeneration: accountContext.authGeneration,
+          );
+    } catch (e) {
+      debugPrint('[BookmarkAutoSync] write history failed: $e');
     }
   }
 }

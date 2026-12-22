@@ -373,7 +373,9 @@ class _MessageBubbleState extends State<_MessageBubble> {
           alignment: Alignment.centerLeft,
           child: InkWell(
             onTap: widget.onExpandDeleted,
-            borderRadius: BorderRadius.circular(6),
+            customBorder: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(6),
+            ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
               child: Text(
@@ -527,7 +529,9 @@ class _MessageBubbleState extends State<_MessageBubble> {
             padding: const EdgeInsets.only(bottom: 3),
             child: InkWell(
               onTap: widget.onReplyRefTap,
-              borderRadius: BorderRadius.circular(8),
+              customBorder: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(8),
+              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -738,6 +742,10 @@ class _MessageBubbleState extends State<_MessageBubble> {
               : 'chat_overlay_${message.channelId}_${message.id}',
         ).render(
           cookedHtml: message.cooked,
+          parsedNodes: RenderParseCache.genericHtml(
+            'chat:${message.channelId}:${message.id}',
+            message.cooked,
+          ),
           baseTextStyle: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
           // 桌面可划词(鼠标拖选);移动端长按已被消息菜单占用,
           // 划词走长按菜单里的"复制"
@@ -825,8 +833,8 @@ class _HoverActionBar extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerLowest,
       elevation: 2,
       shadowColor: Colors.black.withValues(alpha: 0.25),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(10),
         side: BorderSide(
           color: theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
         ),
@@ -845,7 +853,9 @@ class _HoverActionBar extends StatelessWidget {
                   waitDuration: const Duration(milliseconds: 400),
                   child: InkWell(
                     onTap: () => onQuickEmoji(emoji),
-                    borderRadius: BorderRadius.circular(8),
+                    customBorder: RoundedSuperellipseBorder(
+                      borderRadius: context.shapes.borderRadius(8),
+                    ),
                     hoverColor: theme.colorScheme.onSurface.withValues(
                       alpha: 0.08,
                     ),
@@ -933,10 +943,11 @@ class _HoverBarButton extends StatelessWidget {
       waitDuration: const Duration(milliseconds: 400),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        hoverColor: Theme.of(
-          context,
-        ).colorScheme.onSurface.withValues(alpha: 0.08),
+        customBorder: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(8),
+        ),
+        hoverColor: Theme.of(context).colorScheme.onSurface
+            .withValues(alpha: 0.08),
         child: Padding(
           padding: const EdgeInsets.all(6),
           child: Icon(

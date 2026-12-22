@@ -55,8 +55,22 @@
   "nested_fallbackToFlat": "树形视图暂不可用，已切换为平铺视图",
   "nested_lineStyle": "树形连接线样式",
   "nested_lineStyleAuto": "自适应",
+  "nested_lineStyleAutoDesc": "移动端紧凑时间线，宽屏舒展时间线",
+  "nested_lineStyleTimeline": "时间线",
+  "nested_lineStyleTimelineDesc": "根回复大头像与楼层标签，细圆弧支线串联子回复",
   "nested_lineStyleL": "L 形连接线",
+  "nested_lineStyleLDesc": "统一头像尺寸，经典 L 形圆角支线",
   "nested_lineStyleStraight": "简化竖线",
+  "nested_lineStyleStraightDesc": "内联头像加极窄竖线，保留最大正文宽度",
+  "nested_replyHeaderCount": "回复 {count}",
+  "@nested_replyHeaderCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "nested_collapseReplies": "收起",
   "poll_closed": "已关闭",
   "poll_count": "计数",
   "poll_percentage": "百分比",
@@ -73,9 +87,25 @@
   },
   "post_acceptSolution": "采纳为解决方案",
   "post_collapseReplies": "收起回复",
+  "post_unfoldFullText": "展开全文",
+  "post_foldFullText": "收起全文",
+  "post_quoteExpand": "展开",
+  "post_quoteCollapse": "收起",
+  "post_quoteBlocked": "已隐藏来自本地拉黑用户的引用。",
+  "post_quoteGoToFloor": "前往原帖第 {number} 楼",
+  "@post_quoteGoToFloor": { "placeholders": { "number": { "type": "int" } } },
   "post_contentRequired": "请输入内容",
   "post_deleteReplyConfirm": "确定要删除这条回复吗？此操作可以撤销。",
   "post_deleteReplyTitle": "删除回复",
+  "post_deviceSource": "来自 {device}",
+  "@post_deviceSource": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "post_deviceSourceTitle": "帖子来源",
   "post_detail": "帖子详情",
   "post_discardConfirm": "你想放弃你的帖子吗？",
   "post_discardTitle": "放弃帖子",
@@ -142,18 +172,16 @@
       }
     }
   },
-  "post_replyCount": "{count} 条回复",
-  "@post_replyCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "post_replySent": "回复已发送",
   "post_replySentAction": "查看",
-  "post_replyTo": "回复给",
   "post_replyToTopic": "回复话题",
+  "post_switchReplyType": "切换回复类型",
+  "post_replyAsLinkedTopic": "作为链接话题回复",
+  "post_replyAsLinkedTopicHint": "创建链接到此话题的新话题",
+  "post_continueDiscussion": "从{link}继续讨论：",
+  "@post_continueDiscussion": {
+    "placeholders": { "link": { "type": "String" } }
+  },
   "post_replyToUser": "回复 @{username}",
   "@post_replyToUser": {
     "placeholders": {
@@ -176,6 +204,15 @@
   "pm_recipientHint": "搜索用户或群组",
   "pm_newTitle": "新建私信",
   "pm_inviteParticipants": "邀请成员",
+  "pm_conversationMembers": "会话成员",
+  "pm_privateMessage": "私信",
+  "pm_memberSeparator": "、",
+  "pm_alreadyJoined": "已加入",
+  "pm_leaveConversation": "退出会话",
+  "pm_inviteCount": "邀请 {count} 项",
+  "@pm_inviteCount": {"placeholders": {"count": {"type": "int"}}},
+  "pm_inviteFailedRetry": "邀请未完成，可重试下列对象：{names}",
+  "@pm_inviteFailedRetry": {"placeholders": {"names": {"type": "String"}}},
   "pm_inviteParticipantsHint": "搜索用户或可发私信的群组，加入本次私信。",
   "pm_inviteSucceeded": "已邀请",
   "pm_invitePartiallyFailed": "部分邀请失败：{names}",
@@ -409,5 +446,23 @@
       "revision": {"type": "int"}
     }
   },
-  "postRevision_deleteAllSuccess": "已永久删除全部编辑历史"
+  "postRevision_deleteAllSuccess": "已永久删除全部编辑历史",
+  "nested_resumeReading": "继续上次阅读 · 第 {postNumber} 楼",
+  "@nested_resumeReading": {
+    "placeholders": {
+      "postNumber": {
+        "type": "int"
+      }
+    }
+  },
+  "nested_nextRoot": "下一条主回复",
+  "nested_showMoreReplies": "展开其余 {count} 条回复",
+  "@nested_showMoreReplies": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "nested_restoreFailed": "暂时无法恢复该位置，请重试"
 }

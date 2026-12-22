@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart' show UiShapesContext;
+import 'package:material_ui/material_ui.dart';
 
 /// 骨架屏容器
 ///
@@ -15,11 +16,9 @@ import 'package:flutter/material.dart';
 /// ```
 class Skeleton extends StatefulWidget {
   final Widget child;
+  final bool repeat;
 
-  const Skeleton({
-    required this.child,
-    super.key,
-  });
+  const Skeleton({required this.child, this.repeat = true, super.key});
 
   @override
   State<Skeleton> createState() => _SkeletonState();
@@ -50,10 +49,8 @@ class _SkeletonState extends State<Skeleton> {
     return RepaintBoundary(
       child: _Shimmer(
         linearGradient: shimmerGradient,
-        child: _ShimmerLoading(
-          isLoading: true,
-          child: widget.child,
-        ),
+        repeat: widget.repeat,
+        child: _ShimmerLoading(isLoading: true, child: widget.child),
       ),
     );
   }
@@ -67,24 +64,47 @@ class _Shimmer extends StatefulWidget {
 
   const _Shimmer({
     required this.linearGradient,
+    required this.repeat,
     this.child,
   });
 
   final LinearGradient linearGradient;
+  final bool repeat;
   final Widget? child;
 
   @override
   _ShimmerState createState() => _ShimmerState();
 }
 
-class _ShimmerState extends State<_Shimmer> with SingleTickerProviderStateMixin {
+class _ShimmerState extends State<_Shimmer>
+    with SingleTickerProviderStateMixin {
   late AnimationController _shimmerController;
 
   @override
   void initState() {
     super.initState();
-    _shimmerController = AnimationController.unbounded(vsync: this)
-      ..repeat(min: -0.5, max: 1.5, period: const Duration(milliseconds: 1200));
+    _shimmerController = AnimationController.unbounded(vsync: this);
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(_Shimmer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.repeat != widget.repeat) _start();
+  }
+
+  void _start() {
+    const duration = Duration(milliseconds: 1200);
+    if (widget.repeat) {
+      _shimmerController.repeat(min: -0.5, max: 1.5, period: duration);
+    } else {
+      _shimmerController.value = -0.5;
+      _shimmerController.animateTo(
+        1.5,
+        duration: duration,
+        curve: Curves.easeInOut,
+      );
+    }
   }
 
   @override
@@ -138,10 +158,7 @@ class _SlidingGradientTransform extends GradientTransform {
 
 /// ShimmerLoading 包装器
 class _ShimmerLoading extends StatefulWidget {
-  const _ShimmerLoading({
-    required this.isLoading,
-    required this.child,
-  });
+  const _ShimmerLoading({required this.isLoading, required this.child});
 
   final bool isLoading;
   final Widget child;
@@ -226,12 +243,14 @@ class SkeletonBox extends StatelessWidget {
   final double? width;
   final double height;
   final double borderRadius;
+  final Color? color;
 
   const SkeletonBox({
     super.key,
     this.width,
     required this.height,
     this.borderRadius = 4,
+    this.color,
   });
 
   @override
@@ -240,9 +259,12 @@ class SkeletonBox extends StatelessWidget {
     return Container(
       width: width,
       height: height,
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withAlpha(100),
-        borderRadius: BorderRadius.circular(borderRadius),
+      decoration: ShapeDecoration(
+        color:
+            color ?? theme.colorScheme.surfaceContainerHighest.withAlpha(100),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(borderRadius),
+        ),
       ),
     );
   }
@@ -252,10 +274,7 @@ class SkeletonBox extends StatelessWidget {
 class SkeletonCircle extends StatelessWidget {
   final double size;
 
-  const SkeletonCircle({
-    super.key,
-    required this.size,
-  });
+  const SkeletonCircle({super.key, required this.size});
 
   @override
   Widget build(BuildContext context) {

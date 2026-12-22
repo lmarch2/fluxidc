@@ -1,23 +1,29 @@
 import 'package:flutter/foundation.dart' hide Category;
 import '../drafts_signal.dart';
-import 'package:flutter/material.dart' hide Badge;
+import 'package:material_ui/material_ui.dart' hide Badge;
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import '../../models/topic.dart';
+import '../../models/topic_post_excerpt.dart';
 import '../../models/assignment.dart';
 import '../../models/nested_topic.dart';
 import '../../models/topic_vote.dart';
 import '../../models/shared_issue.dart';
 import '../../models/user.dart';
+import '../../models/user_group.dart';
+import '../../models/forum_preferences.dart';
 import '../../models/user_action.dart';
+import '../../models/following_feed.dart';
 import '../../models/notification.dart';
 import '../../models/category.dart';
 import '../../models/search_result.dart';
 import '../../models/emoji.dart';
 import '../../models/badge.dart';
 import '../../models/tag_search_result.dart';
+import '../../models/tag_notification_level.dart';
 import '../../models/mention_user.dart';
 import '../../models/draft.dart';
 import '../../models/invite_link.dart';
@@ -46,6 +52,11 @@ import '../login_ready_coordinator.dart';
 import '../network/discourse_dio.dart';
 import '../network/flux_request_spec.dart';
 import '../preloaded_data_service.dart';
+import '../uploads/s3_multipart_upload.dart';
+import '../uploads/upload_settings.dart';
+import '../uploads/upload_trace.dart';
+import '../uploads/upload_progress.dart';
+import '../uploads/media_upload_limits.dart';
 import '../webview_session_cookie_refresh_service.dart';
 import '../app_logger.dart';
 import '../log/log_writer.dart';
@@ -61,6 +72,8 @@ part '_login.dart';
 part '_topics.dart';
 part '_posts.dart';
 part '_users.dart';
+part '_groups.dart';
+part '_preferences.dart';
 part '_search.dart';
 part '_notifications.dart';
 part '_uploads.dart';
@@ -128,6 +141,8 @@ class DiscourseService extends _DiscourseServiceBase
         _TopicsMixin,
         _PostsMixin,
         _UsersMixin,
+        _GroupsMixin,
+        _ForumPreferencesMixin,
         _SearchMixin,
         _NotificationsMixin,
         _UploadsMixin,
@@ -194,8 +209,27 @@ class DiscourseService extends _DiscourseServiceBase
   final _cfChallengeController = StreamController<void>.broadcast();
   Stream<void> get cfChallengeStream => _cfChallengeController.stream;
 
+  /// upload:// 短链解析缓存 LRU 上限。
+  @visibleForTesting
+  static const int maxUrlCacheEntries = 512;
+
   @override
-  final Map<String, ResolvedUploadUrl> _urlCache = {};
+  final Map<String, ResolvedUploadUrl> _urlCache =
+      _LruMap<String, ResolvedUploadUrl>(maxUrlCacheEntries);
+
+  @visibleForTesting
+  void debugPutUrlCache(String shortUrl, ResolvedUploadUrl resolved) {
+    _urlCache[shortUrl] = resolved;
+  }
+
+  @visibleForTesting
+  ResolvedUploadUrl? debugGetUrlCache(String shortUrl) => _urlCache[shortUrl];
+
+  @visibleForTesting
+  int get debugUrlCacheLength => _urlCache.length;
+
+  @visibleForTesting
+  void debugClearUrlCache() => _urlCache.clear();
 
   static final DiscourseService _instance = DiscourseService._internal();
   factory DiscourseService() => _instance;
@@ -258,4 +292,71 @@ class DiscourseService extends _DiscourseServiceBase
     _tToken = await _cookieJar.getTToken();
     _username = await _storage.read(key: _usernameKey);
   }
+}
+
+class _LruMap<K, V> extends MapBase<K, V> {
+  _LruMap(this.maxEntries);
+
+  final int maxEntries;
+  final LinkedHashMap<K, V> _entries = LinkedHashMap<K, V>();
+
+  @override
+  V? operator [](Object? key) {
+    if (key is! K || !_entries.containsKey(key)) return null;
+    final value = _entries.remove(key) as V;
+    _entries[key] = value;
+    return value;
+  }
+
+  @override
+  void operator []=(K key, V value) {
+    _entries.remove(key);
+    _entries[key] = value;
+    while (_entries.length > maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  @override
+  V putIfAbsent(K key, V Function() ifAbsent) {
+    if (_entries.containsKey(key)) {
+      final value = _entries.remove(key) as V;
+      _entries[key] = value;
+      return value;
+    }
+    final value = ifAbsent();
+    this[key] = value;
+    return value;
+  }
+
+  @override
+  void clear() => _entries.clear();
+
+  @override
+  bool containsKey(Object? key) => _entries.containsKey(key);
+
+  @override
+  Iterable<MapEntry<K, V>> get entries => _entries.entries;
+
+  @override
+  void forEach(void Function(K key, V value) action) =>
+      _entries.forEach(action);
+
+  @override
+  bool get isEmpty => _entries.isEmpty;
+
+  @override
+  bool get isNotEmpty => _entries.isNotEmpty;
+
+  @override
+  Iterable<K> get keys => _entries.keys;
+
+  @override
+  int get length => _entries.length;
+
+  @override
+  V? remove(Object? key) => _entries.remove(key);
+
+  @override
+  Iterable<V> get values => _entries.values;
 }

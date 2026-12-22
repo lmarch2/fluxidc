@@ -1,12 +1,12 @@
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/models/category.dart';
 import 'package:fluxdo/models/topic.dart';
 import 'package:fluxdo/providers/category_provider.dart';
 import 'package:fluxdo/utils/platform_utils.dart';
-import 'package:fluxdo/widgets/topic/topic_card.dart';
+import 'package:fluxdo/widgets/topic/painted_topic_card.dart';
 import 'package:fluxdo/widgets/topic/topic_item_builder.dart';
 
 Topic _topic() {
@@ -55,7 +55,7 @@ void main() {
       ),
     );
 
-    final topicCard = find.byType(TopicCard);
+    final topicCard = find.byType(PaintedTopicCard);
     final center = tester.getCenter(topicCard);
     final gesture = await tester.startGesture(
       center,

@@ -2,6 +2,14 @@ part of 'discourse_service.dart';
 
 /// 分类和标签相关
 mixin _CategoriesMixin on _DiscourseServiceBase {
+  Future<Category> getCategory(int id) async {
+    final response = await _dio.get(
+      '/c/$id/show.json',
+      options: Options(extra: const {FluxRequestKeys.allowCoalescing: true}),
+    );
+    return Category.fromJson(response.data['category'] as Map<String, dynamic>);
+  }
+
   /// 获取站点信息（包含所有分类）
   Future<List<Category>> getCategories() async {
     final preloaded = PreloadedDataService();
@@ -10,7 +18,10 @@ mixin _CategoriesMixin on _DiscourseServiceBase {
       return preloadedCategories;
     }
 
-    final response = await _dio.get('/site.json');
+    final response = await _dio.get(
+      '/site.json',
+      options: Options(extra: const {FluxRequestKeys.allowCoalescing: true}),
+    );
     final site = SiteResponse.fromJson(response.data);
     return site.categories;
   }
@@ -24,7 +35,10 @@ mixin _CategoriesMixin on _DiscourseServiceBase {
     }
 
     try {
-      final response = await _dio.get('/site.json');
+      final response = await _dio.get(
+        '/site.json',
+        options: Options(extra: const {FluxRequestKeys.allowCoalescing: true}),
+      );
       final data = response.data as Map<String, dynamic>;
 
       final canTagTopics = data['can_tag_topics'] as bool? ?? false;
@@ -53,7 +67,10 @@ mixin _CategoriesMixin on _DiscourseServiceBase {
   /// top_tags 只有名字且数量有限，侧栏标签区需要带 count 的完整数据。
   Future<List<SiteTagGroup>> getSiteTagGroups() async {
     try {
-      final response = await _dio.get('/tags.json');
+      final response = await _dio.get(
+        '/tags.json',
+        options: Options(extra: const {FluxRequestKeys.allowCoalescing: true}),
+      );
       final data = response.data as Map<String, dynamic>;
 
       final seen = <String>{};
@@ -143,6 +160,32 @@ mixin _CategoriesMixin on _DiscourseServiceBase {
     await _dio.post(
       '/category/$categoryId/notifications',
       data: {'notification_level': level},
+      options: Options(contentType: Headers.formUrlEncodedContentType),
+    );
+  }
+
+  /// 获取当前用户对标签的通知级别。
+  Future<TagNotificationLevel> getTagNotificationLevel(String tagName) async {
+    final response = await _dio.get(
+      '/tag/${Uri.encodeComponent(tagName)}/notifications.json',
+    );
+    final notification =
+        response.data['tag_notification'] as Map<String, dynamic>;
+    return TagNotificationLevel.fromValue(
+      notification['notification_level'] as int?,
+    );
+  }
+
+  /// 标签接口使用 PUT，参数需嵌套在 tag_notification 中。
+  Future<void> setTagNotificationLevel(
+    String tagName,
+    TagNotificationLevel level,
+  ) async {
+    await _dio.put(
+      '/tag/${Uri.encodeComponent(tagName)}/notifications.json',
+      data: {
+        'tag_notification': {'notification_level': level.value},
+      },
       options: Options(contentType: Headers.formUrlEncodedContentType),
     );
   }

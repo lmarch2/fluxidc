@@ -1,0 +1,208 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 tool/gen_splash_motion.dart 根据 tool/splash_motion/logo_motion.json 生成，勿手改。
+     修改动画请改规格文件后执行 mise r splash-motion。 -->
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="288dp"
+            android:height="288dp"
+            android:viewportWidth="288"
+            android:viewportHeight="288">
+            <group
+                android:translateX="90"
+                android:translateY="90"
+                android:scaleX="0.10546875"
+                android:scaleY="0.10546875">
+                <path
+                    android:name="circle_fill"
+                    android:fillColor="#B1161A"
+                    android:fillAlpha="0"
+                    android:pathData="M512,32 A480,480,0,1,1,512,992 A480,480,0,1,1,512,32 Z" />
+                <path
+                    android:name="letter_i_fill"
+                    android:fillColor="#FFFFFF"
+                    android:fillAlpha="0"
+                    android:pathData="M214,274 L356,274 L356,750 L214,750 Z" />
+                <path
+                    android:name="letter_f_fill"
+                    android:fillColor="#FFFFFF"
+                    android:fillAlpha="0"
+                    android:pathData="M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z" />
+                <path
+                    android:name="dot_fill"
+                    android:fillColor="#FFFFFF"
+                    android:fillAlpha="0"
+                    android:pathData="M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z" />
+                <path
+                    android:name="circle_stroke"
+                    android:strokeColor="#F0F0F3"
+                    android:strokeWidth="23.7037"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:trimPathEnd="0"
+                    android:pathData="M512,32 A480,480,0,1,1,512,992 A480,480,0,1,1,512,32 Z" />
+                <path
+                    android:name="letter_i_stroke"
+                    android:strokeColor="#F0F0F3"
+                    android:strokeWidth="23.7037"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:trimPathEnd="0"
+                    android:pathData="M214,274 L356,274 L356,750 L214,750 Z" />
+                <path
+                    android:name="letter_f_stroke"
+                    android:strokeColor="#F0F0F3"
+                    android:strokeWidth="23.7037"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:trimPathEnd="0"
+                    android:pathData="M455,274 L800,274 L800,377 L597,377 L597,431 L769,431 L769,532 L597,532 L597,750 L455,750 Z" />
+                <path
+                    android:name="dot_stroke"
+                    android:strokeColor="#F0F0F3"
+                    android:strokeWidth="23.7037"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:trimPathEnd="0"
+                    android:pathData="M750,635 L800,664 L800,722 L750,751 L700,722 L700,664 Z" />
+            </group>
+        </vector>
+    </aapt:attr>
+    <target android:name="circle_fill">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:propertyName="fillAlpha"
+                android:startOffset="450"
+                android:duration="230"
+                android:valueFrom="0"
+                android:valueTo="1"
+                android:valueType="floatType"
+                android:interpolator="@interpolator/splash_motion_fill" />
+        </aapt:attr>
+    </target>
+    <target android:name="letter_i_fill">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:propertyName="fillAlpha"
+                android:startOffset="540"
+                android:duration="220"
+                android:valueFrom="0"
+                android:valueTo="1"
+                android:valueType="floatType"
+                android:interpolator="@interpolator/splash_motion_fill" />
+        </aapt:attr>
+    </target>
+    <target android:name="letter_f_fill">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:propertyName="fillAlpha"
+                android:startOffset="580"
+                android:duration="220"
+                android:valueFrom="0"
+                android:valueTo="1"
+                android:valueType="floatType"
+                android:interpolator="@interpolator/splash_motion_fill" />
+        </aapt:attr>
+    </target>
+    <target android:name="dot_fill">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:propertyName="fillAlpha"
+                android:startOffset="660"
+                android:duration="200"
+                android:valueFrom="0"
+                android:valueTo="1"
+                android:valueType="floatType"
+                android:interpolator="@interpolator/splash_motion_fill" />
+        </aapt:attr>
+    </target>
+    <target android:name="circle_stroke">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator
+                    android:propertyName="trimPathEnd"
+                    android:startOffset="0"
+                    android:duration="450"
+                    android:valueFrom="0"
+                    android:valueTo="1"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke" />
+                <objectAnimator
+                    android:propertyName="strokeAlpha"
+                    android:startOffset="840"
+                    android:duration="160"
+                    android:valueFrom="1"
+                    android:valueTo="0"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke_fade" />
+            </set>
+        </aapt:attr>
+    </target>
+    <target android:name="letter_i_stroke">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator
+                    android:propertyName="trimPathEnd"
+                    android:startOffset="200"
+                    android:duration="240"
+                    android:valueFrom="0"
+                    android:valueTo="1"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke" />
+                <objectAnimator
+                    android:propertyName="strokeAlpha"
+                    android:startOffset="840"
+                    android:duration="160"
+                    android:valueFrom="1"
+                    android:valueTo="0"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke_fade" />
+            </set>
+        </aapt:attr>
+    </target>
+    <target android:name="letter_f_stroke">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator
+                    android:propertyName="trimPathEnd"
+                    android:startOffset="280"
+                    android:duration="280"
+                    android:valueFrom="0"
+                    android:valueTo="1"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke" />
+                <objectAnimator
+                    android:propertyName="strokeAlpha"
+                    android:startOffset="840"
+                    android:duration="160"
+                    android:valueFrom="1"
+                    android:valueTo="0"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke_fade" />
+            </set>
+        </aapt:attr>
+    </target>
+    <target android:name="dot_stroke">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator
+                    android:propertyName="trimPathEnd"
+                    android:startOffset="420"
+                    android:duration="260"
+                    android:valueFrom="0"
+                    android:valueTo="1"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke" />
+                <objectAnimator
+                    android:propertyName="strokeAlpha"
+                    android:startOffset="840"
+                    android:duration="160"
+                    android:valueFrom="1"
+                    android:valueTo="0"
+                    android:valueType="floatType"
+                    android:interpolator="@interpolator/splash_motion_stroke_fade" />
+            </set>
+        </aapt:attr>
+    </target>
+</animated-vector>

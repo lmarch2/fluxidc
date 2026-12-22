@@ -1,28 +1,34 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
+
+import '../../models/read_later_item.dart';
 import '../../models/topic.dart';
 import '../../services/topic_preview_preloader.dart';
 import '../../models/category.dart';
 import '../../providers/discourse_providers.dart';
 import '../../providers/preferences_provider.dart';
+import '../../providers/read_later_provider.dart';
 import '../../providers/selected_topic_provider.dart';
 import '../../utils/color_utils.dart';
 import '../../utils/share_utils.dart';
 import '../../pages/topic_detail_page/topic_detail_page.dart';
 import '../common/relative_time_text.dart';
-import '../common/morphing_dialog_shell.dart';
+import '../common/morphing_preview_route.dart';
 import '../common/skeleton.dart';
-import '../../utils/dialog_utils.dart';
 import '../../utils/number_utils.dart';
 import '../common/emoji_text.dart';
+import '../../utils/emoji_shortcodes.dart';
 import '../common/smart_avatar.dart';
+import '../read_later/read_later_actions.dart';
 import '../../utils/fluxdo_render_callbacks.dart';
 import '../../pages/category_topics_page.dart';
 import '../../pages/tag_topics_page.dart';
-import '../../../../../l10n/s.dart';
+import '../../l10n/s.dart';
+import '../../theme/app_colors.dart';
 
 /// 预览弹窗中的操作项
 class PreviewAction {
@@ -39,22 +45,6 @@ class PreviewAction {
   });
 }
 
-/// 取卡片(或任意锚点 widget)的屏幕 rect 作为一镜到底动画起点。
-/// [cardContext] 必须是卡片自身的 context(Builder 紧贴卡片构造);
-/// 卡片外壳含底部间距(Padding),[bottomGap] 裁掉后才是视觉卡身:
-/// 普通/自绘卡 8、置顶紧凑卡 6。卡片未挂载/未布局时返回 null。
-Rect? topicCardAnchorRect(BuildContext cardContext, {double bottomGap = 8}) {
-  final box = cardContext.findRenderObject();
-  if (box is! RenderBox || !box.hasSize) return null;
-  final origin = box.localToGlobal(Offset.zero);
-  return Rect.fromLTRB(
-    origin.dx,
-    origin.dy,
-    origin.dx + box.size.width,
-    origin.dy + box.size.height - bottomGap,
-  );
-}
-
 /// 话题预览弹窗 - 长按卡片时显示
 class TopicPreviewDialog extends ConsumerStatefulWidget {
   final Topic topic;
@@ -68,21 +58,8 @@ class TopicPreviewDialog extends ConsumerStatefulWidget {
   /// 压回锚点的栈(与正文内链同语义),没有则全屏 push。
   final SelectedTopicProvider? paneStack;
 
-  /// 一镜到底模式:非空时弹窗壳从 [anchorRect](长按卡片的屏幕 rect)
-  /// 连续变形到居中弹窗 —— 内容自始至终嵌在壳内随其变形(裁剪窗从
-  /// 卡片大小展开),没有"空壳飞行"段;关闭沿同路径收回。由路由
-  /// animation 驱动([show] 的 anchorRect 路径传入)。
-  final Animation<double>? morphAnimation;
-
-  /// 一镜到底起点:卡片的屏幕 rect(已裁掉卡片底部间距)
-  final Rect? anchorRect;
-
-  /// 一镜到底起点底色:卡片外壳底色(surfaceContainerLow 系),
-  /// 与弹窗壳 surface 做插值,起步无缝
-  final Color? anchorColor;
-
-  /// 一镜到底起点圆角(卡片 10 → 弹窗 20)
-  final double anchorRadius;
+  /// 弹窗路由提供统一表面时，只构建内部内容。
+  final bool embedded;
 
   const TopicPreviewDialog({
     super.key,
@@ -92,20 +69,13 @@ class TopicPreviewDialog extends ConsumerStatefulWidget {
     this.customActionPanelBuilder,
     this.firstPostLoader,
     this.paneStack,
-    this.morphAnimation,
-    this.anchorRect,
-    this.anchorColor,
-    this.anchorRadius = 10,
+    this.embedded = false,
   });
 
   @override
   ConsumerState<TopicPreviewDialog> createState() => _TopicPreviewDialogState();
 
-  /// 显示预览弹窗
-  ///
-  /// [anchorRect] 为长按卡片的全局 rect(已裁掉卡片底部间距)。
-  /// 传入时走一镜到底:弹窗壳从卡片位置/底色/圆角连续变形到居中
-  /// 弹窗,关闭沿同路径收回;未传入回退为中心缩放(防御兜底)。
+  /// 从源卡片连续展开预览；没有来源时使用轻量淡入。
   static Future<void> show(
     BuildContext context, {
     required Topic topic,
@@ -113,72 +83,38 @@ class TopicPreviewDialog extends ConsumerStatefulWidget {
     List<PreviewAction>? actions,
     WidgetBuilder? customActionPanelBuilder,
     Future<String?> Function()? firstPostLoader,
+    BuildContext? sourceContext,
     Rect? anchorRect,
     Color? anchorColor,
     double anchorRadius = 10,
-  }) {
-    // 触觉反馈
+  }) async {
     HapticFeedback.mediumImpact();
-
-    // pop 弹窗后锚点 context 可能已失效,进弹窗前先捕获平行视界栈。
     final paneStack = EmbeddedStackScope.maybeOf(context);
-
-    if (anchorRect != null) {
-      // 一镜到底:变形由弹窗内部根据路由 animation 自驱(内容嵌在壳内
-      // 随壳变形),这里 transitionBuilder 必须恒等 —— 默认的整页淡入
-      // 会让壳从透明浮现,破坏"卡片浮起"的连续性
-      return showAppGeneralDialog(
-        context: context,
-        barrierDismissible: true,
-        barrierLabel: S.current.common_closePreview,
-        barrierColor: Colors.black54,
-        transitionDuration: const Duration(milliseconds: 350),
-        transitionBuilder: (context, animation, secondaryAnimation, child) =>
-            child,
-        pageBuilder: (context, animation, secondaryAnimation) {
-          return TopicPreviewDialog(
-            topic: topic,
-            onOpen: onOpen,
-            actions: actions,
-            customActionPanelBuilder: customActionPanelBuilder,
-            firstPostLoader: firstPostLoader,
-            paneStack: paneStack,
-            morphAnimation: animation,
-            anchorRect: anchorRect,
-            anchorColor: anchorColor,
-            anchorRadius: anchorRadius,
-          );
-        },
-      );
-    }
-
-    return showAppGeneralDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: S.current.common_closePreview,
-      barrierColor: Colors.black54,
-      transitionDuration: const Duration(milliseconds: 200),
-      pageBuilder: (context, animation, secondaryAnimation) {
-        return TopicPreviewDialog(
+    final previews = ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(topicPreviewCountProvider.notifier);
+    previews.state++;
+    try {
+      await showMorphingPreviewDialog(
+        context,
+        sourceContext: sourceContext,
+        anchorRect: anchorRect,
+        anchorColor: anchorColor,
+        anchorRadius: anchorRadius,
+        builder: (context) => TopicPreviewDialog(
           topic: topic,
           onOpen: onOpen,
           actions: actions,
           customActionPanelBuilder: customActionPanelBuilder,
           firstPostLoader: firstPostLoader,
           paneStack: paneStack,
-        );
-      },
-      transitionBuilder: (context, animation, secondaryAnimation, child) {
-        final curvedAnimation = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutBack,
-        );
-        return ScaleTransition(
-          scale: curvedAnimation,
-          child: FadeTransition(opacity: animation, child: child),
-        );
-      },
-    );
+          embedded: true,
+        ),
+      );
+    } finally {
+      if (previews.mounted) previews.state--;
+    }
   }
 }
 
@@ -188,6 +124,42 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
   bool _loadFailed = false;
 
   Topic get topic => widget.topic;
+
+  // 聊天书签复用了话题预览，id 是书签编号，不能用来打开话题。
+  bool get _canReadLater => topic.id > 0 && !topic.isChatMessageBookmark;
+
+  void _toggleReadLater() {
+    if (ModalRoute.isCurrentOf(context) != true) return;
+    // 已满时保留预览，整理清单后可直接重试。
+    if (toggleReadLater(ref, topic.id, _buildReadLaterItem)) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  ReadLaterItem _buildReadLaterItem() {
+    final target = topic.bookmarkedPostNumber ?? topic.lastReadPostNumber;
+    final postNumber = target != null && target > 0 ? target : null;
+    // 预览只加载主楼。续读其他楼层时只有对应的帖子书签能提供摘录。
+    String? cooked;
+    if (postNumber == null || postNumber == 1) {
+      cooked = _firstPostCooked?.isNotEmpty == true
+          ? _firstPostCooked
+          : topic.excerpt;
+    } else if (topic.bookmarkedPostNumber == postNumber) {
+      cooked = topic.excerpt;
+    }
+    return ReadLaterItem(
+      topicId: topic.id,
+      title: topic.title,
+      scrollToPostNumber: postNumber,
+      excerpt: cooked == null
+          ? null
+          : ReadLaterItem.excerptFromCooked(
+              emojiImagesToShortcodes(cooked).replaceAll('&hellip;', '…'),
+            ),
+      addedAt: DateTime.now(),
+    );
+  }
 
   @override
   void initState() {
@@ -234,7 +206,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
     final hasActions = widget.actions != null && widget.actions!.isNotEmpty;
     final hasCustomActionPanel = widget.customActionPanelBuilder != null;
 
-    final morphing = widget.morphAnimation != null;
+    final morphing = widget.embedded;
 
     // 壳体内容(两种模式共用):自定义面板(书签快捷重命名,固定) + 整体
     // 滚动区(标题/元信息/标签/正文一起滚,内容可视区最大化) + 固定底栏。
@@ -268,6 +240,10 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
                 ],
                 const SizedBox(height: 12),
                 _buildPostContent(context, theme),
+                if (_canReadLater) ...[
+                  const SizedBox(height: 12),
+                  _buildStats(theme),
+                ],
               ],
             ),
           ),
@@ -287,7 +263,9 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
               ? Material(type: MaterialType.transparency, child: sheetBody)
               : Material(
                   color: theme.colorScheme.surface,
-                  borderRadius: BorderRadius.circular(20),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(20),
+                  ),
                   clipBehavior: Clip.antiAlias,
                   elevation: 8,
                   child: sheetBody,
@@ -300,15 +278,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
       ],
     );
 
-    if (morphing) {
-      return MorphingDialogShell(
-        animation: widget.morphAnimation!,
-        anchorRect: widget.anchorRect!,
-        anchorColor: widget.anchorColor,
-        anchorRadius: widget.anchorRadius,
-        child: contentColumn,
-      );
-    }
+    if (morphing) return contentColumn;
 
     return Center(
       child: ConstrainedBox(
@@ -353,7 +323,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
             return;
           }
           navigator.push(
-            MaterialPageRoute(
+            InteractionPageRoute(
               builder: (_) => TopicDetailPage(
                 topicId: topicId,
                 initialTitle: topicSlug,
@@ -403,7 +373,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
   }
 
   Widget _buildExcerptFallback(ThemeData theme) {
-    final cleanExcerpt = topic.excerpt!
+    final cleanExcerpt = emojiImagesToShortcodes(topic.excerpt!)
         .replaceAll(RegExp(r'<[^>]*>'), '')
         .replaceAll('&hellip;', '...')
         .replaceAll('&amp;', '&')
@@ -417,8 +387,9 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
 
     final contentFontScale = ref.watch(preferencesProvider).contentFontScale;
     // 纯文本无色块:预览是轻量一瞥,excerpt 不需要卡片式衬底
-    return Text(
+    return EmojiText(
       cleanExcerpt,
+      inline: true,
       style: theme.textTheme.bodyMedium?.copyWith(
         color: theme.colorScheme.onSurfaceVariant,
         height: 1.6,
@@ -464,7 +435,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
                 child: Icon(
                   Symbols.push_pin_rounded,
                   size: 17,
-                  color: theme.colorScheme.primary,
+                  color: context.emphasis.selected,
                 ),
               ),
             ),
@@ -476,7 +447,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
                 child: Icon(
                   Symbols.check_box_rounded,
                   size: 17,
-                  color: Colors.green,
+                  color: context.appColors.green,
                 ),
               ),
             ),
@@ -538,7 +509,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
                     onTap: () {
                       Navigator.of(context).pop();
                       Navigator.of(context).push(
-                        MaterialPageRoute(
+                        InteractionPageRoute(
                           builder: (_) =>
                               CategoryTopicsPage(category: category),
                         ),
@@ -630,7 +601,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
             onTap: () {
               Navigator.of(context).pop();
               Navigator.of(context).push(
-                MaterialPageRoute(
+                InteractionPageRoute(
                   builder: (_) => TagTopicsPage(tagName: tag.name),
                 ),
               );
@@ -649,9 +620,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
     );
   }
 
-  /// 底栏:统计(💬回复 ❤点赞 👁浏览,内联小字)与操作(分享/查看详情)
-  /// 合一。无关闭按钮 —— 点遮罩/返回手势即关,与现代预览一致
-  Widget _buildBottomBar(BuildContext context, ThemeData theme) {
+  Widget _buildStats(ThemeData theme) {
     final metaColor = theme.colorScheme.onSurfaceVariant;
     final statStyle = theme.textTheme.labelSmall?.copyWith(
       color: metaColor,
@@ -668,8 +637,51 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
       ],
     );
 
+    return Wrap(
+      spacing: 14,
+      runSpacing: 4,
+      children: [
+        stat(Symbols.chat_bubble_rounded, replies),
+        stat(Symbols.favorite_border_rounded, topic.likeCount),
+        stat(Symbols.visibility_rounded, topic.views),
+      ],
+    );
+  }
+
+  Widget _buildReadLaterButton(BuildContext context) {
+    final saved = ref.watch(
+      readLaterProvider.select(
+        (items) => items.any((e) => e.topicId == topic.id),
+      ),
+    );
+    return IconButton(
+      onPressed: _toggleReadLater,
+      icon: Icon(Symbols.book_ribbon_rounded, size: 20, fill: saved ? 1 : 0),
+      tooltip: saved
+          ? context.l10n.topicDetail_removeFromReadLater
+          : context.l10n.topicDetail_addToReadLater,
+      visualDensity: VisualDensity.compact,
+    );
+  }
+
+  /// 操作固定在预览底部，主楼未加载或加载失败时也能直接加入。
+  Widget _buildBottomBar(BuildContext context, ThemeData theme) {
+    final details = FilledButton.icon(
+      style: _canReadLater
+          ? FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            )
+          : null,
+      onPressed: () {
+        Navigator.of(context).pop();
+        widget.onOpen?.call();
+      },
+      icon: const Icon(Symbols.open_in_new_rounded, size: 18),
+      label: Text(context.l10n.common_viewDetails),
+    );
+
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+      padding: EdgeInsets.fromLTRB(_canReadLater ? 12 : 20, 8, 12, 8),
       decoration: BoxDecoration(
         color: theme.colorScheme.surfaceContainerLow,
         border: Border(
@@ -680,13 +692,7 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
       ),
       child: Row(
         children: [
-          // 统计簇(左):三项恒显,窄屏自然压缩(字号小、间距紧)
-          stat(Symbols.chat_bubble_rounded, replies),
-          const SizedBox(width: 14),
-          stat(Symbols.favorite_border_rounded, topic.likeCount),
-          const SizedBox(width: 14),
-          stat(Symbols.visibility_rounded, topic.views),
-          const Spacer(),
+          if (!_canReadLater) Expanded(child: _buildStats(theme)),
           // 分享
           IconButton(
             onPressed: () {
@@ -700,19 +706,22 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
               SharePlus.instance.share(ShareParams(text: url));
             },
             icon: const Icon(Symbols.share_rounded, size: 20),
-            tooltip: S.current.common_share,
+            tooltip: context.l10n.common_share,
             visualDensity: VisualDensity.compact,
           ),
-          const SizedBox(width: 4),
-          // 查看详情(主操作)
-          FilledButton.icon(
-            onPressed: () {
-              Navigator.of(context).pop();
-              widget.onOpen?.call();
-            },
-            icon: const Icon(Symbols.open_in_new_rounded, size: 18),
-            label: Text(S.current.common_viewDetails),
-          ),
+          if (_canReadLater) ...[
+            _buildReadLaterButton(context),
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                heightFactor: 1,
+                child: details,
+              ),
+            ),
+          ] else ...[
+            const SizedBox(width: 4),
+            details,
+          ],
         ],
       ),
     );
@@ -721,7 +730,9 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
   Widget _buildCustomActions(BuildContext context, ThemeData theme) {
     return Material(
       color: theme.colorScheme.surface,
-      borderRadius: BorderRadius.circular(14),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(14),
+      ),
       clipBehavior: Clip.antiAlias,
       elevation: 8,
       child: Column(
@@ -779,21 +790,15 @@ class _TopicPreviewDialogState extends ConsumerState<TopicPreviewDialog> {
     return Container(
       width: 8,
       height: 8,
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: ColorUtils.readableOn(
-          _parseColor(category.color),
+          ColorUtils.category(category.color, Theme.of(context)),
           theme.brightness,
         ),
-        borderRadius: BorderRadius.circular(2),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(2),
+        ),
       ),
     );
-  }
-
-  Color _parseColor(String hex) {
-    hex = hex.replaceAll('#', '');
-    if (hex.length == 6) {
-      return Color(int.parse('0xFF$hex'));
-    }
-    return Colors.grey;
   }
 }

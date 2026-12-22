@@ -6,27 +6,55 @@ part of 'chat_channel_page.dart';
 /// 移动端输入条底部面板类型(键盘位互换,编辑器同款机制)
 enum _ComposerPanel { none, keyboard, emoji }
 
-/// 待发附件:本地文件 + 上传状态(上传成功持有 upload id)
-class _PendingAttachment {
-  final String filePath;
-  final String fileName;
-  final bool isImage;
-  int? uploadId;
-  bool failed = false;
+/// 仅供单测驱动真实 [_ChatComposer] 图片确认、上传重试与退场清理流程。
+@visibleForTesting
+class ChatComposerTestHarness {
+  _ChatComposerState? _state;
 
-  _PendingAttachment({
-    required this.filePath,
-    required this.fileName,
-    required this.isImage,
-  });
+  UploadTaskController get uploads => _state!._uploads;
 
-  bool get uploading => uploadId == null && !failed;
+  Future<void> confirmAndUploadImages(
+    List<String> paths,
+    List<String> names,
+  ) => _state!._confirmAndUploadImages(paths, names);
+
+  Future<void> send() => _state!._handleSend();
 }
 
-/// 输入条:视觉规格对齐 AiChatInput
-/// (外壳 surfaceContainerLow + 顶部圆角 16;输入框 filled surface 圆角 20;
-///  发送键 IconButton.filled 36×36)
-/// 能力:附件(拍照/相册/文件,选即传,带 upload_ids 发送)、@提及自动补全。
+@visibleForTesting
+Widget buildChatComposerForTest({
+  required ChatComposerTestHarness harness,
+  required ChatComposerController controller,
+  required FocusNode focusNode,
+  required Future<void> Function(List<int> uploadIds) onSend,
+  Future<ImageUploadResult?> Function(
+    BuildContext context,
+    String imagePath,
+    String imageName,
+  )?
+  confirmSingleImage,
+  Future<List<ImageUploadResult>?> Function(
+    BuildContext context,
+    List<String> imagePaths,
+    List<String> imageNames,
+  )?
+  confirmMultiImages,
+}) => _ChatComposer(
+  controller: controller,
+  focusNode: focusNode,
+  canSend: false,
+  editing: null,
+  replyingTo: null,
+  onSend: onSend,
+  onSendSticker: (_) {},
+  onCancelContext: () {},
+  debugHarness: harness,
+  debugConfirmSingleImage: confirmSingleImage,
+  debugConfirmMultiImages: confirmMultiImages,
+);
+
+/// 输入条复用工具条玻璃材质与统一提交按钮。
+/// 能力:附件(图片确认处理后上传、文件选即传，带 upload_ids 发送)、@提及自动补全。
 class _ChatComposer extends ConsumerStatefulWidget {
   final ChatComposerController controller;
   final FocusNode focusNode;
@@ -35,7 +63,7 @@ class _ChatComposer extends ConsumerStatefulWidget {
   final ChatMessage? replyingTo;
 
   /// 发送回调,附带已上传完成的 upload id 列表
-  final void Function(List<int> uploadIds) onSend;
+  final Future<void> Function(List<int> uploadIds) onSend;
 
   /// 表情包直发:不进输入框,选中即作为独立消息发出
   final void Function(String markdown) onSendSticker;
@@ -44,6 +72,22 @@ class _ChatComposer extends ConsumerStatefulWidget {
   /// 面板开合上报:PopScope.canPop 是页面构建期快照,面板态只在
   /// composer 内部 setState 的话页面不重建,返回键会直接退页
   final ValueChanged<bool>? onPanelOpenChanged;
+  @visibleForTesting
+  final ChatComposerTestHarness? debugHarness;
+  @visibleForTesting
+  final Future<ImageUploadResult?> Function(
+    BuildContext context,
+    String imagePath,
+    String imageName,
+  )?
+  debugConfirmSingleImage;
+  @visibleForTesting
+  final Future<List<ImageUploadResult>?> Function(
+    BuildContext context,
+    List<String> imagePaths,
+    List<String> imageNames,
+  )?
+  debugConfirmMultiImages;
 
   const _ChatComposer({
     super.key,
@@ -56,6 +100,9 @@ class _ChatComposer extends ConsumerStatefulWidget {
     required this.onSendSticker,
     required this.onCancelContext,
     this.onPanelOpenChanged,
+    this.debugHarness,
+    this.debugConfirmSingleImage,
+    this.debugConfirmMultiImages,
   });
 
   @override
@@ -64,6 +111,8 @@ class _ChatComposer extends ConsumerStatefulWidget {
 
 class _ChatComposerState extends ConsumerState<_ChatComposer> {
   final ImagePicker _imagePicker = ImagePicker();
+  bool _sending = false;
+  bool _sendingEdit = false;
 
   /// 桌面表情弹层:锚定输入条表情按钮
   final EmojiPopoverController? _emojiPopover = PlatformUtils.isDesktop
@@ -141,7 +190,7 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
     if (_readOnly != value) setState(() => _readOnly = value);
   }
 
-  final List<_PendingAttachment> _attachments = [];
+  final _uploads = UploadTaskController();
 
   // ---- @提及自动补全 ----
   Timer? _mentionDebounce;
@@ -158,6 +207,8 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
   @override
   void initState() {
     super.initState();
+    widget.debugHarness?._state = this;
+    _uploads.addListener(_onUploadsChanged);
     widget.controller.addListener(_onTextChanged);
     // 弹层开合同步表情按钮高亮:关闭路径不止按钮(外点/ESC/resize
     // 都走 controller 内部),必须监听而非在点击处手动 setState
@@ -182,8 +233,17 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
     if (mounted) setState(() {});
   }
 
+  void _onUploadsChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    if (identical(widget.debugHarness?._state, this)) {
+      widget.debugHarness?._state = null;
+    }
+    _uploads.removeListener(_onUploadsChanged);
+    _uploads.dispose();
     widget.controller.removeListener(_onTextChanged);
     _mentionDebounce?.cancel();
     _removeMentionOverlay();
@@ -247,91 +307,184 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
     Overlay.of(context).insert(_mentionOverlay!);
   }
 
-  bool get _hasReadyAttachment => _attachments.any((a) => a.uploadId != null);
-  bool get _hasUploading => _attachments.any((a) => a.uploading);
+  bool get _hasReadyAttachment =>
+      _uploads.tasks.any((a) => a.result?.id != null);
+  bool get _hasUploading => _uploads.tasks.any(
+    (task) =>
+        task.phase == UploadTaskPhase.queued ||
+        task.phase == UploadTaskPhase.uploading,
+  );
 
   bool get _canSendNow =>
+      !_sending &&
+      (
       // 编辑态不允许带新附件(网页版同语义:编辑只改文本)
       widget.editing != null
-      ? widget.canSend
-      : (widget.canSend || _hasReadyAttachment) && !_hasUploading;
+          ? widget.canSend
+          : (widget.canSend || _hasReadyAttachment) && !_uploads.hasPending);
 
   // ========== 附件 ==========
 
   Future<void> _pickFromCamera() async {
-    final picked = await _imagePicker.pickImage(
-      source: ImageSource.camera,
-      maxWidth: 4096,
-      maxHeight: 4096,
-    );
-    if (picked != null) _addAndUpload(picked.path, isImage: true);
+    final picked = await _imagePicker.pickImage(source: ImageSource.camera);
+    if (picked == null || !mounted) return;
+    await _confirmAndUploadImages([picked.path], [picked.name]);
   }
 
   Future<void> _pickFromGallery() async {
-    final picked = await _imagePicker.pickMultiImage(
-      maxWidth: 4096,
-      maxHeight: 4096,
+    final picked = await _imagePicker.pickMultiImage();
+    if (picked.isEmpty || !mounted) return;
+    await _confirmAndUploadImages(
+      picked.map((file) => file.path).toList(),
+      picked.map((file) => file.name).toList(),
     );
-    for (final file in picked) {
-      _addAndUpload(file.path, isImage: true);
-    }
   }
 
   Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (result == null) return;
-    for (final file in result.files) {
+    final result = await FilePicker.pickFiles();
+    if (result.isEmpty || !mounted) return;
+    final imagePaths = <String>[];
+    final imageNames = <String>[];
+    for (final file in result) {
       final path = file.path;
       if (path == null) continue;
       final ext = file.extension?.toLowerCase() ?? '';
-      _addAndUpload(
-        path,
-        isImage: const {
-          'jpg',
-          'jpeg',
-          'png',
-          'gif',
-          'webp',
-          'avif',
-        }.contains(ext),
-      );
+      if (const {
+        'jpg',
+        'jpeg',
+        'png',
+        'gif',
+        'webp',
+        'avif',
+        'heic',
+        'heif',
+        'bmp',
+        'svg',
+        'ico',
+      }.contains(ext)) {
+        imagePaths.add(path);
+        imageNames.add(file.name);
+      } else {
+        unawaited(_addAndUpload(path, isImage: false, fileName: file.name));
+      }
+    }
+    if (imagePaths.isNotEmpty) {
+      await _confirmAndUploadImages(imagePaths, imageNames);
     }
   }
 
-  void _addAndUpload(String path, {required bool isImage}) {
-    final attachment = _PendingAttachment(
-      filePath: path,
-      fileName: path.split(Platform.pathSeparator).last,
-      isImage: isImage,
-    );
-    setState(() => _attachments.add(attachment));
-    _upload(attachment);
-  }
-
-  Future<void> _upload(_PendingAttachment attachment) async {
+  Future<void> _confirmAndUploadImages(
+    List<String> paths,
+    List<String> names,
+  ) async {
+    if (!mounted || paths.isEmpty) return;
+    List<ImageUploadResult>? confirmedResults;
+    var enqueued = false;
     try {
-      final service = ref.read(discourseServiceProvider);
-      final result = await service.uploadFile(attachment.filePath);
+      if (paths.length == 1) {
+        final result = widget.debugConfirmSingleImage != null
+            ? await widget.debugConfirmSingleImage!(
+                context,
+                paths.single,
+                names.single,
+              )
+            : await showImageUploadDialog(
+                context,
+                imagePath: paths.single,
+                imageName: names.single,
+              );
+        if (result == null) return;
+        confirmedResults = [result];
+      } else {
+        final confirmed = widget.debugConfirmMultiImages != null
+            ? await widget.debugConfirmMultiImages!(context, paths, names)
+            : await showMultiImageUploadDialog(
+                context,
+                imagePaths: paths,
+                imageNames: names,
+              );
+        if (confirmed == null || confirmed.isEmpty) return;
+        confirmedResults = confirmed;
+      }
       if (!mounted) return;
-      setState(() {
-        attachment.uploadId = result.id;
-        attachment.failed = result.id == null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => attachment.failed = true);
-      ToastService.showError(e.toString());
+      _uploads.addBatch([
+        for (final result in confirmedResults)
+          _uploadRequest(
+            result.path,
+            result.originalName,
+            isImage: true,
+            onDispose: result.ownedTempPaths.isNotEmpty
+                ? result.releaseOwnedFiles
+                : null,
+          ),
+      ]);
+      enqueued = true;
+    } finally {
+      if (!enqueued && confirmedResults != null) {
+        for (final result in confirmedResults) {
+          unawaited(result.releaseOwnedFiles());
+        }
+      }
     }
   }
 
-  void _handleSend() {
+  UploadTaskRequest _uploadRequest(
+    String path,
+    String name, {
+    required bool isImage,
+    UploadDisposed? onDispose,
+  }) {
+    final service = ref.read(discourseServiceProvider);
+    return UploadTaskRequest(
+      path: path,
+      name: name,
+      isImage: isImage,
+      onDispose: onDispose,
+      execute: (cancelToken, onProgress) async {
+        final result = await service.uploadFile(
+          path,
+          cancelToken: cancelToken,
+          onProgress: onProgress,
+        );
+        if (result.id == null) throw StateError('上传响应缺少附件编号');
+        return result;
+      },
+    );
+  }
+
+  Future<void> _addAndUpload(
+    String path, {
+    required bool isImage,
+    String? fileName,
+  }) async {
+    if (!mounted) return;
+    _uploads.add(
+      _uploadRequest(
+        path,
+        fileName ?? path.split(Platform.pathSeparator).last,
+        isImage: isImage,
+      ),
+    );
+  }
+
+  Future<void> _handleSend() async {
     if (!_canSendNow) return;
     final uploadIds = [
-      for (final a in _attachments)
-        if (a.uploadId != null) a.uploadId!,
+      for (final a in _uploads.tasks)
+        if (a.result?.id != null) a.result!.id!,
     ];
-    widget.onSend(uploadIds);
-    setState(_attachments.clear);
+    setState(() {
+      _sending = true;
+      _sendingEdit = widget.editing != null;
+      for (final task in _uploads.tasks) {
+        _uploads.remove(task.id);
+      }
+    });
+    try {
+      await widget.onSend(uploadIds);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
   }
 
   // ========== @提及 ==========
@@ -399,18 +552,68 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
 
   // ========== UI ==========
 
+  static const _fieldMinVerticalPadding = 10.0;
+
+  /// 操作区与单行输入框等高；字体放大时一起增长，多行时贴底对齐最后一行。
+  /// 使用与 TextField 相同的样式和缩放，不按固定像素补偿按钮位置。
+  /// 输入框上下内边距由行高反推，让底色本身撑满操作区高度：
+  /// 装饰的 constraints 只撑大外框，底色仍按内容高度画在顶部。
+  ({double actionHeight, EdgeInsets fieldPadding}) _inputMetrics(
+    BuildContext context,
+    TextStyle style,
+  ) {
+    final painter = TextPainter(
+      text: TextSpan(text: ' ', style: style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+    );
+    final lineHeight = painter.preferredLineHeight;
+    painter.dispose();
+    final actionHeight = math.max(
+      kMinInteractiveDimension,
+      lineHeight + _fieldMinVerticalPadding * 2,
+    );
+    return (
+      actionHeight: actionHeight,
+      fieldPadding: EdgeInsets.symmetric(
+        horizontal: 16,
+        vertical: (actionHeight - lineHeight) / 2,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final bottomPadding = MediaQuery.of(context).padding.bottom;
+    final bottomPadding = PlatformUtils.isDesktop
+        ? MediaQuery.paddingOf(context).bottom
+        : 0.0;
     final editing = widget.editing;
     final replyingTo = widget.replyingTo;
     final contextMessage = editing ?? replyingTo;
+    final inputStyle = (theme.useMaterial3
+        ? theme.textTheme.bodyLarge
+        : theme.textTheme.titleMedium)!;
+    final inputMetrics = _inputMetrics(context, inputStyle);
+    final actionHeight = inputMetrics.actionHeight;
+    Widget actionSlot(Widget child) => SizedBox(
+      width: kMinInteractiveDimension,
+      height: actionHeight,
+      child: Center(child: child),
+    );
+    final actionStyle = IconButton.styleFrom(
+      minimumSize: const Size.square(36),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.standard,
+      tapTargetSize: MaterialTapTargetSize.padded,
+    );
 
     // 悬浮卡:四周圆角 + 外边距 + 描边投影;移动端底部安全区/键盘
-    // 占位交给下方 ChatBottomPanelContainer,卡本身静止态不再留间距
-    // (卡下直接是导航条沉浸区);键盘/表情面板起来时留 8,输入行
-    // 不贴键盘/面板顶(用户点名"键盘弹起时不能一点边距没有")
+    // 占位交给下方 ChatBottomPanelContainer,卡底恒留 8,输入行不贴
+    // 导航条/键盘/面板顶。间距不能跟面板态走:输入框聚焦但键盘未弹
+    // (进页 autofocus、菜单关闭后焦点回来)是 keyboard 态,收键盘或
+    // 菜单抢焦点是 none 态,同样停在安全区上方却差 8,整个列表跟着跳
     final composerCard = CompositedTransformTarget(
       link: _composerLink,
       child: Padding(
@@ -418,49 +621,20 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
           8,
           0,
           8,
-          PlatformUtils.isDesktop
-              ? 8 + bottomPadding
-              : (_currentPanel == _ComposerPanel.none ? 0 : 8),
+          PlatformUtils.isDesktop ? 8 + bottomPadding : 8,
         ),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.4),
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.08),
-                blurRadius: 12,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
+        child: GlassSurfaceFrame(
+          key: const ValueKey('chat-composer-surface'),
+          radius: 24,
+          recipe: GlassRecipe.toolbar,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                // 待发附件预览行
-                if (_attachments.isNotEmpty) ...[
-                  SizedBox(
-                    height: 64,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: _attachments.length,
-                      separatorBuilder: (_, _) => const SizedBox(width: 6),
-                      itemBuilder: (context, index) => _PendingAttachmentTile(
-                        attachment: _attachments[index],
-                        onRemove: () =>
-                            setState(() => _attachments.removeAt(index)),
-                        onRetry: () {
-                          setState(() => _attachments[index].failed = false);
-                          _upload(_attachments[index]);
-                        },
-                      ),
-                    ),
-                  ),
+                // 与编辑器共用任务卡，失败保留重试，取消会终止请求。
+                if (_uploads.tasks.isNotEmpty) ...[
+                  ChatUploadStrip(controller: _uploads),
                   const SizedBox(height: 6),
                 ],
                 // 编辑/回复上下文条
@@ -472,9 +646,11 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
                         horizontal: 10,
                         vertical: 6,
                       ),
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: theme.colorScheme.surface,
-                        borderRadius: BorderRadius.circular(12),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: context.shapes.borderRadius(12),
+                        ),
                       ),
                       child: Row(
                         children: [
@@ -483,7 +659,7 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
                                 ? Symbols.edit_rounded
                                 : Symbols.reply_rounded,
                             size: 18,
-                            color: theme.colorScheme.primary,
+                            color: context.emphasis.accent,
                           ),
                           const SizedBox(width: 10),
                           Expanded(
@@ -497,7 +673,7 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
                                           replyingTo!.user?.username ?? '',
                                         ),
                                   style: theme.textTheme.labelSmall?.copyWith(
-                                    color: theme.colorScheme.primary,
+                                    color: context.emphasis.accent,
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
@@ -532,84 +708,75 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
                     // 表情按钮(桌面锚定弹层,移动底部面板);
                     // 移动端面板开着时换键盘图标(示意再点切回键盘)
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 1, right: 4),
-                      child: _wrapEmojiAnchor(
-                        Builder(
-                          builder: (context) {
-                            final panelOpen =
-                                _emojiPopover?.isOpen == true ||
-                                _intendedPanel == _ComposerPanel.emoji;
-                            return IconButton(
-                              onPressed: _pickEmoji,
-                              icon: Icon(
-                                panelOpen && !PlatformUtils.isDesktop
-                                    ? Symbols.keyboard_alt_rounded
-                                    : Symbols.sentiment_satisfied_rounded,
-                                size: 22,
-                                fill: panelOpen ? 1 : 0,
-                              ),
-                              style: IconButton.styleFrom(
-                                minimumSize: const Size(36, 36),
-                                padding: EdgeInsets.zero,
-                              ),
-                              color: panelOpen
-                                  ? theme.colorScheme.primary
-                                  : theme.colorScheme.onSurfaceVariant,
-                              tooltip: context.l10n.chat_emoji,
-                            );
-                          },
+                      padding: const EdgeInsets.only(right: 4),
+                      child: actionSlot(
+                        _wrapEmojiAnchor(
+                          Builder(
+                            builder: (context) {
+                              final panelOpen =
+                                  _emojiPopover?.isOpen == true ||
+                                  _intendedPanel == _ComposerPanel.emoji;
+                              return IconButton(
+                                onPressed: _pickEmoji,
+                                icon: Icon(
+                                  panelOpen && !PlatformUtils.isDesktop
+                                      ? Symbols.keyboard_alt_rounded
+                                      : Symbols.sentiment_satisfied_rounded,
+                                  size: 22,
+                                  fill: panelOpen ? 1 : 0,
+                                ),
+                                style: actionStyle,
+                                color: panelOpen
+                                    ? theme.colorScheme.primary
+                                    : theme.colorScheme.onSurfaceVariant,
+                                tooltip: context.l10n.chat_emoji,
+                              );
+                            },
+                          ),
                         ),
                       ),
                     ),
-                    Expanded(child: _buildField(context, theme)),
+                    Expanded(
+                      child: _buildField(
+                        context,
+                        theme,
+                        style: inputStyle,
+                        padding: inputMetrics.fieldPadding,
+                      ),
+                    ),
                     // 附件(编辑态隐藏):输入框右侧、发送键左边
                     // (通用 IM 秩序 [表情][输入框][附件][发送];之前在最左
                     // 不合 IM 习惯,用户点名)
                     if (editing == null)
                       Padding(
-                        padding: const EdgeInsets.only(bottom: 1, left: 4),
-                        child: Builder(
-                          builder: (buttonContext) => IconButton(
-                            onPressed: () => _showAttachmentMenu(buttonContext),
-                            icon: const Icon(
-                              Symbols.attach_file_rounded,
-                              size: 22,
+                        padding: const EdgeInsets.only(left: 4),
+                        child: actionSlot(
+                          Builder(
+                            builder: (buttonContext) => IconButton(
+                              onPressed: () =>
+                                  _showAttachmentMenu(buttonContext),
+                              icon: const Icon(
+                                Symbols.attach_file_rounded,
+                                size: 22,
+                              ),
+                              style: actionStyle,
+                              color: theme.colorScheme.onSurfaceVariant,
+                              tooltip: context.l10n.chat_attach,
                             ),
-                            style: IconButton.styleFrom(
-                              minimumSize: const Size(36, 36),
-                              padding: EdgeInsets.zero,
-                            ),
-                            color: theme.colorScheme.onSurfaceVariant,
-                            tooltip: context.l10n.chat_attach,
                           ),
                         ),
                       ),
                     const SizedBox(width: 6),
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 1),
-                      child: IconButton.filled(
+                    actionSlot(
+                      ComposerSubmitButton(
+                        compact: true,
+                        label: context.l10n.chat_send,
                         onPressed: _canSendNow ? _handleSend : null,
-                        icon: _hasUploading
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: LoadingSpinner(),
-                              )
-                            : Icon(
-                                editing != null
-                                    ? Symbols.check_rounded
-                                    : Symbols.send_rounded,
-                                size: 20,
-                              ),
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(36, 36),
-                          padding: EdgeInsets.zero,
-                          backgroundColor: theme.colorScheme.primary,
-                          foregroundColor: theme.colorScheme.onPrimary,
-                          disabledBackgroundColor: theme.colorScheme.onSurface
-                              .withValues(alpha: 0.1),
-                        ),
-                        tooltip: context.l10n.chat_send,
+                        busy: _sending || _hasUploading,
+                        animateFlight: _sending,
+                        icon: (_sending ? _sendingEdit : editing != null)
+                            ? Symbols.check_rounded
+                            : null,
                       ),
                     ),
                   ],
@@ -872,39 +1039,52 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
   static String? _mentionAvatarUrl(MentionUser user) {
     final template = user.avatarTemplate;
     if (template == null || template.isEmpty) return null;
-    return UrlHelper.resolveUrlWithCdn(template.replaceAll('{size}', '96'));
+    return UrlHelper.resolveUrlWithCdn(AvatarUrl.resolve(template, size: 96));
   }
 
-  InputDecoration _fieldDecoration(BuildContext context, ThemeData theme) {
+  InputDecoration _fieldDecoration(
+    BuildContext context,
+    ThemeData theme, {
+    required EdgeInsets padding,
+  }) {
     return InputDecoration(
       hintText: context.l10n.chat_inputHint,
       hintStyle: TextStyle(
         color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
       ),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: context.shapes.borderRadius(20),
         borderSide: BorderSide.none,
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: context.shapes.borderRadius(20),
         borderSide: BorderSide.none,
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: context.shapes.borderRadius(20),
         borderSide: BorderSide.none,
       ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      contentPadding: padding,
       isDense: true,
+      // 桌面默认 compact 密度会再扣掉 8 高度，内边距已按操作区高度算好
+      visualDensity: VisualDensity.standard,
       filled: true,
       fillColor: theme.colorScheme.surface,
       hoverColor: Colors.transparent,
     );
   }
 
-  Widget _buildField(BuildContext context, ThemeData theme) {
+  Widget _buildField(
+    BuildContext context,
+    ThemeData theme, {
+    required TextStyle style,
+    required EdgeInsets padding,
+  }) {
     final field = TextField(
       controller: widget.controller,
       focusNode: widget.focusNode,
+      style: style,
+      textAlignVertical: TextAlignVertical.center,
       // 全端自动聚焦:桌面正常输入;移动端初始 readOnly,聚焦只点亮光标
       // 闪烁、不弹键盘(配合 showCursor)。要输入,点输入框唤起键盘
       autofocus: true,
@@ -919,7 +1099,7 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
       // 退格命中 :shortcode: 局部时扩删整个表情(boost 输入条同款),
       // 否则删一下只掉个冒号,表情"炸回"文本
       inputFormatters: const [EmojiShortcodeDeleteFormatter()],
-      decoration: _fieldDecoration(context, theme),
+      decoration: _fieldDecoration(context, theme, padding: padding),
     );
     if (!PlatformUtils.isDesktop) {
       // 面板开着(readOnly)时点输入框=收面板换键盘(编辑器同款)
@@ -953,109 +1133,6 @@ class _ChatComposerState extends ConsumerState<_ChatComposer> {
         },
         child: field,
       ),
-    );
-  }
-}
-
-/// 待发附件缩略卡:图片显示缩略图,文件显示图标;上传中蒙层转圈,
-/// 失败蒙层可点重试;右上角删除
-class _PendingAttachmentTile extends StatelessWidget {
-  final _PendingAttachment attachment;
-  final VoidCallback onRemove;
-  final VoidCallback onRetry;
-
-  const _PendingAttachmentTile({
-    required this.attachment,
-    required this.onRemove,
-    required this.onRetry,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Stack(
-      children: [
-        Container(
-          width: 64,
-          height: 64,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: attachment.isImage
-              ? Image.file(
-                  File(attachment.filePath),
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) =>
-                      const Icon(Symbols.broken_image_rounded),
-                )
-              : Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Symbols.description_rounded, size: 22),
-                      const SizedBox(height: 2),
-                      Text(
-                        attachment.fileName,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontSize: 8,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-        ),
-        // 上传中/失败蒙层
-        if (attachment.uploading || attachment.failed)
-          Positioned.fill(
-            child: Material(
-              color: Colors.black.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(12),
-              child: attachment.failed
-                  ? InkWell(
-                      onTap: onRetry,
-                      borderRadius: BorderRadius.circular(12),
-                      child: const Icon(
-                        Symbols.refresh_rounded,
-                        color: Colors.white,
-                        size: 22,
-                      ),
-                    )
-                  : const Center(
-                      child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: LoadingSpinner(),
-                      ),
-                    ),
-            ),
-          ),
-        // 删除按钮
-        Positioned(
-          top: 2,
-          right: 2,
-          child: GestureDetector(
-            onTap: onRemove,
-            child: Container(
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.55),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Symbols.close_rounded,
-                size: 12,
-                color: Colors.white,
-              ),
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

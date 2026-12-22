@@ -1,12 +1,13 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
 import '../../../../../l10n/s.dart';
+import 'ai_content_block.dart';
 import 'markdown_toolbar.dart';
 
 /// 编辑器工具定义
 ///
-/// 工具栏外显区和「更多」工具面板共用同一份注册表（[editorTools]）。
+/// 工具栏收起态、展开网格和快捷面板共用同一份注册表（[editorTools]）。
 /// 普通工具提供 [action]；需要二级选择的工具（标题、Callout）提供
 /// [menuItems] + [onMenuSelected]。
 class EditorTool {
@@ -86,6 +87,7 @@ final List<EditorTool> editorTools = [
       PopupMenuItem(value: '3', child: Text(s.toolbar_h3)),
       PopupMenuItem(value: '4', child: Text(s.toolbar_h4)),
       PopupMenuItem(value: '5', child: Text(s.toolbar_h5)),
+      PopupMenuItem(value: '6', child: Text(s.toolbar_h6)),
     ],
     onMenuSelected: (t, value) =>
         t.applyLinePrefix('${'#' * int.parse(value)} '),
@@ -134,6 +136,16 @@ final List<EditorTool> editorTools = [
     icon: const FaIcon(FontAwesomeIcons.quoteRight),
     label: (s) => s.toolPanel_quote,
     action: (t) => t.insertQuote(),
+  ),
+  EditorTool(
+    id: 'aiContent',
+    icon: const Icon(Icons.auto_awesome_outlined),
+    label: (s) => s.editor_aiContent,
+    menuItems: (s) => [
+      for (final block in AiContentBlock.available)
+        PopupMenuItem(value: block.name, child: Text(block.label(s))),
+    ],
+    onMenuSelected: (t, value) => t.insertAiContent(AiContentBlock.values.byName(value)),
   ),
   EditorTool(
     id: 'callout',
@@ -234,5 +246,6 @@ final List<EditorTool> editorTools = [
 
 /// 按注册表顺序过滤出外显工具
 List<EditorTool> resolveVisibleTools(List<String> ids) {
-  return editorTools.where((tool) => ids.contains(tool.id)).toList();
+  final byId = {for (final tool in editorTools) tool.id: tool};
+  return [for (final id in ids.toSet()) if (byId[id] != null) byId[id]!];
 }

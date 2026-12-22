@@ -101,11 +101,11 @@ extension _PostFooterMenuActions on _PostFooterSectionState {
                 ListTile(
                   leading: Icon(
                     Symbols.edit_rounded,
-                    color: theme.colorScheme.primary,
+                    color: context.emphasis.accent,
                   ),
                   title: Text(
                     context.l10n.common_edit,
-                    style: TextStyle(color: theme.colorScheme.primary),
+                    style: TextStyle(color: context.emphasis.accent),
                   ),
                   onTap: () {
                     Navigator.pop(ctx);
@@ -113,8 +113,7 @@ extension _PostFooterMenuActions on _PostFooterSectionState {
                   },
                 ),
               // 菜单点击后才构建，用 read 避免给楼层常驻树增加监听。
-              if (ref.read(preferencesProvider).aiTranslationEnabled &&
-                  ref.read(aiTranslationSelectedModelProvider) != null)
+              if (ref.read(preferencesProvider).aiTranslationEnabled)
                 ListTile(
                   leading: Icon(
                     Symbols.translate_rounded,
@@ -213,7 +212,7 @@ extension _PostFooterMenuActions on _PostFooterSectionState {
                         ? Symbols.check_box_rounded
                         : Symbols.check_box_outline_blank_rounded,
                     color: _isAcceptedAnswer
-                        ? Colors.green
+                        ? context.appColors.green
                         : theme.colorScheme.onSurface,
                   ),
                   title: Text(
@@ -222,7 +221,7 @@ extension _PostFooterMenuActions on _PostFooterSectionState {
                         : context.l10n.post_acceptSolution,
                     style: TextStyle(
                       color: _isAcceptedAnswer
-                          ? Colors.green
+                          ? context.appColors.green
                           : theme.colorScheme.onSurface,
                     ),
                   ),
@@ -287,11 +286,11 @@ extension _PostFooterMenuActions on _PostFooterSectionState {
                 ListTile(
                   leading: Icon(
                     Symbols.restore_rounded,
-                    color: theme.colorScheme.primary,
+                    color: context.emphasis.accent,
                   ),
                   title: Text(
                     context.l10n.common_restore,
-                    style: TextStyle(color: theme.colorScheme.primary),
+                    style: TextStyle(color: context.emphasis.accent),
                   ),
                   onTap: _isDeleting
                       ? null

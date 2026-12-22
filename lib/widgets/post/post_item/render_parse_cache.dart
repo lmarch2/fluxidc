@@ -35,6 +35,10 @@ class RenderParseCache {
   /// 长帖:post.id → (签名, LongPostParseData)
   static final _long = <int, _LongEntry>{};
 
+  /// 通用 HTML（如聊天消息等无 Post 语境）:cacheKey → (原始 cooked, parsedNodes)
+  static const int _genericCap = 256;
+  static final _generic = <String, _GenericEntry>{};
+
   /// 帖子渲染内容签名:cooked + mention 状态 + 链接点击数
   /// (preprocessCookedForRender 的全部输入)。
   static int signatureOf(Post post) {
@@ -118,6 +122,24 @@ class RenderParseCache {
     return data;
   }
 
+  /// 通用 HTML 解析产物（聊天消息等无 Post 语境）：按 [cacheKey] 与原文精确
+  /// 比对缓存纯数据节点，避免列表滚出回收再滑回时重复解析导致下游文字缓存失效。
+  static List<BlockNode> genericHtml(String cacheKey, String cookedHtml) {
+    final cached = _generic.remove(cacheKey);
+    if (cached != null && cached.cookedHtml == cookedHtml) {
+      _generic[cacheKey] = cached;
+      return cached.nodes;
+    }
+    final nodes = List<BlockNode>.unmodifiable(
+      ParagraphParser().parse(cookedHtml),
+    );
+    _generic[cacheKey] = _GenericEntry(cookedHtml: cookedHtml, nodes: nodes);
+    while (_generic.length > _genericCap) {
+      _generic.remove(_generic.keys.first);
+    }
+    return nodes;
+  }
+
   static void _evict(Map<int, Object?> map, int cap) {
     while (map.length > cap) {
       map.remove(map.keys.first);
@@ -129,7 +151,14 @@ class RenderParseCache {
   static void clear() {
     _short.clear();
     _long.clear();
+    _generic.clear();
   }
+}
+
+class _GenericEntry {
+  const _GenericEntry({required this.cookedHtml, required this.nodes});
+  final String cookedHtml;
+  final List<BlockNode> nodes;
 }
 
 class _ShortEntry {
@@ -167,6 +196,7 @@ class LongPostParseData {
   final ParagraphParser _parser;
   final List<List<BlockNode>?> _parsed;
   final List<int?> _offsets;
+  int _parsedCount = 0;
 
   /// 第 [index] 块的解析结果(未解析时顺序补齐前缀并缓存)。
   List<BlockNode> parsedChunkAt(int index) {
@@ -182,16 +212,28 @@ class LongPostParseData {
 
   /// 是否还有未解析的 chunk(空闲预热用)。chunks 为空视为已完成,
   /// 否则空条目会被预热循环永远选中却无事可做,零延时自转锁死 UI 线程。
-  bool get fullyParsed => _parsed.isEmpty || _parsed.last != null;
+  bool get fullyParsed => _parsedCount == chunks.length;
 
-  /// 顺序解析 0..[index](offset 有前缀依赖)。已解析的块直接跳过,
-  /// 单块只解析一次。
+  /// 从已缓存的前缀继续解析至 [index]，已解析的块直接命中。
   void ensureParsedThrough(int index) {
-    for (var i = 0; i <= index; i++) {
-      if (_parsed[i] != null) continue;
+    while (_parsedCount <= index) {
+      final i = _parsedCount;
       final prevOffset = i == 0 ? 0 : _offsets[i - 1]!;
       final prevCount = i == 0 ? 0 : countImageRuns(_parsed[i - 1]!);
       final offset = prevOffset + prevCount;
+      final range = chunks[i].tableRows;
+      if (range != null && range.start > 0) {
+        // 一张表只解析一次。后续分段从前段取得原表，图片偏移仍按实际行递增。
+        final previous = _parsed[i - 1]!.singleOrNull;
+        _parsed[i] = previous is TableSliceNode
+            ? List.unmodifiable([
+                TableSliceNode(previous.wholeTable, range.start, range.end),
+              ])
+            : const [];
+        _offsets[i] = offset;
+        _parsedCount++;
+        continue;
+      }
       // Stopwatch + noteSpan:release 下单块解析成本进 JANK 账单
       // (类无 post 引用,标签用 块序号+大小;监控关闭时空操作)
       final watch = Stopwatch()..start();
@@ -208,21 +250,26 @@ class LongPostParseData {
         'parse:chunk$i(${(chunks[i].html.length / 1000).toStringAsFixed(1)}k)',
         watch.elapsedMicroseconds,
       );
-      _parsed[i] = List.unmodifiable(nodes);
+      // 若宿主预处理改变了结构，保留原解析结果，后段不重复显示。
+      final table = nodes.singleOrNull;
+      if (range != null &&
+          table is TableNode &&
+          table.rows.length == range.total) {
+        _parsed[i] = List.unmodifiable([TableSliceNode(table, 0, range.end)]);
+      } else {
+        _parsed[i] = List.unmodifiable(nodes);
+      }
       _offsets[i] = offset;
+      _parsedCount++;
     }
   }
 
   /// 预热一步:解析下一个未解析的 chunk,返回是否还有剩余。
   /// 空闲时逐块调用,把 parse 挪出滚动关键帧。
   bool warmUpOneChunk() {
-    for (var i = 0; i < _parsed.length; i++) {
-      if (_parsed[i] == null) {
-        ensureParsedThrough(i);
-        return i < _parsed.length - 1;
-      }
-    }
-    return false;
+    if (fullyParsed) return false;
+    ensureParsedThrough(_parsedCount);
+    return !fullyParsed;
   }
 
   /// 全帖 lightbox 画廊项(触发全 chunk 解析)。首次点图时被

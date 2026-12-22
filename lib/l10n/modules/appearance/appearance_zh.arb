@@ -1,4 +1,11 @@
 {
+  "appearance_themeLibrary": "全部主题",
+  "appearance_interface": "界面",
+  "appearance_backgroundEffects": "背景与效果",
+  "appearance_previewText": "让阅读更合你的习惯",
+  "appearance_colorSettings": "配色与风格",
+  "appearance_bgNone": "未设置背景",
+  "appearance_fontPreview": "当前字体与代码预览",
   "@@locale": "zh",
   "appearance_appIcon": "应用图标",
   "appearance_bgBlur": "背景模糊",
@@ -30,8 +37,99 @@
   "appearance_displayMode": "屏幕帧率",
   "appearance_displayModeAuto": "自动",
   "appearance_displayModeRestartHint": "部分设备需重启应用后生效",
+  "appearance_emojiStyle": "表情风格",
+  "appearance_emojiStyleDesc": "帖子、回应等处标准表情的画风，仅 Noto Emoji 播放动态表情",
+  "appearance_emojiStyleFollowSite": "跟随站点",
+  "appearance_emojiStyleStandard": "标准",
   "appearance_font": "字体",
   "appearance_fontSystem": "系统默认",
+  "appearance_fontBody": "正文字体",
+  "appearance_fontMono": "等宽字体",
+  "appearance_fontFollowTheme": "跟随主题",
+  "appearance_fontThemeSuggests": "主题推荐：{name}",
+  "@appearance_fontThemeSuggests": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_fontThemeNone": "主题未指定，使用系统字体",
+  "appearance_fontMonoSystem": "系统等宽",
+  "appearance_fontNotDownloaded": "未下载 · {size}",
+  "@appearance_fontNotDownloaded": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_fontQueued": "等待下载",
+  "appearance_fontDownloading": "下载中 {percent}%",
+  "@appearance_fontDownloading": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_fontVerifying": "校验中…",
+  "appearance_fontReady": "已就绪 · {size}",
+  "@appearance_fontReady": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_fontDownload": "下载",
+  "appearance_fontDelete": "删除字体",
+  "appearance_fontCancel": "取消下载",
+  "appearance_fontRetry": "重试",
+  "appearance_fontNetworkError": "网络连接失败",
+  "appearance_fontCorrupted": "下载内容校验失败",
+  "appearance_fontInvalidSource": "自定义镜像地址无效",
+  "appearance_fontStorageError": "无法写入本地存储",
+  "appearance_fontPinnedSourceFailed": "指定的下载源不可用，可改用「自动」重试",
+  "appearance_fontSource": "字体下载源",
+  "appearance_fontSourceAuto": "自动（测速选最快）",
+  "appearance_fontSourceNpmmirror": "npmmirror（国内推荐）",
+  "appearance_fontSourceCustom": "自定义镜像",
+  "appearance_fontSourceCustomHint": "镜像地址模板，需包含包名、版本与文件路径占位",
+  "appearance_fontSourceTest": "测速",
+  "appearance_fontSourceUnreachable": "不可达",
+  "appearance_fontChangeSource": "换源",
+  "appearance_fontMigrationTitle": "需要下载 MiSans 字体",
+  "appearance_fontMigrationBody": "MiSans 不再随安装包内置。下载后（约 {size}）即可继续使用，下载完成前暂用系统字体。",
+  "@appearance_fontMigrationBody": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_fontMigrationLater": "先用系统字体",
+  "appearance_fontMigrationBackground": "后台下载",
+  "appearance_fontReadyToast": "{name} 已就绪",
+  "@appearance_fontReadyToast": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_glass": "玻璃效果",
+  "appearance_glassEnabled": "启用玻璃效果",
+  "appearance_glassScope": "统一控制底栏与编辑工具岛的玻璃效果，不影响顶栏、弹窗模糊或壁纸模糊。关闭后使用实色表面。",
+  "appearance_glassEffectLevel": "效果档位",
+  "appearance_glassAuto": "自动",
+  "appearance_glassAutoDesc": "默认选项：根据当前渲染后端和主题选择完整玻璃或基础磨砂，不评估设备性能。",
+  "appearance_glassBasic": "基础磨砂",
+  "appearance_glassBasicDesc": "保留背景模糊与色罩，不使用光学折射。",
+  "appearance_glassFull": "完整玻璃",
+  "appearance_glassFullDesc": "启用光学折射；后端不支持或着色器不可用时回退到基础磨砂。",
+  "appearance_glassUnsupported": "当前渲染后端不支持着色器滤镜，自动和完整玻璃均使用基础磨砂。",
+  "appearance_glassSettingsEntry": "前往外观设置，统一调整底栏与编辑工具岛的玻璃效果。",
   "appearance_iconClassic": "经典",
   "appearance_iconModern": "现代",
   "appearance_language": "语言",
@@ -43,24 +141,155 @@
   "appearance_large": "大",
   "appearance_m3eStyle": "M3E 组件风格",
   "appearance_m3eStyleDesc": "加载动画、进度条、按钮形变与下拉刷新",
+  "appearance_motion": "转场与手势",
+  "appearance_pageTransition": "页面转场动画",
+  "appearance_pageTransitionDesc": "切换页面进出动效，所有风格均支持侧滑跟手",
+  "appearance_pageTransitionSlideParallax": "横向视差",
+  "appearance_pageTransitionSlideParallaxDesc": "右侧滑入，下层页面线性左移联动",
+  "appearance_pageTransitionDepthCard": "景深卡片",
+  "appearance_pageTransitionDepthCardDesc": "右侧滑入覆盖，下层微缩压暗呈现层次",
+  "appearance_pageTransitionCoverSlide": "静止覆盖",
+  "appearance_pageTransitionCoverSlideDesc": "右侧滑入覆盖，下层保持静止不裁切内容",
+  "appearance_pageTransitionZoomFade": "缩放淡入",
+  "appearance_pageTransitionZoomFadeDesc": "原地缩放并渐显，拖动时线性缩放淡出",
+  "appearance_pageTransitionNone": "无动画",
+  "appearance_pageTransitionNoneDesc": "点击瞬间切换，全屏侧滑时仍保留跟手平移",
+  "appearance_predictiveBack": "预测式返回",
+  "appearance_predictiveBackDesc": "控制 Android 系统边缘侧滑返回时的实时预演方式",
+  "appearance_predictiveBackNativeCard": "原生卡片",
+  "appearance_predictiveBackNativeCardDesc": "整页微缩圆角卡片并透出下层页面与暗幕",
+  "appearance_predictiveBackFollowTransition": "跟随转场动画",
+  "appearance_predictiveBackFollowTransitionDesc": "边缘侧滑 1:1 线性跟手驱动当前所选的页面转场",
+  "appearance_predictiveBackOff": "关闭",
+  "appearance_predictiveBackOffDesc": "关闭应用内与退回桌面的预测预演，松手后直接返回",
   "appearance_modeAuto": "自动",
   "appearance_modeBlack": "纯黑",
   "appearance_modeDark": "深色",
   "appearance_modeLight": "浅色",
-  "appearance_neutral": "中性",
-  "appearance_neutralDesc": "表面不随主题色彩染色",
+  "appearance_theme": "主题",
+  "appearance_themeGroupGenerated": "动态取色",
+  "appearance_themeGroupClean": "素雅",
+  "appearance_themeGroupReading": "阅读",
+  "appearance_themeGroupCode": "代码配色",
+  "appearance_themeGroupCustom": "我的主题",
+  "appearance_themeMaterial": "Material",
+  "appearance_themeMinimal": "简约",
+  "appearance_themeVariant": "口味",
+  "appearance_themeAccent": "强调色",
+  "appearance_themeCustomAccent": "自定义",
+  "appearance_customThemeNew": "新建主题",
+  "appearance_customThemeDuplicate": "复制并编辑",
+  "appearance_customThemeCopyCode": "复制主题代码",
+  "appearance_customThemeCodeCopied": "主题代码已复制",
+  "appearance_customThemeImport": "从剪贴板导入",
+  "appearance_customThemeImported": "已导入「{name}」",
+  "@appearance_customThemeImported": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_customThemeImportFailed": "剪贴板里没有可用的主题代码",
+  "appearance_themeResetConfirm": "恢复默认的主题、强调色、配色风格和圆角？自定义的颜色与主题会保留。",
+  "appearance_customThemeDeleteConfirm": "删除主题「{name}」？",
+  "@appearance_customThemeDeleteConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_customThemeName": "主题名称",
+  "appearance_customThemeCopyName": "{name} 副本",
+  "@appearance_customThemeCopyName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_themeEditorTitle": "编辑主题",
+  "appearance_themeEditorBase": "基础色",
+  "appearance_themeEditorBg": "背景",
+  "appearance_themeEditorFg": "文字",
+  "appearance_themeEditorFgMuted": "次要文字",
+  "appearance_themeEditorBorder": "分割线",
+  "appearance_themeEditorHues": "色相",
+  "appearance_themeEditorAccentHint": "点按修改，长按删除",
+  "appearance_themeEditorAdjusted": "对比度不足，显示时已自动调整",
+  "appearance_themeEditorStyle": "界面风格",
+  "appearance_styleSurfaces": "卡片与分组",
+  "appearance_styleSurfacesFilled": "色块",
+  "appearance_styleSurfacesOutlined": "描边",
+  "appearance_styleSurfacesFlat": "平铺",
+  "appearance_styleSurfacesRaised": "浮起",
+  "appearance_styleControls": "按钮与开关",
+  "appearance_styleControlsAccent": "强调色",
+  "appearance_styleControlsInk": "墨色",
+  "appearance_styleNav": "导航选中标记",
+  "appearance_styleNavPill": "胶囊",
+  "appearance_styleNavBar": "短横",
+  "appearance_styleNavTint": "浅底",
+  "appearance_styleInputs": "输入框",
+  "appearance_styleInputsFilled": "填充",
+  "appearance_styleInputsOutlined": "描边",
+  "appearance_styleInputsUnderline": "下划线",
+  "appearance_styleQuote": "引用块",
+  "appearance_styleQuoteCard": "底块",
+  "appearance_styleQuoteBar": "竖条",
+  "appearance_styleDataColors": "分类与标签颜色",
+  "appearance_styleDataColorsVivid": "原色",
+  "appearance_styleDataColorsHarmonized": "协调",
+  "appearance_styleDataColorsMuted": "柔和",
+  "appearance_styleDataColorsMono": "单色",
+  "appearance_styleShadows": "阴影",
+  "appearance_styleTexture": "纸张纹理",
+  "appearance_styleGlass": "玻璃质感",
+  "appearance_hueRed": "红",
+  "appearance_hueOrange": "橙",
+  "appearance_hueYellow": "黄",
+  "appearance_hueGreen": "绿",
+  "appearance_hueCyan": "青",
+  "appearance_hueBlue": "蓝",
+  "appearance_huePurple": "紫",
+  "appearance_shape": "圆角风格",
+  "appearance_shapeFollow": "跟随主题",
+  "appearance_shapeStandard": "标准",
+  "appearance_shapeCompact": "适中",
+  "appearance_shapeSharp": "方正",
+  "appearance_festival": "节日主题",
+  "appearance_festivalDesc": "春节、端午、中秋等传统节日期间自动换上节日配色",
+  "appearance_festivalGreeting": "节日问候",
+  "appearance_festivalGreetingDesc": "节日期间首次打开时显示一次问候",
+  "appearance_festivalDecor": "节日装饰",
+  "appearance_festivalDecorDesc": "节日期间在标题栏、下拉刷新、空页面和页面背景加入节日图案",
+  "appearance_festivalDebugPreview": "预览节日（调试）",
+  "appearance_festivalDebugFollowDate": "按日期",
+  "appearance_festivalActive": "{name}主题生效中 · 至 {date}",
+  "@appearance_festivalActive": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "appearance_festivalSkip": "本次关闭",
+  "appearance_festivalApplied": "已换上节日配色",
   "appearance_panguSpacing": "阅读混排优化",
   "appearance_panguSpacingDesc": "浏览帖子时自动优化中英文间距",
   "appearance_reading": "阅读",
   "appearance_schemeVariant": "配色风格",
   "appearance_small": "小",
-  "appearance_styleTransparent": "透明",
+  "appearance_styleTransparent": "显示背景图",
   "appearance_surfaceStyle": "表面质感",
   "appearance_switchIconFailed": "切换图标失败，请稍后重试",
-  "appearance_themeColor": "主题色彩",
   "appearance_themeMode": "主题模式",
   "appearance_title": "外观",
-  "appearance_transparentDesc": "界面半透明，透出背景图片",
+  "appearance_transparentDesc": "背景图显示在话题列表和正文下方，可调整遮罩与模糊以保证阅读清晰",
   "layout_selectTopicHint": "选择一个话题查看详情",
   "progressGesture_action_aiAssistant": "AI 助手",
   "progressGesture_action_bookmark": "收藏",
@@ -84,12 +313,14 @@
   "progressGesture_action_shareImage": "分享为图片",
   "progressGesture_action_toggleNestedView": "切换树形视图",
   "progressGesture_enable": "启用手势",
-  "progressGesture_enableDesc": "在进度悬浮条上启用滑动与长按手势",
+  "progressGesture_enableDesc": "在话题底栏上启用拖动定位、上滑与长按手势",
+  "progressGesture_dragToLocate": "左右拖动定位",
+  "progressGesture_dragToLocateDesc": "横拖底栏选择楼层，拖到两端可达首末楼。按住上移可逐楼微调，松手跳转。",
   "progressGesture_emptySelection": "尚未选择任何功能",
   "progressGesture_longPressEnable": "启用长按菜单",
-  "progressGesture_longPressEnableDesc": "长按悬浮条弹出半圆功能菜单",
+  "progressGesture_longPressEnableDesc": "长按底栏弹出半圆功能菜单",
   "progressGesture_longPressMenu": "长按菜单功能",
-  "progressGesture_longPressMenuDesc": "最多选择 8 个；长按悬浮条以半圆菜单展示",
+  "progressGesture_longPressMenuDesc": "最多选择 8 个；长按底栏以半圆菜单展示",
   "progressGesture_longPressReorderHint": "长按拖动调整顺序",
   "progressGesture_resetDefault": "恢复默认",
   "progressGesture_sectionAvailable": "可添加",
@@ -99,18 +330,24 @@
   "progressGesture_pickMenuActions": "选择长按菜单功能",
   "progressGesture_releaseToCancel": "松开取消",
   "progressGesture_releaseToTrigger": "松开执行",
-  "progressGesture_swipeLeft": "左滑动作",
-  "progressGesture_swipeRight": "右滑动作",
   "progressGesture_swipeUp": "上滑动作",
-  "progressGesture_title": "进度条手势",
+  "progressGesture_title": "底栏手势",
   "reading_aiSwipeEntry": "AI 助手滑动入口",
   "reading_aiSwipeEntryDesc": "在话题详情页向左滑动打开 AI 助手",
+  "reading_topicBarAutoHide": "底栏自动隐藏",
+  "reading_topicBarAutoHideDesc": "下滑阅读时收起话题底栏，上滑时重新出现；关闭后底栏常驻",
+  "reading_replyComposerMode": "回复方式",
+  "reading_replyComposerModeAuto": "自动：开启富文本且需要格式时用完整编辑器",
+  "reading_replyComposerModeQuick": "总是快捷回复",
+  "reading_replyComposerModeFull": "总是完整编辑器",
   "reading_boostDanmaku": "Boost 弹幕化",
   "reading_boostDanmakuDesc": "把 Boost 以弹幕形式叠加在帖子内容上方滚动，触摸暂停",
   "reading_expandRelatedLinks": "默认展开相关链接",
   "reading_expandRelatedLinksDesc": "帖子中的相关链接区域默认展开显示",
   "reading_adaptiveSignatureFrameRate": "小尾巴自适应帧率",
   "reading_adaptiveSignatureFrameRateDesc": "根据滚动和设备负载动态降低动画 SVG 帧率，减少卡顿",
+  "reading_autoPlayAnimatedSvg": "自动播放动画 SVG",
+  "reading_autoPlayAnimatedSvgDesc": "在帖子与签名中原位自动播放动画 SVG，滚动时自动冻结让路",
   "reading_showSignatures": "显示用户签名",
   "reading_showSignaturesDesc": "在帖子内容下方显示用户签名",
   "reading_showSuggestedTopics": "显示推荐话题",
@@ -132,6 +369,19 @@
   "topicCardStyle_preview": "预览",
   "topicCardStyle_fieldsGroup": "可精简字段",
   "topicCardStyle_fieldsGroupDesc": "分类、标题、时间、未读状态与头像为固定信息",
+  "topicCardStyle_showExcerpt": "显示摘要",
+  "topicCardStyle_showExcerptDesc": "使用列表自带摘要，默认显示 3 行，可展开",
+  "topicCardStyle_showImages": "显示图片",
+  "topicCardStyle_showImagesDesc": "使用列表自带图片，不额外请求首楼",
+  "topicCardStyle_allowExcerptFetch": "允许额外请求",
+  "topicCardStyle_allowExcerptFetchDesc": "额外请求首楼以替换为更完整的摘要和多张图片，增加流量和服务负载；默认关闭",
+  "topicCardStyle_fetchWarningTitle": "开启额外请求？",
+  "topicCardStyle_fetchWarningMessage": "开启后，浏览列表时可能为每个话题增加一次首楼请求，以获取更完整的摘要和多张图片。\n\n这会增加网络流量和服务器负载，话题较多或频繁刷新时还可能触发站点限流。建议仅在需要时开启。",
+  "topicCardStyle_confirmFetch": "确认开启",
+  "topicCardStyle_expandExcerpt": "查看更多",
+  "topicCardStyle_collapseExcerpt": "收起",
+  "topicCardStyle_copyExcerpt": "复制摘要",
+  "topicCardStyle_excerptCopied": "已复制摘要",
   "topicCardStyle_showAuthor": "作者名",
   "topicCardStyle_showTags": "标签",
   "topicCardStyle_showReplies": "回复数",
@@ -150,5 +400,26 @@
   "topicCardStyle_previewExcerpt": "这里是话题摘要,展示话题的部分内容,帮助你预览卡片效果。",
   "topicCardStyle_previewUserName": "预览用户",
   "topicCardStyle_previewCategory": "开发调优",
-  "topicCardStyle_previewTag": "精华帖"
+  "topicCardStyle_previewTag": "精华帖",
+  "contentDisplayStyle_title": "内容展示样式",
+  "contentDisplayStyle_desc": "自定义帖子正文中表格等内容的展现形式",
+  "contentDisplayStyle_preview": "预览",
+  "contentDisplayStyle_tableGroup": "表格",
+  "contentDisplayStyle_tableStyleMinimal": "极简横线",
+  "contentDisplayStyle_tableStyleMinimalDesc": "无外框与列竖线，仅保留 1px 清晰横线分隔",
+  "contentDisplayStyle_tableStyleCard": "卡片网格",
+  "contentDisplayStyle_tableStyleCardDesc": "圆角外框、灰底表头与完整网格分隔线",
+  "contentDisplayStyle_tableWidthGroup": "列宽方式",
+  "contentDisplayStyle_tableWidthAuto": "自适应列宽",
+  "contentDisplayStyle_tableWidthAutoDesc": "按内容与屏幕宽度自动分配，优先完整展示",
+  "contentDisplayStyle_tableWidthFixed": "固定限宽",
+  "contentDisplayStyle_tableWidthFixedDesc": "单列限制在紧凑宽度内，超宽时横向滚动",
+  "contentDisplayStyle_resetDefault": "恢复默认",
+  "contentDisplayStyle_previewColItem": "条件",
+  "contentDisplayStyle_previewColStatus": "达标",
+  "contentDisplayStyle_previewColNote": "备注说明",
+  "contentDisplayStyle_previewRow1Item": "阅读帖子",
+  "contentDisplayStyle_previewRow1Note": "累计阅读至少 30 篇帖子即可满足基础要求",
+  "contentDisplayStyle_previewRow2Item": "活跃天数",
+  "contentDisplayStyle_previewRow2Note": "最近 100 天内保持稳定访问频率"
 }

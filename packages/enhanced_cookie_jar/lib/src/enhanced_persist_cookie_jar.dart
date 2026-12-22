@@ -34,17 +34,30 @@ class EnhancedPersistCookieJar implements base.CookieJar {
 
   Future<List<CanonicalCookie>> _readAll() async {
     final cached = _cache;
-    if (cached != null) return cached;
+    if (cached != null) {
+      if (ignoreExpires || !cached.any((c) => c.isExpired)) return cached;
+      final active =
+          cached.where((c) => !c.isExpired).toList(growable: false);
+      _cache = active;
+      return active;
+    }
     final loaded = await _store.readAll();
-    _cache = loaded;
-    return loaded;
+    final active = ignoreExpires
+        ? loaded
+        : loaded.where((c) => !c.isExpired).toList(growable: false);
+    _cache = active;
+    return active;
   }
 
   Future<void> _writeAll(List<CanonicalCookie> cookies) async {
-    _cache = cookies;
-    // 只持久化非过期 + 非 session 的 cookie，session cookie 仅保留在内存缓存中
-    final toPersist = cookies.where(_shouldPersist).toList(growable: false);
+    final active = ignoreExpires
+        ? cookies
+        : cookies.where((c) => !c.isExpired).toList(growable: false);
+    // 只持久化非过期 + 非 session 的 cookie，session cookie 仅保留在内存缓存中。
+    // 必须先成功落盘再提交内存缓存，防止写盘失败时向后续排队操作暴露未落盘的脏缓存。
+    final toPersist = active.where(_shouldPersist).toList(growable: false);
     await _store.writeAll(toPersist);
+    _cache = active;
   }
 
   /// 保存一组 CanonicalCookie，按 storageKey 去重。
@@ -54,14 +67,24 @@ class EnhancedPersistCookieJar implements base.CookieJar {
   ///   泛读旧值；值未变则保持。
   /// - false（WebView 泛读，可能读到旧残留）：仅当比已有值更新鲜（[isFresherThan]）
   ///   时才覆盖，避免旧值盖掉权威新值。
+  ///
+  /// [canReplace] 可选的同键覆盖守卫（在串行临界区内针对最新既有条目判定），
+  /// 返回 false 时跳过覆盖以保护更高优先级作用域的既有条目。
   Future<void> saveCanonicalCookies(
     Uri uri,
     List<CanonicalCookie> cookies, {
     bool trusted = false,
+    bool Function(CanonicalCookie incoming, CanonicalCookie existing)?
+        canReplace,
   }) {
     if (cookies.isEmpty) return Future.value();
     return _synchronized(
-      () => _saveCanonicalCookiesLocked(uri, cookies, trusted: trusted),
+      () => _saveCanonicalCookiesLocked(
+        uri,
+        cookies,
+        trusted: trusted,
+        canReplace: canReplace,
+      ),
     );
   }
 
@@ -69,8 +92,11 @@ class EnhancedPersistCookieJar implements base.CookieJar {
     Uri uri,
     List<CanonicalCookie> cookies, {
     required bool trusted,
+    bool Function(CanonicalCookie incoming, CanonicalCookie existing)?
+        canReplace,
   }) async {
     final all = [...await _readAll()];
+    var mutated = false;
     for (final cookie in cookies) {
       var resolved = cookie.copyWith(
         domain: cookie.domain ?? uri.host.toLowerCase(),
@@ -81,6 +107,9 @@ class EnhancedPersistCookieJar implements base.CookieJar {
       if (idx >= 0) {
         final existing = all[idx];
         if (_isWebViewHostOnlyDowngrade(resolved, existing)) {
+          continue;
+        }
+        if (canReplace != null && !canReplace(resolved, existing)) {
           continue;
         }
         if (trusted) {
@@ -101,12 +130,16 @@ class EnhancedPersistCookieJar implements base.CookieJar {
           lastAccessTime: existing.lastAccessTime,
         );
         all.removeAt(idx);
+        mutated = true;
       }
       if (ignoreExpires || !resolved.isExpired) {
         all.add(resolved);
+        mutated = true;
       }
     }
-    await _writeAll(all);
+    if (mutated) {
+      await _writeAll(all);
+    }
   }
 
   bool _isWebViewHostOnlyDowngrade(
@@ -195,8 +228,8 @@ class EnhancedPersistCookieJar implements base.CookieJar {
   }
 
   bool _fresherAcrossPartitions(CanonicalCookie a, CanonicalCookie b) {
-    final ea = a.expiresAt;
-    final eb = b.expiresAt;
+    final ea = a.effectiveExpiresAt;
+    final eb = b.effectiveExpiresAt;
     if (ea != null && eb != null) {
       if (ea != eb) return ea.isAfter(eb);
     } else if (ea != null || eb != null) {
@@ -224,10 +257,17 @@ class EnhancedPersistCookieJar implements base.CookieJar {
     Uri uri,
     List<io.Cookie> cookies, {
     bool trusted = false,
+    bool Function(CanonicalCookie incoming, CanonicalCookie existing)?
+        canReplace,
   }) async {
     final canonical =
         cookies.map((e) => SetCookieParser.fromIoCookie(e, uri: uri)).toList();
-    await saveCanonicalCookies(uri, canonical, trusted: trusted);
+    await saveCanonicalCookies(
+      uri,
+      canonical,
+      trusted: trusted,
+      canReplace: canReplace,
+    );
   }
 
   @override
@@ -313,8 +353,8 @@ class EnhancedPersistCookieJar implements base.CookieJar {
   @override
   Future<void> deleteAll() {
     return _synchronized(() async {
-      _cache = const [];
       await _store.deleteAll();
+      _cache = const [];
     });
   }
 
@@ -327,7 +367,10 @@ class EnhancedPersistCookieJar implements base.CookieJar {
   Future<void> reloadPersistedCookies() {
     return _synchronized(() async {
       final cached = _cache;
-      final fromDisk = await _store.readAll();
+      final loaded = await _store.readAll();
+      final fromDisk = ignoreExpires
+          ? loaded
+          : loaded.where((c) => !c.isExpired).toList(growable: false);
       if (cached == null) {
         _cache = fromDisk;
         return;
@@ -336,7 +379,10 @@ class EnhancedPersistCookieJar implements base.CookieJar {
       _cache = [
         ...fromDisk,
         ...cached.where(
-          (c) => !_shouldPersist(c) && !diskKeys.contains(c.storageKey),
+          (c) =>
+              (ignoreExpires || !c.isExpired) &&
+              !_shouldPersist(c) &&
+              !diskKeys.contains(c.storageKey),
         ),
       ];
     });

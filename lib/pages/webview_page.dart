@@ -1,14 +1,44 @@
+import 'package:common_ui/common_ui.dart';
+
+import 'dart:async';
+import 'dart:collection' show UnmodifiableListView;
 import 'dart:io' as io;
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:m3e_ui/m3e_ui.dart';
+import 'package:share_plus/share_plus.dart';
+
 import '../utils/frame_jank_monitor.dart';
 import '../utils/link_launcher.dart';
 import '../services/deep_link_service.dart';
+import '../services/browser_tabs.dart';
+import '../services/browser_navigation.dart';
+import '../services/browser_safe_area.dart';
+import '../services/browser_native_safe_area.dart';
+import '../services/browser_surface_theme.dart';
+import '../services/webview_surface_capture.dart';
+import '../widgets/browser/browser_page_route.dart';
+import '../widgets/browser/browser_toolbar.dart';
+import '../widgets/browser/browser_desktop_toolbar.dart';
+import '../widgets/browser/browser_entry_scope.dart';
+import '../utils/platform_utils.dart';
+import '../utils/adaptive_menu.dart';
+import '../widgets/browser/browser_address_panel.dart';
+import '../widgets/browser/browser_mobile_address_editor.dart';
+import '../widgets/browser/browser_layout.dart';
+import '../widgets/browser/browser_dock_motion.dart';
+import '../widgets/browser/browser_web_viewport.dart';
+import '../widgets/browser/browser_start_page.dart';
+import '../widgets/browser/browser_tab_overview.dart';
+import '../widgets/browser/browser_menu.dart';
+import '../widgets/browser/browser_page_preview.dart';
+import '../utils/dialog_utils.dart';
+import 'my_browser_page.dart';
 import '../services/toast_service.dart';
 import '../services/app_link_service.dart';
 import '../services/network/cookie/cookie_store_observer.dart';
@@ -19,39 +49,494 @@ import '../widgets/common/app_link_confirm_dialog.dart';
 import '../providers/web_bookmark_provider.dart';
 import '../providers/web_history_provider.dart';
 import '../providers/download_provider.dart';
-import 'package:common_ui/common_ui.dart';
+
 import '../l10n/s.dart';
-import '../utils/dialog_utils.dart';
 
 /// 通用内置浏览器页面
-class WebViewPage extends ConsumerStatefulWidget {
+class WebViewPage extends StatefulWidget {
   final String url;
   final String? title;
   final String? injectCss;
+  final BrowserTabSession? session;
+  final BrowserEntry entry;
+  static final _origins =
+      Expando<({BrowserEntry entry, WeakReference<BuildContext> source})>();
 
-  const WebViewPage({super.key, required this.url, this.title, this.injectCss});
+  const WebViewPage({
+    super.key,
+    required this.url,
+    this.title,
+    this.injectCss,
+    this.session,
+    this.entry = BrowserEntry.app,
+  });
 
-  /// 打开浏览器，url 为空字符串时显示空白页
+  static void restore(
+    NavigatorState navigator,
+    BrowserTabSession session, {
+    BrowserEntry? entry,
+  }) {
+    final origin = _origins[session];
+    final source = origin?.source.target;
+    final returnTo =
+        entry ??
+        (source != null &&
+                source.mounted &&
+                ModalRoute.of(source)?.isCurrent == true &&
+                TickerMode.valuesOf(source).enabled
+            ? origin!.entry
+            : BrowserEntry.app);
+    navigator.push(
+      BrowserPageRoute<void>(
+        fromDock: !PlatformUtils.isDesktop,
+        motion: BrowserDockViewport.motionOf(navigator.context),
+        session: session,
+        builder: (_) =>
+            WebViewPage(url: session.url, session: session, entry: returnTo),
+      ),
+    );
+  }
+
+  static Future<void> openBrowser(
+    BuildContext context, {
+    BrowserEntry? entry,
+  }) async {
+    final source = entry ?? BrowserEntryScope.read(context);
+    final tabs = ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(browserTabsProvider);
+    if (!tabs.beginOpeningBrowser()) return;
+    try {
+      final saved = tabs.lastBrowserPage;
+      if (saved != null) {
+        final session = await tabs.take(saved);
+        if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) {
+          if (session != null) tabs.minimize(session);
+          return;
+        }
+        if (session != null) {
+          _origins[session] = (entry: source, source: WeakReference(context));
+          restore(
+            Navigator.of(context, rootNavigator: true),
+            session,
+            entry: source,
+          );
+        }
+        return;
+      }
+      if (context.mounted) {
+        await open<void>(context, '', entry: source);
+      }
+    } finally {
+      tabs.finishOpeningBrowser();
+    }
+  }
+
+  /// 打开浏览器，url 为空字符串时显示起始页。
   static Future<T?> open<T extends Object?>(
     BuildContext context,
     String url, {
     String? title,
     String? injectCss,
+    BrowserEntry? entry,
+    bool background = false,
   }) {
-    return Navigator.push<T>(
-      context,
-      MaterialPageRoute(
-        builder: (_) =>
-            WebViewPage(url: url, title: title, injectCss: injectCss),
+    final source = entry ?? BrowserEntryScope.read(context);
+    if (background && PlatformUtils.isDesktop) {
+      final uri = Uri.tryParse(url);
+      final tabs = ProviderScope.containerOf(
+        context,
+        listen: false,
+      ).read(browserTabsProvider);
+      final page = uri == null
+          ? null
+          : tabs.openInBackground(uri, title: title ?? '');
+      if (page != null) {
+        _origins[page] = (entry: source, source: WeakReference(context));
+        final navigator = Navigator.of(context, rootNavigator: true);
+        ToastService.show(
+          context.l10n.webview_openedInBackground,
+          actionLabel: context.l10n.common_view,
+          onAction: () async {
+            if (!context.mounted ||
+                ModalRoute.of(context)?.isCurrent == false ||
+                tabs.browserPages.any((p) => !tabs.tabs.contains(p))) {
+              return;
+            }
+            final session = await tabs.take(page);
+            if (session == null) return;
+            if (navigator.mounted) {
+              restore(navigator, session, entry: source);
+            } else {
+              tabs.minimize(session);
+            }
+          },
+        );
+        return Future<T?>.value();
+      }
+    }
+    final page = BrowserTabSession(
+      url: url,
+      title: title ?? '',
+      injectCss: injectCss,
+    );
+    _origins[page] = (entry: source, source: WeakReference(context));
+    return Navigator.of(context, rootNavigator: true).push<T>(
+      BrowserPageRoute<T>(
+        motion: BrowserDockViewport.motionOf(context),
+        builder: (_) => WebViewPage(
+          url: url,
+          title: title,
+          injectCss: injectCss,
+          entry: source,
+          session: page,
+        ),
       ),
     );
   }
 
   @override
-  ConsumerState<WebViewPage> createState() => _WebViewPageState();
+  State<WebViewPage> createState() => _WebViewPageState();
 }
 
-class _WebViewPageState extends ConsumerState<WebViewPage> {
+/// 切换页面只替换当前路由里的宿主。各页面单独持有原生实例。
+class _WebViewPageState extends State<WebViewPage> {
+  late final _entry = widget.entry;
+  bool _showOverview = false;
+  GlobalKey<_BrowserPageState> _pageKey = GlobalKey();
+  late BrowserTabSession _active =
+      widget.session ??
+      BrowserTabSession(
+        url: widget.url,
+        title: widget.title ?? '',
+        injectCss: widget.injectCss,
+      );
+
+  @override
+  Widget build(BuildContext context) => _BrowserPage(
+    key: _pageKey,
+    session: _active,
+    entry: _entry,
+    showOverview: _showOverview,
+    onSwitch: (session, overview) => setState(() {
+      WebViewPage._origins[session] = WebViewPage._origins[_active];
+      _active = session;
+      _showOverview = overview;
+      _pageKey = GlobalKey();
+    }),
+    onUndo: _restoreClosedPage,
+  );
+
+  Future<void> _restoreClosedPage(
+    BrowserTabSession tab,
+    BrowserTabsController tabs,
+    NavigatorState navigator,
+    bool foreground,
+  ) async {
+    if (!tabs.undoCloseBrowserPage(tab) || !foreground) return;
+    final page = _pageKey.currentState;
+    if (mounted && page != null && !page._closing) {
+      if (!page._overview && ModalRoute.of(context)?.isCurrent == true) {
+        await page._switchPage(tab);
+      }
+      return;
+    }
+    // 用户已经重新进入浏览器时，页面留在现有总览中，避免叠加两个浏览器路由。
+    final active = tabs.lastBrowserPage;
+    if (active != null && active != tab && !tabs.tabs.contains(active)) return;
+    // 最后一页关闭后提示仍挂在应用内，撤销应回到原网页。
+    final restored = await tabs.take(tab);
+    if (restored == null) return;
+    if (navigator.mounted) {
+      WebViewPage.restore(navigator, restored, entry: _entry);
+    } else {
+      tabs.minimize(restored);
+    }
+  }
+}
+
+class _BrowserPage extends ConsumerStatefulWidget {
+  const _BrowserPage({
+    super.key,
+    required this.session,
+    required this.entry,
+    required this.onSwitch,
+    required this.showOverview,
+    required this.onUndo,
+  });
+  final BrowserTabSession session;
+  final BrowserEntry entry;
+  final bool showOverview;
+  final void Function(
+    BrowserTabSession,
+    BrowserTabsController,
+    NavigatorState,
+    bool,
+  )
+  onUndo;
+  final void Function(BrowserTabSession, bool) onSwitch;
+
+  @override
+  ConsumerState<_BrowserPage> createState() => _BrowserPageState();
+}
+
+class _BrowserPageState extends ConsumerState<_BrowserPage>
+    with TickerProviderStateMixin {
+  late final bool _desktop = PlatformUtils.isDesktop;
+  bool _desktopSuggestions = false;
+  final _suggestionsKey = GlobalKey<BrowserAddressPanelState>();
+  late final BrowserTabSession _session;
+  late final BrowserTabsController _tabs;
+  late final AnimationController _searchMotion;
+  late final AnimationController _startPageDrag;
+  late final AnimationController _tabMotion;
+  late final AnimationController _overviewMotion;
+  late final _overviewChromeOpacity = _overviewMotion.drive(
+    Tween<double>(
+      begin: 1,
+      end: 0,
+    ).chain(CurveTween(curve: const Interval(0, .45, curve: Curves.easeOut))),
+  );
+  final _previewKeys = <BrowserTabSession, GlobalKey>{};
+  final _newPageKey = GlobalKey();
+  Rect? _overviewSource, _overviewTarget;
+  BrowserTabSession? _overviewSession;
+  bool _overviewTransition = false;
+  bool _overviewClosing = false;
+  // 记录竖向拖动的起点，取消时回到按下前的视图。
+  bool? _dragStartedInOverview;
+  bool _tabGesture = false;
+  bool _tabSettling = false;
+  bool _detachWebView = false;
+  bool _webViewReady = WebViewSettings.isWebViewReady();
+  bool _webViewInitFailed = false;
+  BrowserTabSession? _handoffTarget;
+  final _pageStackKey = GlobalKey();
+  static const _searchPullThreshold = 76.0;
+  static const _searchPullLimit = 160.0;
+  bool _startPage = false;
+  bool _searchPulling = false;
+  bool _overview = false;
+  bool _switchingPage = false;
+  double _tabDrag = 0;
+  BrowserTabSession? _dragTarget;
+  bool get _showStart =>
+      _startPage || (_currentUrl.isEmpty && _session.windowId == null);
+
+  /// 在原生网页接走按键前处理窗口命令。普通文本和输入法按键交由当前焦点。
+  KeyEventResult _desktopKey(KeyEvent event) {
+    if (!mounted ||
+        _minimized ||
+        _closing ||
+        _switchingPage ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        event is KeyUpEvent) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    final key = event.logicalKey;
+    final command = defaultTargetPlatform == TargetPlatform.macOS
+        ? keyboard.isMetaPressed && !keyboard.isControlPressed
+        : keyboard.isControlPressed && !keyboard.isMetaPressed;
+    final shift = keyboard.isShiftPressed, alt = keyboard.isAltPressed;
+    if (_addressEditing &&
+        _addressFocus.hasFocus &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isControlPressed &&
+        !shift &&
+        !alt) {
+      final composing = _addressController.value.composing;
+      if (composing.isValid && !composing.isCollapsed) {
+        return KeyEventResult.ignored;
+      }
+      if (key == LogicalKeyboardKey.arrowDown ||
+          key == LogicalKeyboardKey.arrowUp) {
+        final step = key == LogicalKeyboardKey.arrowDown ? 1 : -1;
+        if (_desktopSuggestions) {
+          _suggestionsKey.currentState?.moveSelection(step);
+        } else {
+          setState(() => _desktopSuggestions = true);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => _suggestionsKey.currentState?.moveSelection(step),
+            );
+          });
+        }
+        return KeyEventResult.handled;
+      }
+      if ((key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter) &&
+          event is KeyDownEvent &&
+          (_suggestionsKey.currentState?.submitSelection() ?? false)) {
+        return KeyEventResult.handled;
+      }
+    }
+    VoidCallback? action;
+    if (key == LogicalKeyboardKey.tab &&
+        keyboard.isControlPressed &&
+        !alt &&
+        !keyboard.isMetaPressed) {
+      action = () => _stepTab(shift ? -1 : 1);
+    } else if (command && !alt && shift && key == LogicalKeyboardKey.keyT) {
+      action = _reopenTab;
+    } else if (command && !alt && !shift) {
+      action = switch (key) {
+        LogicalKeyboardKey.keyL => _selectAddress,
+        LogicalKeyboardKey.keyF => _beginFind,
+        LogicalKeyboardKey.keyR => _reloadDesktop,
+        LogicalKeyboardKey.keyT => _newPage,
+        LogicalKeyboardKey.keyW => () => _closePage(_session),
+        _ => null,
+      };
+      const digits = [
+        LogicalKeyboardKey.digit1,
+        LogicalKeyboardKey.digit2,
+        LogicalKeyboardKey.digit3,
+        LogicalKeyboardKey.digit4,
+        LogicalKeyboardKey.digit5,
+        LogicalKeyboardKey.digit6,
+        LogicalKeyboardKey.digit7,
+        LogicalKeyboardKey.digit8,
+        LogicalKeyboardKey.digit9,
+      ];
+      final index = digits.indexOf(key);
+      if (index >= 0) {
+        action = () {
+          final pages = _availablePages;
+          if (pages.isNotEmpty && (index == 8 || index < pages.length)) {
+            _switchPage(index == 8 ? pages.last : pages[index]);
+          }
+        };
+      }
+    } else if (alt &&
+        !keyboard.isControlPressed &&
+        !keyboard.isMetaPressed &&
+        !shift) {
+      if (key == LogicalKeyboardKey.arrowLeft && _backAvailable) {
+        action = _goBackInPage;
+      } else if (key == LogicalKeyboardKey.arrowRight && _forwardAvailable) {
+        action = _forward;
+      }
+    } else if (!alt &&
+        !shift &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isControlPressed) {
+      if (key == LogicalKeyboardKey.f5) action = _reloadDesktop;
+      if (key == LogicalKeyboardKey.f6) action = _selectAddress;
+      if (key == LogicalKeyboardKey.escape) {
+        final composing =
+            (_finding ? _findText : _addressController).value.composing;
+        if (composing.isValid && !composing.isCollapsed) {
+          return KeyEventResult.ignored;
+        }
+        if (_addressEditing) {
+          action = _endAddressEditing;
+        } else if (_finding) {
+          action = _endFind;
+        } else if (_isLoading) {
+          action = _reloadOrStop;
+        }
+      }
+    }
+    if (action == null) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) action();
+    return KeyEventResult.handled;
+  }
+
+  void _selectAddress() {
+    _beginAddressEditing();
+    _addressController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _addressController.text.length,
+    );
+  }
+
+  void _stepTab(int delta) {
+    final pages = _availablePages;
+    if (pages.length > 1) {
+      _switchPage(pages[(pages.indexOf(_session) + delta) % pages.length]);
+    }
+  }
+
+  void _reopenTab() {
+    final restored = _tabs.reopenLastBrowserPage();
+    if (restored != null) _switchPage(restored);
+  }
+
+  Future<void> _showTabMenu(BrowserTabSession tab, Offset position) async {
+    if (_switchingPage || _closing) return;
+    final l10n = context.l10n;
+    final pages = _availablePages;
+    final index = pages.indexOf(tab);
+    if (index < 0) return;
+    final action = await showAdaptiveMenu<String>(
+      context: context,
+      globalPosition: position,
+      blur: false,
+      items: [
+        AdaptiveMenuItem(
+          value: 'duplicate',
+          icon: Symbols.content_copy_rounded,
+          label: l10n.webview_duplicateTab,
+        ),
+        if (index > 0)
+          AdaptiveMenuItem(
+            value: 'left',
+            icon: Symbols.arrow_back_rounded,
+            label: l10n.webview_moveTabLeft,
+          ),
+        if (index + 1 < pages.length)
+          AdaptiveMenuItem(
+            value: 'right',
+            icon: Symbols.arrow_forward_rounded,
+            label: l10n.webview_moveTabRight,
+          ),
+        const AdaptiveMenuDivider<String>(),
+        AdaptiveMenuItem(
+          value: 'close',
+          icon: Symbols.close_rounded,
+          label: l10n.webview_closePage,
+        ),
+        if (_tabs.canReopenBrowserPage)
+          AdaptiveMenuItem(
+            value: 'reopen',
+            icon: Symbols.history_rounded,
+            label: l10n.webview_reopenTab,
+          ),
+      ],
+    );
+    if (!mounted || _closing || !_availablePages.contains(tab)) return;
+    switch (action) {
+      case 'duplicate':
+        final url = tab == _session
+            ? (_showStart ? '' : _currentUrl)
+            : (tab.showingStartPage ? '' : tab.url);
+        final uri = Uri.tryParse(url);
+        final copy = uri == null
+            ? null
+            : _tabs.openInBackground(uri, after: tab, title: tab.title);
+        await _switchPage(copy ?? BrowserTabSession(url: url));
+      case 'left':
+        _tabs.moveBrowserPage(tab, pages[index - 1]);
+      case 'right':
+        _tabs.moveBrowserPage(tab, pages[index + 1]);
+      case 'close':
+        _closePage(tab);
+      case 'reopen':
+        _reopenTab();
+    }
+  }
+
+  void _reloadDesktop() {
+    if (!_showStart) _reloadOrStop(forceReload: true);
+  }
+
+  bool get _reduceMotion =>
+      MediaQuery.disableAnimationsOf(context) ||
+      MediaQuery.reduceMotionOf(context);
+  bool _minimized = false;
+  bool _minimizing = false;
   InAppWebViewController? _controller;
   bool _isLoading = true;
   String _currentUrl = '';
@@ -61,334 +546,2400 @@ class _WebViewPageState extends ConsumerState<WebViewPage> {
   bool _canGoForward = false;
   bool _historyStateSettled = false;
   int _navigationRevision = 0;
+  final _addressController = TextEditingController();
+  final _addressFocus = FocusNode();
+  final _findText = TextEditingController();
+  final _findFocus = FocusNode();
+  late final _findController = FindInteractionController(
+    onFindResultReceived: (_, index, count, done) {
+      if (!mounted || !_finding || !done || _findText.text.isEmpty) return;
+      setState(() {
+        _matchIndex = index;
+        _matchCount = count;
+      });
+    },
+  );
+  Animation<double>? _routeAnimation;
+  Timer? _findDebounce;
+  Timer? _searchTimeout;
+  bool _addressEditing = false;
+  bool _addressExpanded = false;
+  bool _finding = false;
+  bool _closing = false;
+  bool _stopped = false;
+  bool _suggestAlternative = false;
+  String? _googleQuery;
+  String? _loadError;
+  int _matchCount = 0;
+  int _matchIndex = 0;
 
-  /// 对话框期间用静态截图盖住 WebView，避免 BackdropFilter 对
+  /// 网页上报的安全区声明；null 时按普通网页由应用留边。
+  BrowserPageSafeArea? _pageSafeArea;
+  final _safeAreaPolicy = BrowserSafeAreaPolicy();
+  BrowserViewportGeometry? _viewportGeometry;
+  EdgeInsets _viewportUnsafe = EdgeInsets.zero;
+  EdgeInsets? _checkedUnsafe;
+  Timer? _safeAreaCheck;
+  int _safeAreaMismatches = 0;
+  int _safeAreaRevision = 0;
+  bool _fullscreen = false;
+
+  /// 网页没有声明底色时，从截图边缘取色填充留白，与小程序共用调度。
+  final _surfaceTheme = BrowserSurfaceTheme();
+  final _viewportKey = GlobalKey();
+  bool _surfaceCapturing = false;
+
+  /// 转场或对话框期间用静态截图盖住 WebView，避免 BackdropFilter 对
   /// hybrid composition（Android）/HWND（Windows）实时回读造成卡顿。
   Uint8List? _webViewSnapshot;
-
+  bool _snapshotVisible = true;
+  bool _restoredControllerReady = false;
+  bool _revealingSnapshot = false;
+  Timer? _previewIdle;
+  Uint8List? _preparedPreview;
+  int _previewRevision = 0;
+  bool _capturingPreview = false;
+  int _webPointers = 0;
+  Size? _previewSize;
+  double _dragOpenProgress = 1;
+  BrowserPageRoute<dynamic>? _dragRoute;
 
   @override
   void initState() {
     super.initState();
-    _currentUrl = widget.url;
-    _currentTitle = widget.title ?? '';
+    if (!_webViewReady) {
+      unawaited(_ensureWebViewReady());
+    }
+    _session = widget.session;
+    _session.attach();
+    _tabs = ref.read(browserTabsProvider);
+    _tabs.registerBrowserPage(
+      _session,
+      after: _desktop ? _tabs.lastBrowserPage : null,
+    );
+    _tabs.addListener(_pagesChanged);
+    _startPage = _session.showingStartPage;
+    _searchMotion = AnimationController(vsync: this);
+    _startPageDrag = AnimationController(vsync: this);
+    _tabMotion = AnimationController.unbounded(vsync: this);
+    _overview = widget.showOverview;
+    _overviewMotion = AnimationController(
+      vsync: this,
+      value: _overview ? 1 : 0,
+    );
+    _currentUrl = _session.url;
+    _currentTitle = _session.title;
+    _isLoading = !_session.initialLoadRequested && _currentUrl.isNotEmpty;
+    _historyStateSettled = _currentUrl.isEmpty;
+    _progress = _isLoading ? 0 : 1;
+    _webViewSnapshot = _session.preview;
+    _pageSafeArea = _session.safeArea;
+    _addressController.addListener(_addressChanged);
+    _surfaceTheme.addListener(_surfaceChanged);
+    if (_desktop) {
+      FocusManager.instance.addEarlyKeyEventHandler(_desktopKey);
+      if (_currentUrl.isEmpty && _showStart && !_overview) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_closing && !_switchingPage) {
+            _activateAddressEditing(suggest: false);
+          }
+        });
+      }
+    }
     // 可见 WebView(hybrid composition)在位期间会参与每帧合成,
     // 打点让诊断时间轴能对齐"WebView 页在前台"与掉帧段
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage mount');
   }
 
   @override
-  void dispose() {
-    FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage dispose');
-    _controller?.dispose();
-    super.dispose();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    if (_previewSize != size) {
+      _previewSize = size;
+      _invalidatePreview();
+      _schedulePreview();
+    }
+    final route = ModalRoute.of(context);
+    if (route is BrowserPageRoute) route.onReturnToDock = _returnToDock;
+    final animation = route is BrowserPageRoute
+        ? route.transitionAnimation
+        : route?.animation;
+    if (_routeAnimation != animation) {
+      _routeAnimation?.removeStatusListener(_routeStatusChanged);
+      _routeAnimation = animation;
+      animation?.addStatusListener(_routeStatusChanged);
+    }
+  }
+
+  void _routeStatusChanged(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      _resetSafeAreaCheck();
+      if (mounted) setState(() {});
+      _revealRestoredSnapshot();
+      _schedulePreview();
+    }
+  }
+
+  void _invalidatePreview() {
+    _previewIdle?.cancel();
+    _previewRevision++;
+    _preparedPreview = null;
+  }
+
+  void _schedulePreview() {
+    _previewIdle?.cancel();
+    if (!mounted || _minimizing || _closing || _isLoading) return;
+    _previewIdle = Timer(const Duration(milliseconds: 500), _preparePreview);
+  }
+
+  Future<void> _preparePreview() async {
+    if (!mounted ||
+        _capturingPreview ||
+        _surfaceCapturing ||
+        _minimizing ||
+        _closing ||
+        _addressEditing ||
+        _showStart ||
+        _overview ||
+        _tabGesture ||
+        _isLoading ||
+        _webPointers > 0 ||
+        _controller == null ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        _routeAnimation?.status != AnimationStatus.completed) {
+      return;
+    }
+    final revision = _previewRevision;
+    _capturingPreview = true;
+    final watch = Stopwatch()..start();
+    try {
+      // Android 会把 snapshotWidth 再乘像素密度；预览限制为约 640 物理像素。
+      final size = MediaQuery.sizeOf(context);
+      final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+      final preview = await _controller!.takeScreenshot(
+        screenshotConfiguration: ScreenshotConfiguration(
+          snapshotWidth: size.width.clamp(0.0, 640 / pixelRatio),
+          compressFormat: CompressFormat.JPEG,
+          quality: 75,
+        ),
+      );
+      if (preview == null ||
+          !mounted ||
+          revision != _previewRevision ||
+          _minimizing ||
+          _closing) {
+        return;
+      }
+      var decoded = true;
+      await precacheImage(
+        MemoryImage(preview),
+        context,
+        onError: (_, _) => decoded = false,
+      );
+      if (decoded &&
+          mounted &&
+          revision == _previewRevision &&
+          !_minimizing &&
+          !_closing) {
+        _preparedPreview = preview;
+      }
+    } catch (_) {
+      // 预览失败不影响交互，也不在点击时重试或等待。
+    } finally {
+      _capturingPreview = false;
+      FrameJankMonitor.logEvent(
+        'BROWSER_MOTION',
+        'idle preview ${watch.elapsedMilliseconds}ms',
+      );
+    }
+  }
+
+  Future<void> _revealRestoredSnapshot() async {
+    if (!mounted ||
+        _minimizing ||
+        _closing ||
+        _revealingSnapshot ||
+        !_restoredControllerReady ||
+        _webViewSnapshot == null ||
+        _routeAnimation?.status != AnimationStatus.completed) {
+      return;
+    }
+    _revealingSnapshot = true;
+    // 原生视图先在不透明截图下完成布局、合成；不在路由完成帧直接移走遮罩。
+    for (var frame = 0; frame < 2; frame++) {
+      WidgetsBinding.instance.scheduleFrame();
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || _minimizing || _closing) return;
+    }
+    setState(() => _snapshotVisible = false);
+  }
+
+  void _addressChanged() {
+    if (!mounted || !_addressEditing) return;
+    setState(() {
+      if (_desktop && _addressController.text.isNotEmpty) {
+        _desktopSuggestions = true;
+      }
+    });
   }
 
   @override
-  Widget build(BuildContext context) {
-    final windowsWebViewEnvironment =
-        WindowsWebViewEnvironmentService.instance.environment;
+  void dispose() {
+    if (_desktop) FocusManager.instance.removeEarlyKeyEventHandler(_desktopKey);
+    _tabs.removeListener(_pagesChanged);
+    _searchMotion.dispose();
+    _startPageDrag.dispose();
+    _tabMotion.dispose();
+    _overviewMotion.dispose();
+    _previewIdle?.cancel();
+    _searchTimeout?.cancel();
+    _findDebounce?.cancel();
+    _safeAreaCheck?.cancel();
+    _surfaceTheme.dispose();
+    _routeAnimation?.removeStatusListener(_routeStatusChanged);
+    _addressController.dispose();
+    _addressFocus.dispose();
+    _findText.dispose();
+    _findFocus.dispose();
+    FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage dispose');
+    // InAppWebView 自己负责解绑 Dart 控制器；此处不能用默认 dispose
+    // 销毁共享实例。帧末确认子树卸载后，才允许重新挂载或释放原生实例。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _session.detach());
+    if (!_minimized) {
+      _tabs.forgetBrowserPage(_session);
+      unawaited(_session.close());
+    }
+    super.dispose();
+  }
 
-    final theme = Theme.of(context);
-    final isBookmarked = ref.watch(
-      webBookmarkProvider.select(
-        (list) => list.any((e) => e.url == _currentUrl),
+  void _minimize() {
+    if (_minimizing ||
+        _minimized ||
+        _closing ||
+        !Navigator.of(context).canPop()) {
+      return;
+    }
+    _logMotionStart('tap minimize');
+    setState(() => _minimizing = true);
+    _searchTimeout?.cancel();
+    if (_finding) _endFind();
+    FocusManager.instance.primaryFocus?.unfocus();
+    _previewIdle?.cancel();
+    final preview = _showStart ? null : _preparedPreview;
+    _session
+      ..url = _currentUrl
+      ..title = _currentTitle
+      ..showingStartPage = _startPage
+      ..preview = preview;
+    setState(() {
+      _minimized = true;
+      _webViewSnapshot = preview;
+      _snapshotVisible = true;
+    });
+    final route = ModalRoute.of(context);
+    if (!_desktop && route is BrowserPageRoute) {
+      route.beginMinimize(
+        _session,
+        hasSnapshot: preview != null || _showStart || _loadError != null,
+      );
+    }
+    ref.read(browserTabsProvider).minimize(_session);
+    Navigator.of(context).pop();
+  }
+
+  void _logMotionStart(String action) {
+    final watch = Stopwatch()..start();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      FrameJankMonitor.logEvent(
+        'BROWSER_MOTION',
+        '$action first Flutter frame ${watch.elapsedMilliseconds}ms',
+      );
+    });
+  }
+
+  void _startMinimizeDrag(DragStartDetails details) {
+    final route = ModalRoute.of(context);
+    if (_searchPulling ||
+        _overview ||
+        _minimizing ||
+        _closing ||
+        _addressEditing ||
+        _finding ||
+        !Navigator.of(context).canPop() ||
+        route is! BrowserPageRoute ||
+        route.transitionAnimation?.status != AnimationStatus.completed) {
+      return;
+    }
+    _logMotionStart('drag minimize');
+    _previewIdle?.cancel();
+    _dragRoute = route;
+    _dragOpenProgress = 1;
+    _session
+      ..url = _currentUrl
+      ..title = _currentTitle;
+    setState(() {
+      _minimizing = true;
+      _webViewSnapshot = _showStart ? null : _preparedPreview;
+      _snapshotVisible = true;
+    });
+    route.beginMinimizeDrag(
+      _session,
+      hasSnapshot: _preparedPreview != null || _showStart || _loadError != null,
+    );
+  }
+
+  void _updateMinimizeDrag(DragUpdateDetails details) {
+    final route = _dragRoute;
+    if (route == null) return;
+    final media =
+        BrowserDockViewport.maybeOf(context)?.media ?? MediaQuery.of(context);
+    final travel = browserDockRect(media.size, media.padding.bottom).top;
+    _dragOpenProgress = (_dragOpenProgress - details.delta.dy / travel).clamp(
+      0.0,
+      1.0,
+    );
+    route.setDragProgress(_dragOpenProgress);
+  }
+
+  void _endMinimizeDrag(DragEndDetails details) {
+    final route = _dragRoute;
+    if (route == null) return;
+    if (route.shouldMinimize(details.primaryVelocity ?? 0)) {
+      _dragRoute = null;
+      _returnToDock();
+    } else {
+      _cancelMinimizeDrag();
+    }
+  }
+
+  Future<void> _cancelMinimizeDrag() async {
+    final route = _dragRoute;
+    _dragRoute = null;
+    if (route == null) return;
+    await route.cancelMinimizeDrag();
+    if (!mounted || _closing) return;
+    setState(() {
+      _minimizing = false;
+    });
+    _revealingSnapshot = false;
+    _revealRestoredSnapshot();
+    _schedulePreview();
+  }
+
+  void _returnToDock() {
+    if (!mounted || _closing || _minimized) return;
+    _previewIdle?.cancel();
+    _searchTimeout?.cancel();
+    _session
+      ..url = _currentUrl
+      ..title = _currentTitle
+      ..showingStartPage = _startPage
+      ..preview = _showStart ? null : _webViewSnapshot ?? _preparedPreview;
+    setState(() {
+      _minimizing = true;
+      _minimized = true;
+    });
+    ref.read(browserTabsProvider).minimize(_session);
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _syncRestoredState(InAppWebViewController controller) async {
+    final revision = _navigationRevision;
+    final (url, title, canGoBack, canGoForward, rawProgress) = await (
+      controller.getUrl(),
+      controller.getTitle(),
+      controller.canGoBack(),
+      controller.canGoForward(),
+      controller.getProgress(),
+    ).wait;
+    final progress = rawProgress ?? 100;
+    if (!mounted || revision != _navigationRevision) return;
+    setState(() {
+      _currentUrl = url?.toString() ?? _session.url;
+      _currentTitle = title ?? _session.title;
+      _canGoBack = canGoBack;
+      _canGoForward = canGoForward;
+      _historyStateSettled = true;
+      _progress = progress / 100;
+      _isLoading = progress < 100;
+    });
+    if (_isLoading) _watchSearch(_currentUrl);
+  }
+
+  void _pagesChanged() {
+    if (mounted && !_closing) {
+      _previewKeys.removeWhere((page, _) => !_tabs.browserPages.contains(page));
+      setState(() {});
+    }
+  }
+
+  List<BrowserTabSession> get _availablePages {
+    final parked = _tabs.tabs.toSet();
+    return _tabs.browserPages
+        .where((page) => page == _session || parked.contains(page))
+        .toList();
+  }
+
+  void _saveSession() {
+    _session
+      ..url = _currentUrl
+      ..title = _currentTitle
+      ..showingStartPage = _startPage
+      ..preview = _showStart ? null : _preparedPreview ?? _webViewSnapshot;
+  }
+
+  Future<void> _switchPage(
+    BrowserTabSession target, {
+    bool closeCurrent = false,
+  }) async {
+    if (_switchingPage || _minimizing || _closing || target.isClosed) return;
+    if (_overviewTransition) return;
+    if (target != _session &&
+        _tabs.browserPages.contains(target) &&
+        !_tabs.tabs.contains(target)) {
+      return;
+    }
+    if (target == _session) {
+      await _dismissOverview();
+      return;
+    }
+    final keepOverview = _overview && closeCurrent;
+    _switchingPage = true;
+    if (_overview && !keepOverview) {
+      await _dismissOverview(target: target);
+      if (!mounted || _closing) return;
+    }
+    final next = _tabs.tabs.contains(target)
+        ? await _tabs.take(target)
+        : target;
+    if (!mounted || next == null || next.isClosed) {
+      if (next != null && !next.isClosed) _tabs.minimize(next);
+      _switchingPage = false;
+      return;
+    }
+    _saveSession();
+    _previewIdle?.cancel();
+    _searchTimeout?.cancel();
+    FocusManager.instance.primaryFocus?.unfocus();
+    _minimized = true;
+    if (closeCurrent) {
+      _tabs.closeBrowserPage(_session, remember: _desktop);
+      _offerUndo(_session);
+    } else {
+      _tabs.minimize(_session);
+    }
+    // 截图覆盖交接期间的内容，先卸载平台视图再允许下一页接回保活实例。
+    setState(() {
+      _handoffTarget = next;
+      _detachWebView = true;
+    });
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) {
+      _tabs.registerBrowserPage(next);
+      _tabs.minimize(next);
+      return;
+    }
+    widget.onSwitch(next, keepOverview);
+  }
+
+  void _newPage() => _switchPage(BrowserTabSession(url: ''));
+
+  bool get _canStartOverviewMotion =>
+      !_minimizing &&
+      !_closing &&
+      !_switchingPage &&
+      !_overviewTransition &&
+      !_tabGesture;
+
+  void _prepareOverviewMotion({BrowserTabSession? target}) {
+    final opening = !_overview;
+    if (opening) {
+      _saveSession();
+      _dismissAddressImmediately();
+      if (_finding) _endFind();
+    }
+    _overviewSession = target ?? _session;
+    _overviewSource = _rectOf(_viewportKey);
+    _overviewTarget = opening
+        ? null
+        : _rectOf(_previewKeys[_overviewSession] ?? _newPageKey);
+    setState(() {
+      _overview = true;
+      _overviewTransition = true;
+    });
+    if (opening) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _overviewTransition && _overviewSession == _session) {
+          setState(() => _overviewTarget = _rectOf(_previewKeys[_session]));
+        }
+      });
+    }
+  }
+
+  void _showOverview() {
+    if (_overview || !_canStartOverviewMotion) return;
+    _prepareOverviewMotion();
+    _settleOverview(open: true);
+  }
+
+  Future<void> _dismissOverview({BrowserTabSession? target}) async {
+    if (!_overview || _overviewClosing) return;
+    _prepareOverviewMotion(target: target);
+    await _settleOverview(open: false);
+  }
+
+  Future<void> _settleOverview({required bool open}) async {
+    _dragStartedInOverview = null;
+    _overviewClosing = !open;
+    final end = open ? 1.0 : 0.0;
+    final remaining = (end - _overviewMotion.value).abs();
+    try {
+      await _overviewMotion
+          .animateTo(
+            end,
+            duration: _reduceMotion
+                ? Duration.zero
+                : Duration(
+                    milliseconds: ((open ? 260 : 240) * remaining).round(),
+                  ),
+            curve: Curves.easeOutCubic,
+          )
+          .orCancel;
+    } on TickerCanceled {
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _overview = open;
+      _overviewClosing = false;
+      _overviewTransition = false;
+    });
+  }
+
+  void _startOverviewDrag(DragStartDetails details) {
+    if (_canStartOverviewMotion && !_addressEditing && !_searchPulling) {
+      _dragStartedInOverview = _overview;
+    }
+  }
+
+  void _updateOverviewDrag(DragUpdateDetails details) {
+    final fromOverview = _dragStartedInOverview;
+    if (fromOverview == null) return;
+    final dy = details.delta.dy;
+    if (!_overviewTransition) {
+      if (!_canStartOverviewMotion || (fromOverview ? dy <= 0 : dy >= 0)) {
+        return;
+      }
+      _prepareOverviewMotion();
+    }
+    final travel = BrowserTabOverview.dragExtentOf(context);
+    _overviewMotion.value = (_overviewMotion.value - dy / travel).clamp(
+      0.0,
+      1.0,
+    );
+  }
+
+  void _endOverviewDrag(DragEndDetails details) {
+    final fromOverview = _dragStartedInOverview;
+    if (fromOverview == null) return;
+    _dragStartedInOverview = null;
+    if (!_overviewTransition) return;
+    final velocity = details.primaryVelocity ?? 0;
+    _settleOverview(
+      open: velocity.abs() >= 650
+          ? velocity < 0
+          : _overviewMotion.value >= (fromOverview ? .60 : .40),
+    );
+  }
+
+  void _cancelOverviewDrag() {
+    final fromOverview = _dragStartedInOverview;
+    if (fromOverview == null) return;
+    _dragStartedInOverview = null;
+    if (_overviewTransition) _settleOverview(open: fromOverview);
+  }
+
+  Future<void> _closeAllPages() async {
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.l10n.webview_closeAll),
+        content: Text(ctx.l10n.webview_closeAllConfirm),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(ctx.l10n.common_cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(ctx.l10n.webview_closeAll),
+          ),
+        ],
       ),
     );
+    if (!mounted || confirmed != true || _switchingPage) return;
+    for (final tab in _availablePages.where((tab) => tab != _session)) {
+      _tabs.close(tab);
+    }
+    _closeBrowser();
+  }
 
-    return PopScope(
-      // WebView 还有历史时，返回键先回退网页；到首层后交给路由，
-      // 这样离开浏览器页面可以使用 Android 预测式返回动画。
-      // 历史状态未稳定时保守拦截并实时查询，避免新页面刚开始导航、
-      // _canGoBack 尚未回填的窗口里把整个 WebView 路由直接退出。
-      canPop: _historyStateSettled && !_canGoBack,
-      onPopInvokedWithResult: (didPop, result) async {
-        if (didPop) return;
-        await _handleBackNavigation();
-      },
-      child: Scaffold(
-        resizeToAvoidBottomInset: false,
-        appBar: AppBar(
-          title: GestureDetector(
-            onTap: _showUrlInput,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.5,
-                ),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Symbols.lock_rounded,
-                    size: 14,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      _currentTitle.isNotEmpty
-                          ? _currentTitle
-                          : (_currentUrl.isNotEmpty
-                                ? _currentUrl
-                                : context.l10n.webview_inputUrl),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color:
-                            _currentTitle.isNotEmpty || _currentUrl.isNotEmpty
-                            ? theme.colorScheme.onSurface
-                            : theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          leading: Center(
-            child: GestureDetector(
-              onTap: () => Navigator.of(context).pop(),
-              behavior: HitTestBehavior.opaque,
-              child: Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerHighest,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Symbols.close_rounded,
-                  size: 18,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ),
-          leadingWidth: 48,
-          actions: [
-            IconButton(
-              icon: Icon(
-                Symbols.chevron_left_rounded,
-                color: _canGoBack ? null : theme.disabledColor,
-              ),
-              onPressed: _canGoBack ? () => _controller?.goBack() : null,
-              tooltip: context.l10n.webview_goBack,
-            ),
-            IconButton(
-              icon: Icon(
-                Symbols.chevron_right_rounded,
-                color: _canGoForward ? null : theme.disabledColor,
-              ),
-              onPressed: _canGoForward ? () => _controller?.goForward() : null,
-              tooltip: context.l10n.webview_goForward,
-            ),
-            IconButton(
-              icon: const Icon(Symbols.refresh_rounded),
-              onPressed: () => _controller?.reload(),
-              tooltip: context.l10n.common_refresh,
-            ),
-            SwipeDismissiblePopupMenuButton<String>(
-              onSelected: _handleMenuAction,
-              itemBuilder: (context) => [
-                PopupMenuItem(
-                  value: 'toggle_bookmark',
-                  child: Row(
-                    children: [
-                      Icon(Symbols.star_rounded, fill: isBookmarked ? 1 : 0,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        isBookmarked
-                            ? context.l10n.webview_removeBookmark
-                            : context.l10n.webview_addBookmark,
-                      ),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'copy_url',
-                  child: Row(
-                    children: [
-                      const Icon(Symbols.content_copy_rounded),
-                      const SizedBox(width: 8),
-                      Text(context.l10n.common_copyLink),
-                    ],
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'open_external',
-                  child: Row(
-                    children: [
-                      const Icon(Symbols.open_in_browser_rounded),
-                      const SizedBox(width: 8),
-                      Text(context.l10n.webview_openExternal),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-        body: Column(
-              children: [
-                if (_isLoading)
-                  M3eLinearProgress(
-                    value: _progress,
-                    trackColor: theme.colorScheme.surfaceContainerHighest,
-                  ),
-                Expanded(
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      Offstage(
-                        offstage: _webViewSnapshot != null,
-                        child: WebViewSettings.wrapWithScrollFix(
-                      InAppWebView(
-                            webViewEnvironment: windowsWebViewEnvironment,
-                            initialSettings: WebViewSettings.visible
-                              ..useShouldOverrideUrlLoading = true,
-                            initialUserScripts:
-                                WebViewSettings.compatPolyfillScripts,
-                            shouldOverrideUrlLoading:
-                                _shouldOverrideUrlLoading,
-                            onReceivedServerTrustAuthRequest: (_, challenge) =>
-                                WebViewSettings.handleServerTrustAuthRequest(
-                                  challenge,
-                                ),
-                            onWebViewCreated: (controller) async {
-                              _controller = controller;
-                              // 老 WKWebView 的 JS 运行时错误回传到 LogWriter。
-                              WebViewSettings.registerJsErrorReporter(controller);
-                              if (widget.url.isNotEmpty) {
-                                // v0.4.0: 取代 RawSetCookieQueue.flush
-                                await WebViewCookiePriming.instance
-                                    .prime(widget.url);
-                                await controller.loadUrl(
-                                  urlRequest:
-                                      URLRequest(url: WebUri(widget.url)),
-                                );
-                              }
-                              // Android: 启用 WebAuthn/PassKey 支持
-                              if (io.Platform.isAndroid) {
-                                WidgetsBinding.instance
-                                    .addPostFrameCallback((_) {
-                                  const MethodChannel('com.fluxdo/webauthn')
-                                      .invokeMethod('enableWebAuthentication');
-                                });
-                              }
-                            },
-                            onLoadStart: (controller, url) {
-                              setState(() {
-                                _navigationRevision += 1;
-                                _historyStateSettled = false;
-                                _isLoading = true;
-                                _currentUrl = url?.toString() ?? '';
-                              });
-                            },
-                            onProgressChanged: (controller, progress) {
-                              setState(() => _progress = progress / 100);
-                            },
-                            onLoadStop: (controller, url) async {
-                              final revision = _navigationRevision;
-                              setState(() => _isLoading = false);
-                              // 触发 cookie observer sweep (Android 主要触发点;
-                              // Apple 平台 native observer 已有覆盖, 此处与 debounce
-                              // 合并不会重复 sweep)
-                              CookieStoreObserver.instance.notifyExternalChange();
-                              await WebViewSettings.injectScrollFix(controller);
-                              final title = await controller.getTitle();
-                              final canGoBack = await controller.canGoBack();
-                              final canGoForward =
-                                  await controller.canGoForward();
-                              if (!mounted || revision != _navigationRevision) {
-                                return;
-                              }
-                              final urlString = url?.toString();
-                              setState(() {
-                                _currentUrl = urlString ?? '';
-                                _canGoBack = canGoBack;
-                                _canGoForward = canGoForward;
-                                _historyStateSettled = true;
-                                if (title != null && title.isNotEmpty) {
-                                  _currentTitle = title;
-                                }
-                              });
-                              if (widget.injectCss != null) {
-                                await controller.injectCSSCode(
-                                  source: widget.injectCss!,
-                                );
-                              }
-                              // 记录浏览历史
-                              if (urlString != null && urlString.isNotEmpty) {
-                                ref
-                                    .read(webHistoryProvider.notifier)
-                                    .record(urlString, _currentTitle);
-                              }
-                            },
-                            onUpdateVisitedHistory:
-                                (controller, url, isReload) async {
-                                  final revision = _navigationRevision;
-                                  final canGoBack =
-                                      await controller.canGoBack();
-                                  final canGoForward =
-                                      await controller.canGoForward();
-                                  if (!mounted ||
-                                      revision != _navigationRevision) {
-                                    return;
-                                  }
-                                  final urlString = url?.toString();
-                                  setState(() {
-                                    _currentUrl = urlString ?? '';
-                                    _canGoBack = canGoBack;
-                                    _canGoForward = canGoForward;
-                                    _historyStateSettled = true;
-                                  });
-                                },
-                            onTitleChanged: (controller, title) {
-                              if (title != null && title.isNotEmpty) {
-                                setState(() => _currentTitle = title);
-                              }
-                            },
-                            onDownloadStarting: (controller, request) {
-                              final url = request.url.toString();
-                              ref
-                                  .read(downloadProvider.notifier)
-                                  .startDownload(
-                                    url: url,
-                                    suggestedFilename:
-                                        request.suggestedFilename,
-                                    mimeType: request.mimeType,
-                                    contentLength: request.contentLength,
-                                  );
-                              return null;
-                            },
-                          ),
-                          getController: () => _controller,
+  void _offerUndo(BrowserTabSession tab) {
+    final tabs = _tabs;
+    final navigator = Navigator.of(context);
+    final undo = widget.onUndo;
+    final foreground = tab == _session;
+    ToastService.show(
+      context.l10n.webview_pageClosed,
+      duration: BrowserTabsController.undoDuration,
+      actionLabel: context.l10n.myBrowser_undo,
+      onAction: () => undo(tab, tabs, navigator, foreground),
+    );
+  }
+
+  void _closePage(BrowserTabSession tab) {
+    if (_switchingPage || _overviewTransition) return;
+    if (tab == _session) {
+      final pages = _availablePages;
+      final index = pages.indexOf(tab);
+      final others = pages.where((page) => page != tab).toList();
+      if (others.isEmpty) {
+        _saveSession();
+        _minimized = true;
+        _tabs.closeBrowserPage(tab, remember: _desktop);
+        _offerUndo(tab);
+        _closeBrowser();
+      } else {
+        _switchPage(
+          others[index.clamp(0, others.length - 1)],
+          closeCurrent: true,
+        );
+      }
+    } else {
+      _tabs.closeBrowserPage(tab, remember: _desktop);
+      _offerUndo(tab);
+    }
+  }
+
+  Future<void> _showMenu() async {
+    final action = await showBrowserMenu(
+      context,
+      hasPage: !_showStart,
+      bookmarked: ref
+          .read(webBookmarkProvider)
+          .any((item) => item.url == _currentUrl),
+    );
+    if (mounted && action != null) _handleMenuAction(action);
+  }
+
+  Future<void> _showLibrary({required bool history}) async {
+    final url = await Navigator.of(context).push<String>(
+      InteractionPageRoute(
+        builder: (_) =>
+            history ? const WebHistoryPage() : const WebBookmarkListPage(),
+      ),
+    );
+    if (mounted && url != null) _navigateToUrl(url);
+  }
+
+  void _goHome() {
+    if (_showStart || _closing || _switchingPage) return;
+    if (_finding) _endFind();
+    _dismissAddressImmediately();
+    _saveSession();
+    setState(() => _startPage = true);
+    _session.showingStartPage = true;
+    _session.backedToStart = false;
+    if (_desktop) _activateAddressEditing(suggest: false);
+  }
+
+  bool get _backAvailable => _showStart
+      ? _currentUrl.isNotEmpty && !_session.backedToStart
+      : _canGoBack || _session.hasStartEntry;
+  bool get _forwardAvailable =>
+      _showStart ? _session.backedToStart : _canGoForward;
+
+  void _forward() {
+    if (!_forwardAvailable) return;
+    if (_desktop && _addressEditing) setState(_dismissAddressImmediately);
+    if (_showStart) {
+      _returnFromStart();
+    } else {
+      _controller?.goForward();
+    }
+  }
+
+  void _goBackInPage() {
+    if (_addressEditing) setState(_dismissAddressImmediately);
+    _handleBackNavigation(leaveAtRoot: false);
+  }
+
+  void _returnFromStart() {
+    setState(() => _startPage = false);
+    _session.showingStartPage = false;
+    _session.backedToStart = false;
+    _schedulePreview();
+  }
+
+  Rect? _rectOf(GlobalKey? key) {
+    final box = key?.currentContext?.findRenderObject();
+    final ancestor = _pageStackKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || ancestor is! RenderBox || !box.hasSize) {
+      return null;
+    }
+    return box.localToGlobal(Offset.zero, ancestor: ancestor) & box.size;
+  }
+
+  double _pullSearch(double distance) {
+    if (!_showStart ||
+        _addressEditing ||
+        _overview ||
+        _switchingPage ||
+        _minimizing ||
+        _closing) {
+      return 0;
+    }
+    if (!_searchPulling && (distance <= 0 || _searchMotion.isAnimating)) {
+      return 0;
+    }
+    if (!_searchPulling) setState(() => _searchPulling = true);
+    final current = _searchPullLimit * _startPageDrag.value;
+    final consumed = distance.clamp(-current, double.infinity);
+    final pulled = (current + consumed).clamp(0.0, _searchPullLimit);
+    _startPageDrag.value = pulled / _searchPullLimit;
+    if (!_reduceMotion) {
+      _searchMotion.value =
+          (pulled / _searchPullThreshold).clamp(0.0, 1.0) *
+          browserSearchPreviewLimit;
+    }
+    if (pulled == 0) setState(() => _searchPulling = false);
+    return consumed;
+  }
+
+  void _endSearchPull() {
+    if (!_searchPulling || _searchMotion.isAnimating) return;
+    if (_startPageDrag.value * _searchPullLimit >= _searchPullThreshold) {
+      _activateAddressEditing();
+    } else {
+      _settleSearchPull();
+    }
+  }
+
+  Future<void> _settleSearchPull() async {
+    final duration = _reduceMotion
+        ? Duration.zero
+        : Duration(milliseconds: (95 + 125 * _searchMotion.value).round());
+    _startPageDrag.animateBack(
+      0,
+      duration: duration,
+      curve: Curves.easeOutCubic,
+    );
+    try {
+      await _searchMotion
+          .animateTo(0, duration: duration, curve: Curves.easeOutCubic)
+          .orCancel;
+    } on TickerCanceled {
+      return;
+    }
+    if (!mounted || _closing || _minimizing || _switchingPage) return;
+    setState(() => _searchPulling = false);
+  }
+
+  bool get _canDragTabs =>
+      !_closing &&
+      !_minimizing &&
+      !_addressEditing &&
+      !_overview &&
+      !_switchingPage &&
+      !_tabSettling &&
+      !_searchPulling;
+
+  void _startTabDrag(DragStartDetails details) {
+    if (!_canDragTabs) return;
+    _tabDrag = 0;
+    _tabMotion.value = 0;
+    _dragTarget = null;
+    _saveSession();
+    setState(() => _tabGesture = true);
+  }
+
+  void _updateTabDrag(DragUpdateDetails details) {
+    if (!_tabGesture || !_canDragTabs) return;
+    final pages = _availablePages;
+    final index = pages.indexOf(_session);
+    final direction = Directionality.of(context) == TextDirection.rtl ? -1 : 1;
+    _tabDrag += details.delta.dx;
+    final next = index + (_tabDrag * direction < 0 ? 1 : -1);
+    final target = next >= 0 && next < pages.length ? pages[next] : null;
+    if (target != _dragTarget) setState(() => _dragTarget = target);
+    final width = MediaQuery.sizeOf(context).width;
+    _tabMotion.value = (_tabDrag * (_dragTarget == null ? .18 : 1)).clamp(
+      -width,
+      width,
+    );
+  }
+
+  Future<void> _endTabDrag(DragEndDetails details) async {
+    if (!_tabGesture || _tabSettling || _switchingPage) return;
+    final velocity = details.primaryVelocity ?? 0;
+    final commit =
+        _availablePages.contains(_dragTarget) &&
+        velocity * _tabDrag >= -5000 &&
+        (_tabDrag.abs() > MediaQuery.sizeOf(context).width * .22 ||
+            velocity.abs() > 650 && _tabDrag.abs() > 20);
+    await _settleTabDrag(commit: commit);
+  }
+
+  Future<void> _settleTabDrag({required bool commit}) async {
+    if (!_tabGesture) return;
+    _tabSettling = true;
+    final target = _dragTarget;
+    try {
+      await _tabMotion
+          .animateTo(
+            commit ? _tabDrag.sign * MediaQuery.sizeOf(context).width : 0,
+            duration: _reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          )
+          .orCancel;
+    } on TickerCanceled {
+      return;
+    }
+    if (!mounted) return;
+    if (commit && target != null && _availablePages.contains(target)) {
+      await _switchPage(target);
+    }
+    // 相邻页面可能在松手后被关闭，当前页仍需结束拖动。
+    if (mounted && !_minimized) {
+      setState(() {
+        _tabGesture = false;
+        _tabSettling = false;
+        _tabDrag = 0;
+        _dragTarget = null;
+      });
+    }
+  }
+
+  Widget _buildStartPage() => BrowserStartPage(
+    desktop: _desktop,
+    searchProgress: _desktop ? null : _searchMotion,
+    pullProgress: _desktop || _reduceMotion ? null : _startPageDrag,
+    bookmarks: ref.watch(webBookmarkProvider),
+    history: ref.watch(webHistoryProvider),
+    pages: _availablePages
+        .where(
+          (page) =>
+              page != _session && !page.showingStartPage && page.url.isNotEmpty,
+        )
+        .toList(),
+    onSearch: _beginAddressEditing,
+    onNavigate: _navigateToUrl,
+    onResume: _switchPage,
+    onBookmarks: () => _showLibrary(history: false),
+    onHistory: () => _showLibrary(history: true),
+    onPull: _pullSearch,
+    onPullEnd: _endSearchPull,
+    onPullCancel: () {
+      if (_searchPulling) _settleSearchPull();
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final edgeToEdge = _safeAreaPolicy.edgeToEdge(_pageSafeArea);
+    final flyPreview =
+        _overviewTransition &&
+        !_reduceMotion &&
+        _overviewTarget != null &&
+        _overviewSource != null &&
+        (_overviewSession != _session || _overviewSession?.preview != null);
+    if (_pageSafeArea != null) _scheduleSafeAreaCheck();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncSurfaceSampling();
+    });
+    // 网页声明的底色 → 截图取色 → 浏览器画布色 → 主题色。
+    final declared = _pageSafeArea?.background;
+    final fallback =
+        _pageSafeArea?.canvas ?? Theme.of(context).colorScheme.surface;
+    final letterboxTop =
+        declared ??
+        AdaptiveSurfaceColors.resolve(
+          sampled: _surfaceTheme.top,
+          fallback: fallback,
+        );
+    final letterboxBottom =
+        declared ??
+        AdaptiveSurfaceColors.resolve(
+          sampled: _surfaceTheme.bottom,
+          fallback: fallback,
+        );
+
+    final browser = CallbackShortcuts(
+      bindings: _desktop
+          ? const {}
+          : {
+              const SingleActivator(LogicalKeyboardKey.keyL, control: true):
+                  _beginAddressEditing,
+              const SingleActivator(LogicalKeyboardKey.keyL, meta: true):
+                  _beginAddressEditing,
+              const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+                  _beginFind,
+              const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
+                  _beginFind,
+              const SingleActivator(LogicalKeyboardKey.keyT, control: true):
+                  _newPage,
+              const SingleActivator(LogicalKeyboardKey.keyT, meta: true):
+                  _newPage,
+              const SingleActivator(
+                LogicalKeyboardKey.keyW,
+                control: true,
+              ): () =>
+                  _closePage(_session),
+              const SingleActivator(LogicalKeyboardKey.keyW, meta: true): () =>
+                  _closePage(_session),
+              const SingleActivator(LogicalKeyboardKey.escape): () {
+                if (_overview) {
+                  _dismissOverview();
+                } else if (_addressEditing || _searchPulling) {
+                  _backFromAddressEditing();
+                } else if (_finding) {
+                  _endFind();
+                } else {
+                  _closeBrowser();
+                }
+              },
+            },
+      child: Focus(
+        autofocus: true,
+        child: PopScope(
+          // WebView 还有历史时，返回键先回退网页；到首层后交给路由，
+          // 这样离开浏览器页面可以使用 Android 预测式返回动画。
+          // 历史状态未稳定时保守拦截并实时查询，避免新页面刚开始导航、
+          // _canGoBack 尚未回填的窗口里把整个 WebView 路由直接退出。
+          canPop:
+              !_switchingPage &&
+              !_tabGesture &&
+              !_addressEditing &&
+              !_searchPulling &&
+              !_overview &&
+              !(_startPage &&
+                  !_session.backedToStart &&
+                  _currentUrl.isNotEmpty) &&
+              !(!_showStart && _session.hasStartEntry) &&
+              !_finding &&
+              (_session.backedToStart || _historyStateSettled && !_canGoBack),
+          onPopInvokedWithResult: (didPop, result) async {
+            if (didPop) return;
+            if (_overview) {
+              _dismissOverview();
+              return;
+            }
+            if (_addressEditing || _searchPulling) {
+              _backFromAddressEditing();
+              return;
+            }
+            if (_finding) {
+              _endFind();
+              return;
+            }
+            await _handleBackNavigation();
+          },
+          child: Stack(
+            key: _pageStackKey,
+            fit: StackFit.expand,
+            children: [
+              Scaffold(
+                // 地址编辑器独立避让键盘，后方的起始页和原生网页保持原有尺寸。
+                resizeToAvoidBottomInset: _desktop || !_addressEditing,
+                appBar: _desktop
+                    ? BrowserDesktopToolbar(
+                        returnLabel: widget.entry.returnLabel(context.l10n),
+                        onReorder: _tabs.moveBrowserPage,
+                        onTabMenu: _showTabMenu,
+                        pages: _availablePages,
+                        active: _session,
+                        title: _currentTitle,
+                        url: _currentUrl,
+                        startPage: _showStart,
+                        loading: _isLoading,
+                        progress: _progress,
+                        bookmarked: ref
+                            .watch(webBookmarkProvider)
+                            .any((item) => item.url == _currentUrl),
+                        editing: _addressEditing,
+                        addressController: _addressController,
+                        addressFocus: _addressFocus,
+                        suggestions: _addressEditing && _desktopSuggestions
+                            ? _buildAddressPanel()
+                            : null,
+                        onEdit: _beginAddressEditing,
+                        onDismiss: _endAddressEditing,
+                        onSubmit: _navigateToUrl,
+                        onReturn: _minimize,
+                        onNew: _newPage,
+                        onSwitch: _switchPage,
+                        onClose: _closePage,
+                        onBack: _backAvailable ? _goBackInPage : null,
+                        onForward: _forwardAvailable ? _forward : null,
+                        onReload: _reloadOrStop,
+                        onHome: _goHome,
+                        onBookmark: _toggleBookmark,
+                        canReopen: _tabs.canReopenBrowserPage,
+                        onMenuSelected: _handleMenuAction,
+                      )
+                    : PreferredSize(
+                        preferredSize: const Size.fromHeight(
+                          browserMobileToolbarHeight,
                         ),
-                      ),
-                      if (_webViewSnapshot != null)
-                        Positioned.fill(
-                          child: RepaintBoundary(
-                            child: Image.memory(
-                              _webViewSnapshot!,
-                              fit: BoxFit.cover,
-                              gaplessPlayback: true,
+                        child: GestureDetector(
+                          key: const ValueKey('browser-minimize-drag-area'),
+                          behavior: HitTestBehavior.opaque,
+                          onVerticalDragStart: _startMinimizeDrag,
+                          onVerticalDragUpdate: _updateMinimizeDrag,
+                          onVerticalDragEnd: _endMinimizeDrag,
+                          onVerticalDragCancel: _cancelMinimizeDrag,
+                          child: FadeTransition(
+                            opacity: _overviewChromeOpacity,
+                            child: SizedBox(
+                              height:
+                                  browserMobileToolbarHeight +
+                                  MediaQuery.paddingOf(context).top,
+                              child: IgnorePointer(
+                                ignoring: _addressEditing,
+                                child: ExcludeFocus(
+                                  excluding: _addressEditing,
+                                  child: ExcludeSemantics(
+                                    excluding: _addressEditing,
+                                    child: BrowserToolbar(
+                                      searchReveal: _searchMotion,
+                                      title: _currentTitle,
+                                      url: _currentUrl,
+                                      startPage: _showStart,
+                                      onAddressTap: _beginAddressEditing,
+                                      onMinimize: _minimizing
+                                          ? null
+                                          : _minimize,
+                                      onReload: _reloadOrStop,
+                                      onHistory: () =>
+                                          _showLibrary(history: true),
+                                      loading: _isLoading,
+                                      progress: _progress,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                    ],
+                      ),
+                bottomNavigationBar: _desktop
+                    ? null
+                    : _addressEditing
+                    ? const SafeArea(
+                        top: false,
+                        maintainBottomViewPadding: true,
+                        child: SizedBox(height: BrowserBottomToolbar.height),
+                      )
+                    : GestureDetector(
+                        key: const ValueKey('browser-tab-swipe-area'),
+                        behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
+                        onHorizontalDragStart: _startTabDrag,
+                        onHorizontalDragUpdate: _updateTabDrag,
+                        onHorizontalDragEnd: _endTabDrag,
+                        onHorizontalDragCancel: () =>
+                            _settleTabDrag(commit: false),
+                        onVerticalDragStart: _startOverviewDrag,
+                        onVerticalDragUpdate: _updateOverviewDrag,
+                        onVerticalDragEnd: _endOverviewDrag,
+                        onVerticalDragCancel: _cancelOverviewDrag,
+                        child: FadeTransition(
+                          opacity: _overviewChromeOpacity,
+                          child: BrowserBottomToolbar(
+                            startPage: _showStart,
+                            canGoBack: _backAvailable,
+                            canGoForward: _forwardAvailable,
+                            tabCount: _availablePages.length,
+                            onBack: _handleBackNavigation,
+                            onForward: _forward,
+                            onHome: _goHome,
+                            onTabs: _showOverview,
+                            onMenu: _showMenu,
+                          ),
+                        ),
+                      ),
+                body: Column(
+                  children: [
+                    if (_finding) _buildFindBar(),
+                    if (_suggestAlternative &&
+                        !_addressEditing &&
+                        _loadError == null)
+                      _buildSearchFallback(),
+                    Expanded(
+                      child: BrowserPageSlide(
+                        offset: _tabMotion,
+                        dragging: _tabGesture,
+                        neighbor: _dragTarget,
+                        incoming: _handoffTarget,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            BrowserWebViewport(
+                              window: Offset.zero & MediaQuery.sizeOf(context),
+                              systemPadding: MediaQuery.paddingOf(context),
+                              observeGeometry:
+                                  !_fullscreen &&
+                                  !_showStart &&
+                                  !_overview &&
+                                  !_tabGesture &&
+                                  !_minimizing &&
+                                  !_addressEditing &&
+                                  !_closing &&
+                                  _routeAnimation?.status ==
+                                      AnimationStatus.completed,
+                              onGeometryChanged: _viewportGeometryChanged,
+                              unsafe: _viewportUnsafe,
+                              edgeToEdge: edgeToEdge,
+                              top: letterboxTop,
+                              bottom: letterboxBottom,
+                              child: Stack(
+                                key: _viewportKey,
+                                fit: StackFit.expand,
+                                children: [
+                                  Offstage(
+                                    offstage:
+                                        (_minimizing &&
+                                            _webViewSnapshot != null) ||
+                                        _showStart ||
+                                        (_overview &&
+                                            (!_overviewTransition ||
+                                                flyPreview)) ||
+                                        (_tabGesture &&
+                                            _session.preview != null) ||
+                                        _loadError != null ||
+                                        _currentUrl.isEmpty,
+                                    child: Listener(
+                                      onPointerDown: (_) {
+                                        _webPointers++;
+                                        _invalidatePreview();
+                                      },
+                                      onPointerUp: (_) {
+                                        _webPointers--;
+                                        _schedulePreview();
+                                      },
+                                      onPointerCancel: (_) {
+                                        _webPointers--;
+                                        _schedulePreview();
+                                      },
+                                      child:
+                                          !_webViewReady ||
+                                              _webViewInitFailed ||
+                                              _detachWebView ||
+                                              (_currentUrl.isEmpty &&
+                                                  !_session.hasWebView &&
+                                                  _session.windowId == null)
+                                          ? (_webViewInitFailed &&
+                                                    !_showStart &&
+                                                    _currentUrl.isNotEmpty
+                                                ? Center(
+                                                    child: Column(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        Text(
+                                                          context
+                                                              .l10n
+                                                              .common_loadFailed,
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 12,
+                                                        ),
+                                                        FilledButton(
+                                                          onPressed:
+                                                              _retryWebViewInit,
+                                                          child: Text(
+                                                            context
+                                                                .l10n
+                                                                .common_retry,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  )
+                                                : const SizedBox.expand())
+                                          : _nativeWebView,
+                                    ),
+                                  ),
+                                  if (_tabGesture && _session.preview != null)
+                                    BrowserPagePreview(session: _session),
+                                  if (_webViewSnapshot != null)
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: AnimatedOpacity(
+                                          key: const ValueKey(
+                                            'browser-snapshot-cover',
+                                          ),
+                                          opacity: _snapshotVisible ? 1 : 0,
+                                          duration:
+                                              (MediaQuery.disableAnimationsOf(
+                                                    context,
+                                                  ) ||
+                                                  MediaQuery.reduceMotionOf(
+                                                    context,
+                                                  ))
+                                              ? Duration.zero
+                                              : const Duration(
+                                                  milliseconds: 120,
+                                                ),
+                                          onEnd: () {
+                                            if (mounted &&
+                                                !_snapshotVisible &&
+                                                !_minimized) {
+                                              setState(
+                                                () => _webViewSnapshot = null,
+                                              );
+                                            }
+                                          },
+                                          child: ColoredBox(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .surface,
+                                            child: Image.memory(
+                                              _webViewSnapshot!,
+                                              fit: BoxFit.fitWidth,
+                                              alignment: Alignment.topCenter,
+                                              gaplessPlayback: true,
+                                              errorBuilder: (_, _, _) =>
+                                                  const SizedBox.expand(),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (_loadError != null &&
+                                (!_addressEditing || _desktop) &&
+                                !_showStart)
+                              _buildLoadError(),
+                            Positioned.fill(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [if (_showStart) _buildStartPage()],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_overview || _switchingPage)
+                const Positioned.fill(child: ModalBarrier(dismissible: false)),
+              if (!_desktop)
+                Positioned.fill(
+                  child: BrowserMobileAddressEditor(
+                    reveal: _searchMotion,
+                    active: _addressEditing,
+                    expanded: _addressExpanded,
+                    controller: _addressController,
+                    focus: _addressFocus,
+                    suggestions: _buildAddressPanel(),
+                    onCancel: _endAddressEditing,
+                    onToggleExpanded: _toggleAddressExpanded,
+                    onSubmit: _navigateToUrl,
                   ),
                 ),
+              if (_overview)
+                IgnorePointer(
+                  ignoring: _overviewTransition,
+                  child: BrowserTabOverview(
+                    visible: true,
+                    tabs: _availablePages,
+                    activeTab: _session,
+                    animation: _overviewMotion,
+                    newPageKey: _newPageKey,
+                    previewKeyBuilder: (tab) =>
+                        _previewKeys.putIfAbsent(tab, GlobalKey.new),
+                    hiddenPreview: flyPreview ? _overviewSession : null,
+                    blurEnabled: false,
+                    onDragStart: _startOverviewDrag,
+                    onDragUpdate: _updateOverviewDrag,
+                    onDragEnd: _endOverviewDrag,
+                    onDragCancel: _cancelOverviewDrag,
+                    onDismiss: _dismissOverview,
+                    onRestore: _switchPage,
+                    onNewPage: _newPage,
+                    onCloseTab: _closePage,
+                    onCloseAll: _closeAllPages,
+                  ),
+                ),
+              if (flyPreview)
+                AnimatedBuilder(
+                  animation: _overviewMotion,
+                  child: BrowserPagePreview(
+                    session: _overviewSession!,
+                    showTitle: false,
+                  ),
+                  builder: (_, child) => Positioned.fromRect(
+                    rect: Rect.lerp(
+                      _overviewSource,
+                      _overviewTarget,
+                      _overviewMotion.value,
+                    )!,
+                    child: IgnorePointer(
+                      child: ClipRRect(
+                        borderRadius: context.shapes.borderRadius(
+                          18 * _overviewMotion.value,
+                        ),
+                        child: child,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (_desktop) return browser;
+    return Listener(
+      // 已获胜的拖动在系统中断时也会收到 DragEnd，先撤销这次操作。
+      onPointerCancel: (_) {
+        _cancelOverviewDrag();
+        if (_tabGesture && !_tabSettling) _settleTabDrag(commit: false);
+      },
+      child: browser,
+    );
+  }
+
+  // 平台视图配置只随页面实例创建一次，工具栏和手势动画独立更新。
+  late final Widget _nativeWebView = _createNativeWebView();
+
+  Widget _createNativeWebView() {
+    final newWindow = !_session.hasWebView && _session.windowId != null;
+    _session.hasWebView = true;
+    if (newWindow) _session.initialLoadRequested = true;
+    return WebViewSettings.wrapWithScrollFix(
+      InAppWebView(
+        keepAlive: _session.keepAlive,
+        windowId: newWindow ? _session.windowId : null,
+        findInteractionController: _findController,
+        webViewEnvironment:
+            WindowsWebViewEnvironmentService.instance.environment,
+        initialSettings: WebViewSettings.visible
+          ..useShouldOverrideUrlLoading = true
+          ..supportMultipleWindows = true,
+        initialUserScripts: UnmodifiableListView([
+          ...WebViewSettings.initialScripts(),
+          BrowserSafeAreaProbe.userScript,
+          if (_desktop) _session.desktopLinks.script,
+        ]),
+        shouldOverrideUrlLoading: _shouldOverrideUrlLoading,
+        onCreateWindow: (_, action) async {
+          if (!mounted ||
+              ModalRoute.of(context)?.isCurrent != true ||
+              _showStart ||
+              _addressEditing ||
+              _overview ||
+              _tabGesture ||
+              _minimizing ||
+              _switchingPage ||
+              _closing ||
+              action.hasGesture == false) {
+            return false;
+          }
+          final popup = BrowserTabSession(
+            url: action.request.url?.toString() ?? '',
+            windowId: action.windowId,
+          );
+          unawaited(_switchPage(popup));
+          return true;
+        },
+        onCloseWindow: (_) {
+          if (mounted &&
+              !_minimized &&
+              !_closing &&
+              _session.windowId != null) {
+            _closePage(_session);
+          }
+        },
+        onReceivedServerTrustAuthRequest: (_, challenge) =>
+            WebViewSettings.handleServerTrustAuthRequest(challenge),
+        onWebViewCreated: (controller) async {
+          if (!mounted || _detachWebView) return;
+          _controller = controller;
+          if (_desktop) {
+            controller.addJavaScriptHandler(
+              handlerName: _session.desktopLinks.handlerName,
+              callback: (args) {
+                if (!mounted ||
+                    _closing ||
+                    _minimized ||
+                    _switchingPage ||
+                    _showStart ||
+                    _addressEditing ||
+                    ModalRoute.of(context)?.isCurrent != true ||
+                    args.length != 1 ||
+                    args.first is! String) {
+                  return null;
+                }
+                final url = Uri.tryParse(args.first as String);
+                if (url != null) _tabs.openInBackground(url, after: _session);
+                return null;
+              },
+            );
+          }
+          // 首次加载及保活恢复都先同步，避免网页按整屏 Insets 留边。
+          await _syncNativeSafeArea();
+          if (!mounted || _minimized || _detachWebView) return;
+          controller.addJavaScriptHandler(
+            handlerName: BrowserSafeAreaProbe.handlerName,
+            callback: (args) {
+              _applyPageSafeArea(args.isEmpty ? null : args.first);
+              return null;
+            },
+          );
+          if (newWindow) {
+            // 原生窗口已经持有导航请求，再次 loadUrl 会丢失 POST 数据。
+            WebViewSettings.registerJsErrorReporter(controller);
+            _restoredControllerReady = true;
+            return;
+          }
+          if (_session.initialLoadRequested &&
+              _session.pendingNavigation == null) {
+            // 保活网页的探针去重状态还在，要求它重新上报一次。
+            unawaited(
+              controller
+                  .evaluateJavascript(source: BrowserSafeAreaProbe.reportSource)
+                  .catchError((_) => null),
+            );
+            await _syncRestoredState(controller);
+            _restoredControllerReady = true;
+            _revealRestoredSnapshot();
+            return;
+          }
+          // 老 WKWebView 的 JS 运行时错误回传到 LogWriter。
+          WebViewSettings.registerJsErrorReporter(controller);
+          final initialUrl = _session.pendingNavigation ?? _session.url;
+          if (initialUrl.isNotEmpty) {
+            _watchSearch(initialUrl);
+            await _loadAddress(controller, initialUrl, _navigationRevision);
+          } else {
+            _session.initialLoadRequested = true;
+            if (mounted) {
+              setState(() {
+                _isLoading = false;
+                _historyStateSettled = true;
+              });
+            }
+          }
+          _restoredControllerReady = true;
+          _revealRestoredSnapshot();
+          // Android: 启用 WebAuthn/PassKey 支持
+          if (io.Platform.isAndroid) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              const MethodChannel('com.fluxdo/webauthn')
+                  .invokeMethod('enableWebAuthentication');
+            });
+          }
+        },
+        onEnterFullscreen: (_) => _setFullscreen(true),
+        onExitFullscreen: (_) => _setFullscreen(false),
+        onLoadStart: (controller, url) {
+          if (!mounted || _minimized || _ignoreInitialBlank(url)) return;
+          _resetSafeAreaCheck();
+          _pageSafeArea = null;
+          _session.safeArea = null;
+          _invalidatePreview();
+          _watchSearch(url?.toString() ?? '');
+          setState(() {
+            _navigationRevision += 1;
+            _historyStateSettled = false;
+            _isLoading = true;
+            _progress = 0;
+            _loadError = null;
+            _stopped = false;
+            if (_currentUrl != url?.toString()) {
+              _currentTitle = '';
+            }
+            _currentUrl = url?.toString() ?? '';
+          });
+        },
+        onProgressChanged: (controller, progress) {
+          if (!mounted) return;
+          setState(() => _progress = progress / 100);
+        },
+        onScrollChanged: (_, _, _) {
+          _invalidatePreview();
+          _schedulePreview();
+        },
+        onLoadStop: (controller, url) async {
+          if (!mounted || url?.toString() != _currentUrl) {
+            return;
+          }
+          _searchTimeout?.cancel();
+          final revision = _navigationRevision;
+          setState(() {
+            _isLoading = false;
+            if (_loadError == null) {
+              _suggestAlternative = false;
+            }
+          });
+          _schedulePreview();
+          // 触发 cookie observer sweep (Android 主要触发点;
+          // Apple 平台 native observer 已有覆盖, 此处与 debounce
+          // 合并不会重复 sweep)
+          CookieStoreObserver.instance.notifyExternalChange();
+          await WebViewSettings.injectScrollFix(controller);
+          final title = await controller.getTitle();
+          final canGoBack = await controller.canGoBack();
+          final canGoForward = await controller.canGoForward();
+          if (!mounted || revision != _navigationRevision) {
+            return;
+          }
+          final urlString = url?.toString();
+          setState(() {
+            _currentUrl = urlString ?? '';
+            _canGoBack = canGoBack;
+            _canGoForward = canGoForward;
+            _historyStateSettled = true;
+            if (title != null && title.isNotEmpty) {
+              _currentTitle = title;
+            }
+          });
+          if (_session.injectCss != null) {
+            await controller.injectCSSCode(source: _session.injectCss!);
+          }
+          // 记录浏览历史
+          if (mounted &&
+              _loadError == null &&
+              urlString != null &&
+              urlString.isNotEmpty) {
+            ref
+                .read(webHistoryProvider.notifier)
+                .record(urlString, _currentTitle);
+          }
+        },
+        onUpdateVisitedHistory: (controller, url, isReload) async {
+          if (!mounted || _minimized || _ignoreInitialBlank(url)) return;
+          _invalidatePreview();
+          _schedulePreview();
+          final revision = _navigationRevision;
+          final canGoBack = await controller.canGoBack();
+          final canGoForward = await controller.canGoForward();
+          if (!mounted || revision != _navigationRevision) {
+            return;
+          }
+          final urlString = url?.toString();
+          setState(() {
+            _currentUrl = urlString ?? '';
+            _canGoBack = canGoBack;
+            _canGoForward = canGoForward;
+            _historyStateSettled = true;
+          });
+        },
+        onTitleChanged: (controller, title) {
+          if (!mounted) return;
+          if (title != null && title.isNotEmpty) {
+            setState(() => _currentTitle = title);
+          }
+        },
+        onReceivedError: (controller, request, error) {
+          if (error.type == WebResourceErrorType.CANCELLED) {
+            return;
+          }
+          if (request.isForMainFrame == false ||
+              request.url.toString() != _currentUrl) {
+            return;
+          }
+          _showLoadError(error.description);
+        },
+        onReceivedHttpError: (controller, request, response) {
+          if (mounted &&
+              !_closing &&
+              !_minimized &&
+              request.isForMainFrame == true &&
+              request.url.toString() == _currentUrl &&
+              (response.statusCode ?? 0) >= 400) {
+            // HTTP 错误仍可能有可交互的站点说明或验证页。
+            // 保留网页，只在真正的网络加载失败时显示应用错误页。
+            _searchTimeout?.cancel();
+            setState(() => _suggestAlternative = false);
+          }
+        },
+        onDownloadStarting: (controller, request) {
+          if (!mounted) return null;
+          final url = request.url.toString();
+          ref
+              .read(downloadProvider.notifier)
+              .startDownload(
+                url: url,
+                suggestedFilename: request.suggestedFilename,
+                mimeType: request.mimeType,
+                contentLength: request.contentLength,
+              );
+          return null;
+        },
+      ),
+      getController: () => _controller,
+    );
+  }
+
+  bool _ignoreInitialBlank(WebUri? url) =>
+      (url == null || url.toString() == 'about:blank') &&
+      _session.windowId == null &&
+      _currentUrl.isNotEmpty &&
+      (_isLoading ||
+          _session.pendingNavigation != null ||
+          !_session.initialLoadRequested);
+
+  Future<void> _syncNativeSafeArea() async {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        !mounted ||
+        _controller == null ||
+        _closing ||
+        _minimized) {
+      return;
+    }
+    // Android 插件对保活实例返回 keepAliveId；不读取其内部扩展字段。
+    final keepAliveId = _controller!.getViewId();
+    if (keepAliveId is! String) return;
+    await BrowserNativeSafeArea.attach(keepAliveId: keepAliveId);
+  }
+
+  void _resetSafeAreaCheck() {
+    _safeAreaRevision++;
+    _safeAreaCheck?.cancel();
+    _checkedUnsafe = null;
+    _safeAreaMismatches = 0;
+    _safeAreaPolicy.reset();
+  }
+
+  void _viewportGeometryChanged(BrowserViewportGeometry geometry) {
+    if (!mounted ||
+        _fullscreen ||
+        _minimizing ||
+        _closing ||
+        geometry == _viewportGeometry) {
+      return;
+    }
+    setState(() {
+      _viewportGeometry = geometry;
+      _viewportUnsafe = geometry.unsafe;
+      _resetSafeAreaCheck();
+    });
+  }
+
+  void _setFullscreen(bool fullscreen) {
+    if (!mounted || _fullscreen == fullscreen) return;
+    setState(() {
+      _fullscreen = fullscreen;
+      _resetSafeAreaCheck();
+    });
+    // 插件的全屏视图直接挂在窗口下；原生观察器此时停止套用普通 WebView 边界。
+    unawaited(_syncNativeSafeArea());
+    if (!fullscreen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _fullscreen) return;
+        unawaited(
+          _controller
+              ?.evaluateJavascript(source: BrowserSafeAreaProbe.reportSource)
+              .catchError((_) => null),
+        );
+      });
+    }
+  }
+
+  void _applyPageSafeArea(Object? raw) {
+    final page = BrowserPageSafeArea.tryParse(raw);
+    if (page == null || !mounted || page == _pageSafeArea) return;
+    if (page.cover != _pageSafeArea?.cover) _resetSafeAreaCheck();
+    if (page.env != _pageSafeArea?.env) {
+      _safeAreaRevision++;
+      _safeAreaCheck?.cancel();
+      _checkedUnsafe = null;
+    }
+    _session.safeArea = page;
+    setState(() => _pageSafeArea = page);
+  }
+
+  void _surfaceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 只有留白可见且网页没有声明底色时才截图取色，其余时间不占用截图。
+  void _syncSurfaceSampling() {
+    if (!mounted) return;
+    final render = _viewportKey.currentContext?.findRenderObject();
+    final page = _pageSafeArea;
+    _surfaceTheme.configure(
+      enabled:
+          page != null &&
+          page.background == null &&
+          _viewportUnsafe != EdgeInsets.zero &&
+          !_safeAreaPolicy.edgeToEdge(page) &&
+          _canCaptureSurface,
+      document: (_session, _navigationRevision),
+      bounds: render is RenderBox && render.hasSize
+          ? render.localToGlobal(Offset.zero) & render.size
+          : null,
+      capture: _captureSurface,
+    );
+  }
+
+  bool get _canCaptureSurface =>
+      !_minimizing &&
+      !_closing &&
+      !_showStart &&
+      !_overview &&
+      !_tabGesture &&
+      !_addressEditing &&
+      !_isLoading &&
+      _loadError == null &&
+      _currentUrl.isNotEmpty &&
+      _webViewSnapshot == null &&
+      _webPointers == 0 &&
+      _controller != null &&
+      ModalRoute.of(context)?.isCurrent == true &&
+      _routeAnimation?.status == AnimationStatus.completed;
+
+  Future<SurfaceFrame?> _captureSurface(Rect region, {int? maxWidth}) async {
+    final controller = _controller;
+    final render = _viewportKey.currentContext?.findRenderObject();
+    // 桌面端没有系统安全区，不会走到这里；Windows 的网页截图还会改动视口。
+    if (!mounted ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        _surfaceCapturing ||
+        _capturingPreview ||
+        !_canCaptureSurface ||
+        controller == null ||
+        render is! RenderBox ||
+        !render.hasSize) {
+      return null;
+    }
+    final revision = _navigationRevision;
+    final size = render.size;
+    _surfaceCapturing = true;
+    try {
+      final frame = await WebViewSurfaceCapture.capture(
+        takeScreenshot: (configuration) =>
+            controller.takeScreenshot(screenshotConfiguration: configuration),
+        viewId: WebViewSurfaceCapture.keepAliveIdOf(controller),
+        platform: defaultTargetPlatform,
+        viewport: render.localToGlobal(Offset.zero) & size,
+        region: region,
+        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+        maxWidth: maxWidth ?? 48,
+      );
+      if (frame != null &&
+          (!mounted ||
+              revision != _navigationRevision ||
+              controller != _controller ||
+              size != _viewportKey.currentContext?.size)) {
+        frame.image.dispose();
+        return null;
+      }
+      return frame;
+    } finally {
+      _surfaceCapturing = false;
+    }
+  }
+
+  // 普通网页也可能使用 env()；应用留边后，它实际收到的安全区应为零。
+  EdgeInsets get _expectedPageInsets =>
+      _safeAreaPolicy.edgeToEdge(_pageSafeArea)
+      ? _viewportUnsafe
+      : EdgeInsets.zero;
+
+  /// 等布局稳定后再比较，不以 viewport-fit=cover 作为使用 env() 的前提。
+  void _scheduleSafeAreaCheck() {
+    if (_fullscreen ||
+        _minimizing ||
+        _closing ||
+        _addressEditing ||
+        _routeAnimation?.status != AnimationStatus.completed ||
+        _viewportGeometry == null ||
+        _safeAreaPolicy.nativeEnvReliable == false ||
+        _expectedPageInsets == _checkedUnsafe) {
+      return;
+    }
+    _checkedUnsafe = _expectedPageInsets;
+    _safeAreaMismatches = 0;
+    _safeAreaCheck?.cancel();
+    // 原生视图改尺寸、网页收到 resize 都晚于 Flutter 布局，留出余量再读。
+    _safeAreaCheck = Timer(
+      const Duration(milliseconds: 400),
+      _checkNativeSafeArea,
+    );
+  }
+
+  Future<void> _checkNativeSafeArea() async {
+    final controller = _controller;
+    final expected = _expectedPageInsets;
+    final revision = _safeAreaRevision;
+    if (!mounted ||
+        controller == null ||
+        _minimizing ||
+        _closing ||
+        _addressEditing ||
+        _fullscreen ||
+        _pageSafeArea == null ||
+        _safeAreaPolicy.nativeEnvReliable == false) {
+      return;
+    }
+    Object? raw;
+    try {
+      raw = await controller.evaluateJavascript(
+        source: BrowserSafeAreaProbe.measureSource,
+      );
+    } catch (_) {
+      return;
+    }
+    final page = BrowserPageSafeArea.tryParse(raw);
+    if (!mounted ||
+        page == null ||
+        revision != _safeAreaRevision ||
+        _fullscreen ||
+        _minimizing ||
+        _closing ||
+        _addressEditing ||
+        expected != _expectedPageInsets ||
+        _safeAreaPolicy.nativeEnvReliable == false) {
+      return;
+    }
+    final matches = BrowserSafeAreaPolicy.matches(expected, page.env);
+    if (matches == null) return;
+    if (matches) {
+      _safeAreaPolicy.record(reliable: true);
+      return;
+    }
+    // 连续两次对不上才下结论，排除原生视图尚未改完尺寸的窗口。
+    if (++_safeAreaMismatches < 2) {
+      _safeAreaCheck = Timer(
+        const Duration(milliseconds: 800),
+        _checkNativeSafeArea,
+      );
+      return;
+    }
+    FrameJankMonitor.logEvent(
+      'WEBVIEW',
+      'safe-area env mismatch expected=$expected observed=${page.env}',
+    );
+    _safeAreaPolicy.record(reliable: false);
+    setState(() {});
+  }
+
+  /// 就地展开地址栏，选中完整网址并显示本地建议。
+  void _beginAddressEditing() {
+    if (_desktop && _addressEditing) {
+      setState(() => _desktopSuggestions = true);
+      _addressFocus.requestFocus();
+      return;
+    }
+    if (_closing ||
+        _minimizing ||
+        _addressEditing ||
+        _switchingPage ||
+        _overview ||
+        _tabGesture) {
+      return;
+    }
+    _activateAddressEditing();
+  }
+
+  void _activateAddressEditing({bool suggest = true}) {
+    if (_closing || _minimizing || _addressEditing) return;
+    _resetSafeAreaCheck();
+    if (_finding) _endFind();
+    final text = _showStart ? '' : _currentUrl;
+    _addressController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection(baseOffset: 0, extentOffset: text.length),
+    );
+    setState(() {
+      _addressEditing = true;
+      _addressExpanded = false;
+      _desktopSuggestions = suggest;
+      _searchPulling = false;
+    });
+    if (!_desktop) {
+      final duration = _reduceMotion
+          ? Duration.zero
+          : Duration(milliseconds: (280 * (1 - _searchMotion.value)).round());
+      _startPageDrag.animateBack(
+        0,
+        duration: duration,
+        curve: Curves.easeOutCubic,
+      );
+      _searchMotion.animateTo(
+        1,
+        duration: duration,
+        curve: Curves.easeInOutSine,
+      );
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _addressEditing) _addressFocus.requestFocus();
+    });
+  }
+
+  void _endAddressEditing() {
+    _addressFocus.unfocus();
+    if (!mounted) return;
+    setState(() {
+      _addressEditing = false;
+      _addressExpanded = false;
+    });
+    if (!_desktop) _settleSearchPull();
+  }
+
+  void _toggleAddressExpanded() {
+    if (_desktop || !_addressEditing) return;
+    setState(() => _addressExpanded = !_addressExpanded);
+    _addressFocus.requestFocus();
+  }
+
+  void _backFromAddressEditing() {
+    if (_addressExpanded) {
+      _toggleAddressExpanded();
+    } else {
+      _endAddressEditing();
+    }
+  }
+
+  void _dismissAddressImmediately() {
+    _searchMotion.stop();
+    _searchMotion.value = 0;
+    _startPageDrag.value = 0;
+    _searchPulling = false;
+    _addressEditing = false;
+    _addressExpanded = false;
+    _addressFocus.unfocus();
+  }
+
+  void _editSuggestion(String url) {
+    if (!_addressEditing) _beginAddressEditing();
+    _addressController.value = TextEditingValue(
+      text: url,
+      selection: TextSelection.collapsed(offset: url.length),
+    );
+    _addressFocus.requestFocus();
+  }
+
+  Widget _buildAddressPanel() => BrowserAddressPanel(
+    shrinkWrap: !_desktop,
+    compact: _desktop,
+    key: _desktop ? _suggestionsKey : const ValueKey('browser-address-panel'),
+    query: _addressEditing ? _addressController.text : '',
+    currentUrl: _currentUrl,
+    currentTitle: _currentTitle,
+    engine: ref.watch(browserSearchEngineProvider),
+    bookmarks: ref.watch(webBookmarkProvider),
+    history: ref.watch(webHistoryProvider),
+    onNavigate: _navigateToUrl,
+    onEdit: _editSuggestion,
+    onEngineChanged: ref.read(browserSearchEngineProvider.notifier).select,
+    onCopyCurrent: _copyUrl,
+    onReturnToPage: _endAddressEditing,
+  );
+
+  void _navigateToUrl(String input) {
+    final target = BrowserNavigationTarget.parse(
+      input,
+      ref.read(browserSearchEngineProvider),
+    );
+    if (target == null) return;
+    _dismissAddressImmediately();
+    if (_finding) _endFind();
+    final url = target.uri.toString();
+    if (_startPage && _session.backedToStart) {
+      final next = BrowserTabSession(url: url)..hasStartEntry = true;
+      _switchingPage = true;
+      _tabs.replaceForwardBranch(_session, next);
+      widget.onSwitch(next, false);
+      return;
+    }
+    if (_currentUrl.isEmpty) _session.hasStartEntry = true;
+    setState(() {
+      _startPage = false;
+      _session.showingStartPage = false;
+      _session.pendingNavigation = url;
+      _currentUrl = url;
+      _currentTitle = '';
+      _loadError = null;
+      _isLoading = true;
+      _stopped = false;
+      _progress = 0;
+      _historyStateSettled = false;
+      _navigationRevision++;
+    });
+    _watchSearch(url);
+    final controller = _controller;
+    if (controller != null) {
+      unawaited(_loadAddress(controller, url, _navigationRevision));
+    }
+  }
+
+  Future<void> _loadAddress(
+    InAppWebViewController controller,
+    String url,
+    int revision,
+  ) async {
+    try {
+      await WebViewCookiePriming.instance.prime(url);
+      if (!mounted ||
+          _closing ||
+          _minimized ||
+          revision != _navigationRevision) {
+        return;
+      }
+      _session.initialLoadRequested = true;
+      _session.pendingNavigation = null;
+      await controller.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+    } catch (error) {
+      if (mounted && revision == _navigationRevision) {
+        _showLoadError(error.toString());
+      }
+    }
+  }
+
+  Future<void> _ensureWebViewReady() async {
+    final ready = await WebViewSettings.ensureWebViewReady();
+    if (!mounted) return;
+    setState(() {
+      _webViewReady = ready;
+      _webViewInitFailed = !ready;
+      if (!ready) _isLoading = false;
+    });
+  }
+
+  void _retryWebViewInit() {
+    setState(() {
+      _webViewInitFailed = false;
+      _isLoading = true;
+    });
+    unawaited(_ensureWebViewReady());
+  }
+
+  void _closeBrowser() {
+    if (_closing) return;
+    _closing = true;
+    _searchTimeout?.cancel();
+    FocusManager.instance.primaryFocus?.unfocus();
+    final route = ModalRoute.of(context);
+    if (route is BrowserPageRoute) route.minimizing = false;
+    Navigator.of(context).pop();
+  }
+
+  void _reloadOrStop({bool forceReload = false}) {
+    final controller = _controller;
+    if (controller == null) return;
+    if (_isLoading && !forceReload) {
+      _stopped = true;
+      _searchTimeout?.cancel();
+      setState(() {
+        _isLoading = false;
+        _suggestAlternative = false;
+      });
+      unawaited(controller.stopLoading());
+    } else {
+      _stopped = false;
+      setState(() {
+        _isLoading = true;
+        _loadError = null;
+        _progress = 0;
+      });
+      _watchSearch(_currentUrl);
+      if (_session.initialLoadRequested) {
+        unawaited(controller.reload());
+      } else {
+        unawaited(_loadAddress(controller, _currentUrl, _navigationRevision));
+      }
+    }
+  }
+
+  void _watchSearch(String url) {
+    _searchTimeout?.cancel();
+    final uri = Uri.tryParse(url);
+    final google =
+        uri != null &&
+        (uri.host == 'google.com' || uri.host.endsWith('.google.com')) &&
+        uri.path == '/search';
+    _googleQuery = google ? uri.queryParameters['q'] : null;
+    _suggestAlternative = false;
+    if (_googleQuery?.isNotEmpty != true) return;
+    _searchTimeout = Timer(const Duration(seconds: 12), () {
+      if (mounted && !_closing && !_minimized && !_stopped && _isLoading) {
+        setState(() => _suggestAlternative = true);
+      }
+    });
+  }
+
+  void _showLoadError(String error) {
+    if (!mounted || _closing || _minimized || _stopped) return;
+    _searchTimeout?.cancel();
+    setState(() {
+      _loadError = error;
+      _isLoading = false;
+      _historyStateSettled = true;
+      _suggestAlternative = _googleQuery?.isNotEmpty == true;
+    });
+  }
+
+  void _searchWithBingOnce() {
+    final query = _googleQuery;
+    if (query == null || query.isEmpty) return;
+    _navigateToUrl(BrowserSearchEngine.bing.search(query).toString());
+  }
+
+  Widget _buildSearchFallback() => Material(
+    key: const ValueKey('browser-slow-search'),
+    color: Theme.of(context).colorScheme.surfaceContainerLow,
+    child: Align(
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: browserAddressMaxWidth),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final message = Text(
+                context.l10n.webview_googleSlow,
+                style: Theme.of(context).textTheme.bodySmall,
+              );
+              final action = TextButton(
+                onPressed: _searchWithBingOnce,
+                child: Text(context.l10n.webview_tryBing),
+              );
+              final dismiss = IconButton(
+                tooltip: context.l10n.common_close,
+                onPressed: () => setState(() => _suggestAlternative = false),
+                icon: const Icon(Symbols.close_rounded, size: 18),
+              );
+              final largeText = MediaQuery.textScalerOf(context).scale(14) > 18;
+              if (constraints.maxWidth < (largeText ? 480 : 340)) {
+                return Column(
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(child: message),
+                        dismiss,
+                      ],
+                    ),
+                    Align(alignment: Alignment.centerRight, child: action),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: message),
+                  action,
+                  dismiss,
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _buildLoadError() {
+    final alternative = _suggestAlternative && _googleQuery?.isNotEmpty == true;
+    final l10n = context.l10n;
+    return ColoredBox(
+      key: const ValueKey('browser-load-error'),
+      color: Theme.of(context).colorScheme.surface,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(28),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Symbols.wifi_off_rounded,
+                  size: 48,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(height: 20),
+                Text(
+                  alternative
+                      ? l10n.webview_searchFailed
+                      : l10n.webview_loadFailed,
+                  style: Theme.of(context).textTheme.titleLarge,
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  alternative ? _googleQuery! : browserDisplayHost(_currentUrl),
+                  style: Theme.of(context).textTheme.bodyMedium,
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  alternative
+                      ? l10n.webview_googleUnavailable
+                      : l10n.webview_checkConnection,
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 24),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: [
+                    if (alternative) ...[
+                      FilledButton.icon(
+                        onPressed: _searchWithBingOnce,
+                        icon: const Icon(Symbols.search_rounded),
+                        label: Text(l10n.webview_tryBing),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _reloadOrStop,
+                        icon: const Icon(Symbols.refresh_rounded),
+                        label: Text(l10n.common_retry),
+                      ),
+                    ] else
+                      FilledButton.icon(
+                        onPressed: _reloadOrStop,
+                        icon: const Icon(Symbols.refresh_rounded),
+                        label: Text(l10n.common_retry),
+                      ),
+                  ],
+                ),
+                TextButton(
+                  onPressed: _beginAddressEditing,
+                  child: Text(context.l10n.webview_editAddress),
+                ),
               ],
+            ),
+          ),
         ),
       ),
     );
   }
 
-  /// 允许 WebView 内部加载的 scheme
+  void _beginFind() {
+    if (_showStart || _switchingPage || _overview) return;
+    if (_currentUrl.isEmpty || _controller == null || _finding) return;
+    if (_addressEditing) _endAddressEditing();
+    setState(() {
+      _finding = true;
+      _matchCount = 0;
+      _matchIndex = 0;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _finding) _findFocus.requestFocus();
+    });
+  }
+
+  void _endFind() {
+    _findDebounce?.cancel();
+    _findFocus.unfocus();
+    _findText.clear();
+    if (mounted) {
+      setState(() {
+        _finding = false;
+        _matchCount = 0;
+      });
+    }
+    unawaited(_findController.clearMatches());
+  }
+
+  void _findChanged(String query) {
+    _findDebounce?.cancel();
+    setState(() {
+      _matchCount = 0;
+      _matchIndex = 0;
+    });
+    _findDebounce = Timer(const Duration(milliseconds: 220), () {
+      if (!mounted || !_finding) return;
+      if (query.isEmpty) {
+        unawaited(_findController.clearMatches());
+      } else {
+        unawaited(_findController.findAll(find: query));
+      }
+    });
+  }
+
+  Widget _buildFindBar() => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerLow,
+    child: Padding(
+      padding: const EdgeInsets.only(left: 16),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              key: const ValueKey('browser-find-input'),
+              controller: _findText,
+              focusNode: _findFocus,
+              decoration: InputDecoration(
+                hintText: context.l10n.webview_findInPage,
+              ).withoutBorder(),
+              onChanged: _findChanged,
+              textInputAction: TextInputAction.search,
+              onSubmitted: (text) {
+                _findDebounce?.cancel();
+                unawaited(_findController.findAll(find: text));
+              },
+            ),
+          ),
+          Text(
+            '${_matchCount == 0 ? 0 : _matchIndex + 1}/$_matchCount',
+            semanticsLabel: context.l10n.webview_findMatches(_matchCount),
+          ),
+          IconButton(
+            tooltip: context.l10n.webview_previousMatch,
+            onPressed: _matchCount == 0
+                ? null
+                : () => _findController.findNext(forward: false),
+            icon: const Icon(Symbols.keyboard_arrow_up_rounded),
+          ),
+          IconButton(
+            tooltip: context.l10n.webview_nextMatch,
+            onPressed: _matchCount == 0
+                ? null
+                : () => _findController.findNext(),
+            icon: const Icon(Symbols.keyboard_arrow_down_rounded),
+          ),
+          IconButton(
+            tooltip: context.l10n.common_close,
+            onPressed: _endFind,
+            icon: const Icon(Symbols.close_rounded),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Future<void> _sharePage() async {
+    if (_currentUrl.isEmpty) return;
+    final box = context.findRenderObject() as RenderBox?;
+    try {
+      await SharePlus.instance.share(
+        ShareParams(
+          text: _currentUrl,
+          title: _currentTitle.isEmpty ? null : _currentTitle,
+          sharePositionOrigin: box == null
+              ? null
+              : box.localToGlobal(Offset.zero) & box.size,
+        ),
+      );
+    } catch (_) {
+      if (mounted) ToastService.showError(context.l10n.webview_shareFailed);
+    }
+  }
+
+  /// 允许 WebView 内部加载的 scheme。
   static const _allowedSchemes = {'http', 'https', 'about', 'data', 'blob'};
 
   /// 拦截 URL 加载：对非 HTTP(S) 的应用链接弹出确认对话框
@@ -447,6 +2998,33 @@ class _WebViewPageState extends ConsumerState<WebViewPage> {
 
   void _handleMenuAction(String action) {
     switch (action) {
+      case 'home':
+        _goHome();
+        break;
+      case 'close_all':
+        _closeAllPages();
+        break;
+      case 'find':
+        _beginFind();
+        break;
+      case 'share':
+        _sharePage();
+        break;
+      case 'bookmarks':
+        _showLibrary(history: false);
+        break;
+      case 'history':
+        _showLibrary(history: true);
+        break;
+      case 'new_tab':
+        _newPage();
+        break;
+      case 'reopen':
+        _reopenTab();
+        break;
+      case 'close_tab':
+        _closePage(_session);
+        break;
       case 'toggle_bookmark':
         _toggleBookmark();
         break;
@@ -457,76 +3035,6 @@ class _WebViewPageState extends ConsumerState<WebViewPage> {
         _openInExternalBrowser();
         break;
     }
-  }
-
-  /// 弹出 URL 输入对话框。
-  ///
-  /// 为避免 BackdropFilter 对实时 WebView 做高斯模糊导致的掉帧，
-  /// 先截图盖在 WebView 之上，让对话框模糊的是静态图像。
-  /// 截图覆盖后 WebView 也不再持有 InputConnection，键盘可立即弹出。
-  Future<void> _showUrlInput() async {
-    final snapshot = await _controller?.takeScreenshot();
-    if (!mounted) return;
-    if (snapshot != null) {
-      setState(() => _webViewSnapshot = snapshot);
-    }
-
-    final textController = TextEditingController(text: _currentUrl);
-    final focusNode = FocusNode();
-    try {
-      await showAppDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(S.current.webview_inputUrl),
-          content: TextField(
-            controller: textController,
-            focusNode: focusNode,
-            autofocus: true,
-            keyboardType: TextInputType.url,
-            decoration: InputDecoration(
-              hintText: 'https://',
-              suffixIcon: IconButton(
-                icon: const Icon(Symbols.clear_rounded, size: 18),
-                onPressed: () => textController.clear(),
-              ),
-            ),
-            onSubmitted: (value) {
-              Navigator.pop(ctx);
-              _navigateToUrl(value);
-            },
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(S.current.common_cancel),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _navigateToUrl(textController.text);
-              },
-              child: Text(S.current.webview_go),
-            ),
-          ],
-        ),
-      );
-    } finally {
-      focusNode.dispose();
-      textController.dispose();
-      if (mounted && _webViewSnapshot != null) {
-        setState(() => _webViewSnapshot = null);
-      }
-    }
-  }
-
-  void _navigateToUrl(String input) {
-    var url = input.trim();
-    if (url.isEmpty) return;
-    // 自动补全 scheme
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      url = 'https://$url';
-    }
-    _controller?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
   }
 
   void _toggleBookmark() {
@@ -541,18 +3049,42 @@ class _WebViewPageState extends ConsumerState<WebViewPage> {
     );
   }
 
-  Future<void> _handleBackNavigation() async {
+  Future<void> _handleBackNavigation({bool leaveAtRoot = true}) async {
+    if (!mounted || _closing || _switchingPage) return;
+    if (_tabGesture) {
+      await _settleTabDrag(commit: false);
+      return;
+    }
+    if (_overview) {
+      _dismissOverview();
+      return;
+    }
+    if (_addressEditing || _searchPulling) {
+      _backFromAddressEditing();
+      return;
+    }
+    if (_startPage && _currentUrl.isNotEmpty) {
+      if (_session.backedToStart) {
+        if (leaveAtRoot) _closeBrowser();
+      } else {
+        _returnFromStart();
+      }
+      return;
+    }
     final controller = _controller;
-    if (controller == null) {
-      if (mounted) Navigator.of(context).pop();
-      return;
-    }
-    final canGoBack = await controller.canGoBack();
+    final canGoBack = await controller?.canGoBack() ?? false;
+    if (!mounted || _closing || _switchingPage) return;
     if (canGoBack) {
-      await controller.goBack();
+      await controller!.goBack();
       return;
     }
-    if (mounted) Navigator.of(context).pop();
+    if (_session.hasStartEntry) {
+      setState(() => _startPage = true);
+      _session.showingStartPage = true;
+      _session.backedToStart = true;
+      return;
+    }
+    if (leaveAtRoot && mounted) Navigator.of(context).pop();
   }
 
   Future<void> _copyUrl() async {

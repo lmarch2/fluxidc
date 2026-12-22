@@ -1,8 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import '../adapters/adapter_log_metadata.dart';
+import '../adapters/webview_http_adapter.dart';
+import '../cookie/app_cookie_manager.dart';
+import '../webview/webview_adapter_settings_service.dart';
+import '../core/net_core_transport_error.dart';
 import '../flux_request_spec.dart';
 import 'recovery_policy.dart';
 
@@ -69,10 +75,7 @@ class RecoveryCoordinator extends Interceptor {
       return;
     }
 
-    final outcome = AttemptOutcome.success(
-      response: response,
-      attemptIndex: 0,
-    );
+    final outcome = AttemptOutcome.success(response: response, attemptIndex: 0);
     if (_firstMatch(outcome) == null) {
       handler.next(response);
       return;
@@ -124,14 +127,29 @@ class RecoveryCoordinator extends Interceptor {
   ///
   /// 全项目唯一的重放点。返回最终结果(成功响应或最后一次失败)。
   Future<AttemptOutcome> _runLoop(AttemptOutcome initial) async {
+    try {
+      return await _runActiveLoop(initial);
+    } on DioException catch (error) {
+      return AttemptOutcome.failure(
+        error: error,
+        attemptIndex: initial.attemptIndex,
+      );
+    }
+  }
+
+  Future<AttemptOutcome> _runActiveLoop(AttemptOutcome initial) async {
     var outcome = initial;
     final budget = _budgetFactory();
+    final options =
+        initial.error?.requestOptions ?? initial.response!.requestOptions;
 
     while (true) {
+      _checkCancelled(options);
       final policy = _firstMatch(outcome);
       if (policy == null) return outcome;
 
-      final decision = await policy.decide(outcome);
+      final decision = await _withCancellation(policy.decide(outcome), options);
+      _checkCancelled(options);
       final uri = _uriOf(outcome);
 
       switch (decision) {
@@ -154,7 +172,8 @@ class RecoveryCoordinator extends Interceptor {
           }
 
           if (decision is RecoveryRecoverThenRetry) {
-            final ok = await decision.action.run();
+            // 取消本调用的等待，不取消其他调用正在共享的恢复动作。
+            final ok = await _withCancellation(decision.action.run(), options);
             if (!ok) {
               debugPrint(
                 '[Recovery] 恢复动作失败 action=${decision.action.name} '
@@ -170,8 +189,16 @@ class RecoveryCoordinator extends Interceptor {
             _ => Duration.zero,
           };
           if (delay > Duration.zero) {
-            await Future<void>.delayed(delay);
+            final ready = Completer<void>();
+            final timer = Timer(delay, ready.complete);
+            try {
+              await _withCancellation(ready.future, options);
+            } finally {
+              timer.cancel();
+            }
           }
+
+          _checkCancelled(options);
 
           debugPrint(
             '[Recovery] 重放 policy=${policy.name} '
@@ -181,6 +208,20 @@ class RecoveryCoordinator extends Interceptor {
           if (outcome.isSuccess) return outcome;
       }
     }
+  }
+
+  static Future<T> _withCancellation<T>(
+    Future<T> work,
+    RequestOptions options,
+  ) {
+    final token = options.cancelToken;
+    if (token == null) return work;
+    return Future.any([work, token.whenCancel.then<T>((error) => throw error)]);
+  }
+
+  static void _checkCancelled(RequestOptions options) {
+    final error = options.cancelToken?.cancelError;
+    if (error != null) throw error;
   }
 
   static Uri _uriOf(AttemptOutcome outcome) =>
@@ -200,7 +241,12 @@ class RecoveryCoordinator extends Interceptor {
   ) async {
     final previousOptions =
         previous.error?.requestOptions ?? previous.response!.requestOptions;
-    final options = _nextAttempt(previousOptions);
+    final recoveryHint = _connectionRecoveryHint(previous);
+    final options = _nextAttempt(
+      previousOptions,
+      preferFreshConnection: recoveryHint.preferFreshConnection,
+      avoidConnectionId: recoveryHint.avoidConnectionId,
+    );
     try {
       final response = await dio.fetch<dynamic>(options);
       return AttemptOutcome.success(
@@ -212,14 +258,74 @@ class RecoveryCoordinator extends Interceptor {
     }
   }
 
+  /// 根据上一轮失败类型决定下一次重放的连接策略：
+  /// - 单条 HTTP/2 流被重置且核心判定连接仍健康（如 `RST_STREAM(CANCEL)`）：继续复用当前连接，不触发整条连接替换；
+  /// - 带具体 `connectionId` 的超时/连接故障：只避开该失败连接，若其他请求已换好新连接则直接复用；
+  /// - 缺少 `connectionId` 的超时/连接故障：回退到强制建新连接。
+  static ({bool preferFreshConnection, int? avoidConnectionId})
+  _connectionRecoveryHint(AttemptOutcome previous) {
+    final err = previous.error;
+    if (err == null) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final transport = err.error is NetCoreTransportError
+        ? err.error! as NetCoreTransportError
+        : null;
+    if (transport?.isHealthyStreamOnlyReset == true) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final isTransportFailure = switch (err.type) {
+      DioExceptionType.receiveTimeout ||
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.connectionError => true,
+      DioExceptionType.unknown => err.error is SocketException,
+      _ => false,
+    };
+    if (!isTransportFailure) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final connectionId =
+        transport?.connectionId ?? err.requestOptions.spec.attemptConnectionId;
+    if (connectionId != null && connectionId > 0) {
+      return (preferFreshConnection: false, avoidConnectionId: connectionId);
+    }
+    return (preferFreshConnection: true, avoidConnectionId: null);
+  }
+
   /// 为下一次尝试重建请求选项。
   ///
   /// 关键点:清掉残留的 Cookie 头。重放走 dio.fetch 会重跑 AppCookieManager,
   /// 但若旧头还在,某些路径下会继续发送过期值(自愈/CF 重放都曾各自处理
   /// 这件事,现在只此一处)。
-  RequestOptions _nextAttempt(RequestOptions previous) {
+  RequestOptions _nextAttempt(
+    RequestOptions previous, {
+    required bool preferFreshConnection,
+    int? avoidConnectionId,
+  }) {
+    // 注意保留 authBackSyncPendingExtraKey：只要同一次逻辑请求在任一跳已向
+    // WebView 派发登录态首页（浏览器可能已轮换 _t），后续重放失败或超时仍不得
+    // 回退原生栈携带 Jar 旧凭据降级为匿名页。
     final extra = Map<String, dynamic>.from(previous.extra)
-      ..[_managedKey] = true;
+      ..[_managedKey] = true
+      ..remove(FluxRequestKeys.attemptConnectionId)
+      ..remove(networkAdapterLogExtraKey)
+      ..remove(WebViewHttpAdapter.decodedPreloadedExtraKey)
+      ..remove(
+        WebViewAdapterSettingsService.bindSessionFallbackOnDispatchExtraKey,
+      )
+      ..remove(WebViewAdapterSettingsService.sessionFallbackGenerationExtraKey);
+    AppCookieManager.clearWebViewAdapterMark(extra);
+    if (preferFreshConnection) {
+      extra[FluxRequestKeys.preferFreshConnection] = true;
+    } else {
+      extra.remove(FluxRequestKeys.preferFreshConnection);
+    }
+    if (avoidConnectionId != null) {
+      extra[FluxRequestKeys.avoidConnectionId] = avoidConnectionId;
+    } else {
+      extra.remove(FluxRequestKeys.avoidConnectionId);
+    }
     final headers = Map<String, dynamic>.from(previous.headers)
       ..remove('cookie')
       ..remove('Cookie');

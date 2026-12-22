@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart' show InteractionPageRoute, UiShapesContext;
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:dio/dio.dart';
@@ -20,6 +21,7 @@ class ErrorView extends StatelessWidget {
     required this.error,
     this.stackTrace,
     this.onRetry,
+    this.onManualCfVerify,
     this.icon,
     this.iconSize = 48,
     this.title,
@@ -35,6 +37,9 @@ class ErrorView extends StatelessWidget {
 
   /// 重试回调
   final VoidCallback? onRetry;
+
+  /// 宿主可在自己的界面承接用户发起的验证和后续重试。
+  final VoidCallback? onManualCfVerify;
 
   /// 自定义图标
   final IconData? icon;
@@ -111,7 +116,7 @@ class ErrorView extends StatelessWidget {
       widgets.add(
         _PrimaryButton(
           label: context.l10n.cf_manualVerifyAction,
-          onPressed: () => _runManualCfVerify(context),
+          onPressed: onManualCfVerify ?? () => _runManualCfVerify(context),
         ),
       );
     } else if (onRetry != null) {
@@ -171,20 +176,26 @@ class ErrorView extends StatelessWidget {
   }
 
   Future<void> _runManualCfVerify(BuildContext context) async {
-    final result = await CfChallengeService().showManualVerifyNow(
-      context,
-      true,
+    final service = CfChallengeService();
+    final result = await service.verifyPage(
+      context: context,
+      userInitiated: true,
     );
     if (!context.mounted) return;
 
-    if (result == true) {
-      ToastService.showSuccess(S.current.cfVerify_success);
-      onRetry?.call();
+    if (result != null && result.reachedOrigin) {
+      if (result.challengeObserved) {
+        ToastService.showSuccess(S.current.cfVerify_success);
+      } else {
+        ToastService.showInfo(S.current.cf_noChallengeTitle);
+      }
+      await service.waitForCompletionCookieSync();
+      if (context.mounted) onRetry?.call();
       return;
     }
 
-    if (result == false) {
-      ToastService.showError(S.current.cf_verifyIncomplete);
+    if (result != null) {
+      ToastService.showError(result.label(context.l10n));
       return;
     }
 
@@ -192,9 +203,8 @@ class ErrorView extends StatelessWidget {
   }
 
   void _openNetworkSettings(BuildContext context) {
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute(builder: (_) => const NetworkSettingsPage()));
+    Navigator.of(context)
+        .push(InteractionPageRoute(builder: (_) => const NetworkSettingsPage()));
   }
 
   void _showErrorDetails(BuildContext context) {
@@ -344,11 +354,13 @@ class InlineErrorView extends StatelessWidget {
 
     return Container(
       padding: padding,
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: isDark
             ? theme.colorScheme.error.withValues(alpha: 0.08)
             : theme.colorScheme.errorContainer.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(12),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(12),
+        ),
       ),
       child: Row(
         children: [
@@ -417,9 +429,11 @@ class _ErrorIconBadge extends StatelessWidget {
     return Container(
       width: 72,
       height: 72,
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: bgColor,
-        borderRadius: BorderRadius.circular(22),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(22),
+        ),
       ),
       child: Icon(icon, size: 36, color: fgColor),
     );
@@ -442,7 +456,9 @@ class _PrimaryButton extends StatelessWidget {
       child: FilledButton(
         onPressed: onPressed,
         style: FilledButton.styleFrom(
-          shape: const StadiumBorder(),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.all(context.shapes.radius(9999)),
+          ),
           padding: const EdgeInsets.symmetric(horizontal: 36),
           textStyle: theme.textTheme.bodyLarge?.copyWith(
             fontWeight: FontWeight.w600,
@@ -475,7 +491,9 @@ class _HelperAction extends StatelessWidget {
     final color = theme.colorScheme.onSurfaceVariant;
     return InkWell(
       onTap: onPressed,
-      borderRadius: BorderRadius.circular(12),
+      customBorder: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(12),
+      ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         child: Column(

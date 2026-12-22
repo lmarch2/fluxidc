@@ -31,8 +31,13 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.8'
+          flutter-version: '3.50.2'
           cache: true
+
+      - name: Install Flutter dependencies
+        run: |
+          dart tool/package_patch.dart
+          flutter pub get
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -42,7 +47,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core/doh_proxy
+          workspaces: core
           key: ios-release
 
       - name: Configure Git for CocoaPods
@@ -51,16 +56,17 @@ jobs:
       - name: Build unsigned IPA
         id: package
         run: |
-          dart tool/flutterw.dart build ios --release --no-codesign
+          version="$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)"
+          build_number="$(sed -n 's/^version: [^+]*+\(.*\)/\1/p' pubspec.yaml)"
+          dart tool/flutterw.dart build ios --release --no-codesign \
+            --build-name="${version}" --dart-define="FLUXDO_RELEASE_VERSION=${version}"
           app_path="build/ios/iphoneos/Runner.app"
           test -f "${app_path}/Runner"
           test ! -d "${app_path}/_CodeSignature"
           test ! -f "${app_path}/embedded.mobileprovision"
           file "${app_path}/Runner" | grep -q "arm64"
-          nm -gU "${app_path}/Runner" | grep "_doh_proxy_start_with_config_json"
+          nm -gU "${app_path}/Runner" | grep "_fluxdo_net_request_start"
 
-          version="$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)"
-          build_number="$(sed -n 's/^version: [^+]*+\(.*\)/\1/p' pubspec.yaml)"
           plist="${app_path}/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${plist}")" = "com.fdcflare.client"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "${plist}")" = "FluxIDC"

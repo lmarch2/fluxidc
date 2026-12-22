@@ -1,6 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../models/draft.dart';
 import '../navigation/nav_action_bus.dart';
 import '../providers/discourse_providers.dart';
@@ -16,15 +18,46 @@ import '../widgets/common/relative_time_text.dart';
 import '../l10n/s.dart';
 import '../utils/dialog_utils.dart';
 import '../services/drafts_signal.dart';
+import '../services/local_draft_store.dart';
+import '../services/connectivity_service.dart';
+import '../providers/connectivity_provider.dart';
+import '../providers/draft_store_provider.dart';
 import '../providers/selected_topic_provider.dart';
 import 'create_topic_page.dart';
 import 'topic_detail_page/topic_detail_page.dart';
+import '../theme/app_colors.dart';
+import '../widgets/common/emoji_text.dart';
 
 /// 草稿列表 Provider
 final draftsProvider = FutureProvider.autoDispose<List<Draft>>((ref) async {
   final service = ref.watch(discourseServiceProvider);
-  final response = await service.getDrafts();
-  return response.drafts;
+  final store = ref.watch(localDraftStoreProvider);
+  final online =
+      ref.watch(isConnectedProvider).value ?? ConnectivityService().isConnected;
+  var local = <String, LocalDraftEntry>{};
+  String? account;
+  try {
+    account = await service.getUsername();
+    if (account != null) local = await store.list(account);
+  } catch (e) {
+    debugPrint('[DraftsPage] local drafts unavailable: $e');
+  }
+  if (!online) return mergeLocalDrafts([], local, serverAvailable: false);
+  try {
+    final response = await service.getDrafts();
+    if (account != null) {
+      try {
+        await store.cacheRemoteDrafts(account, response.drafts);
+        local = await store.list(account);
+      } catch (e) {
+        debugPrint('[DraftsPage] caching server drafts failed: $e');
+      }
+    }
+    return mergeLocalDrafts(response.drafts, local, serverAvailable: true);
+  } catch (_) {
+    if (local.isEmpty) rethrow;
+    return mergeLocalDrafts([], local, serverAvailable: false);
+  }
 });
 
 /// 草稿页:邮件式独立双栏。
@@ -101,7 +134,8 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
     final progress = raw < 0 ? 0.0 : raw;
     final current = ref.read(navScrollProgressProvider(NavEntryIds.drafts));
     final atZero = progress == 0 && current != 0;
-    final crossed = (progress >= navScrollIconThreshold) !=
+    final crossed =
+        (progress >= navScrollIconThreshold) !=
         (current >= navScrollIconThreshold);
     if (!atZero && !crossed && (progress - current).abs() < 4.0) return;
     ref.read(navScrollProgressProvider(NavEntryIds.drafts).notifier).state =
@@ -160,15 +194,15 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const Icon(
+                    Icon(
                       Symbols.drafts_rounded,
                       size: 64,
-                      color: Colors.grey,
+                      color: context.appColors.grey,
                     ),
                     const SizedBox(height: 16),
                     Text(
                       context.l10n.drafts_empty,
-                      style: const TextStyle(color: Colors.grey),
+                      style: TextStyle(color: context.appColors.grey),
                     ),
                   ],
                 ),
@@ -222,11 +256,12 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
     final draftKey = draft.draftKey;
 
     if (draft.isNewTopicDraft) {
-      // 新话题草稿：进入创建话题页面
+      // 新话题草稿：直接带入草稿内容首帧恢复，不再重复弹恢复提示
       await Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (_) => CreateTopicPage(draftKey: draft.draftKey),
+        InteractionPageRoute(
+          builder: (_) =>
+              CreateTopicPage(draftKey: draft.draftKey, initialDraft: draft),
         ),
       );
     } else if (Draft.isNewPrivateMessageKey(draftKey)) {
@@ -265,7 +300,9 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
       // 宽屏:右栏打开话题+自动弹草稿回复框,列表留在左边接着处理下一条
       if (_canShowBothPanes) {
         setState(() => _selectedDraftKey = draftKey);
-        ref.read(selectedDraftPaneProvider.notifier).select(
+        ref
+            .read(selectedDraftPaneProvider.notifier)
+            .select(
               topicId: topicId,
               scrollToPostNumber: replyToPostNumber,
               autoOpenReply: true,
@@ -276,7 +313,7 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
       // 窄屏:全屏打开,回来再刷新
       await Navigator.push(
         context,
-        MaterialPageRoute(
+        InteractionPageRoute(
           builder: (_) => TopicDetailPage(
             topicId: topicId!,
             scrollToPostNumber: replyToPostNumber,
@@ -323,6 +360,13 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
                             draft.draftKey,
                             sequence: draft.sequence,
                           );
+                          final account = await DiscourseService()
+                              .getUsername();
+                          if (account != null) {
+                            await ref
+                                .read(localDraftStoreProvider)
+                                .delete(account, draft.draftKey);
+                          }
                           if (dialogContext.mounted) {
                             Navigator.pop(dialogContext, true);
                           }
@@ -422,9 +466,11 @@ class _DraftCard extends StatelessWidget {
                       horizontal: 8,
                       vertical: 4,
                     ),
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: theme.colorScheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(6),
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: context.shapes.borderRadius(6),
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -470,7 +516,7 @@ class _DraftCard extends StatelessWidget {
               const SizedBox(height: 12),
 
               // 标题
-              Text(
+              EmojiText(
                 title,
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w500,

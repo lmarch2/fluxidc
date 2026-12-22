@@ -1,9 +1,12 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxdo_render/editor.dart' show FluxdoEditor;
 
 import '../models/shortcut_binding.dart';
+import '../services/navigation/browser_dock_observer.dart';
+import '../navigation/nav_action_bus.dart';
 import '../pages/create_topic_page.dart';
 import '../pages/search_page.dart';
 import '../providers/topic_list/tab_state_provider.dart';
@@ -16,6 +19,27 @@ import 'notification/notification_quick_panel.dart';
 import 'shortcut_help_overlay.dart';
 
 enum _ShortcutSurfaceDispatch { pass, handled, blocked }
+
+/// 局部 Escape 消费守卫：包裹拥有独立 Esc 关闭语义的子树（如编辑器的补全浮层、
+/// 链接工具条、对象选中态、代码块/表格编辑态）。
+///
+/// 桌面端 [KeyboardShortcutHandler] 挂在 `HardwareKeyboard` 级别，触发早于
+/// `Focus.onKeyEvent`。当当前焦点位于本守卫子树内且 [canHandle] 返回 true 时，
+/// 全局快捷键放行本次 `Escape`，交由焦点管线内到外单次消费，避免一次 Esc 直接
+/// 关掉整个页面或触发双重消费。
+class LocalEscapeGuard extends StatelessWidget {
+  const LocalEscapeGuard({
+    super.key,
+    required this.canHandle,
+    required this.child,
+  });
+
+  final bool Function() canHandle;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => child;
+}
 
 /// 全局键盘快捷键处理器
 ///
@@ -56,6 +80,8 @@ class _KeyboardShortcutHandlerState
 
   bool _handleKeyEvent(KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    // 浏览器自行处理窗口命令，如 Esc 取消地址编辑；网页输入也不能触发论坛快捷键。
+    if (_currentTopRoute()?.settings.name == browserPageRouteName) return false;
 
     final focusInTextInput = _isFocusInTextInput();
     final bindings = ref.read(shortcutProvider);
@@ -81,6 +107,15 @@ class _KeyboardShortcutHandlerState
       // J/K 等导航动作仍照常吃 repeat。
       if (event is KeyRepeatEvent && _isCloseSurfaceAction(binding.action)) {
         return true;
+      }
+
+      // 当前焦点子树内存在活跃的局部 Esc 消费者（补全浮层/链接浮条/对象选中/
+      // 代码块或表格编辑态）：放行给焦点管线单次消费，绝不抢先关整页。
+      if (event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape &&
+          binding.action == ShortcutAction.closeOverlay &&
+          _hasLocalEscapeGuardAtFocus()) {
+        return false;
       }
 
       final surfaceDispatch = _handleSurfaceBeforeDispatch(binding.action);
@@ -289,7 +324,7 @@ class _KeyboardShortcutHandlerState
       case ShortcutAction.openSearch:
         return _pushOrRevealRoute(
           context: navContext,
-          route: MaterialPageRoute(
+          route: InteractionPageRoute(
             settings: const RouteSettings(name: 'search'),
             builder: (_) => const SearchPage(),
           ),
@@ -304,7 +339,7 @@ class _KeyboardShortcutHandlerState
       case ShortcutAction.openSettings:
         return _pushOrRevealRoute(
           context: navContext,
-          route: MaterialPageRoute(
+          route: InteractionPageRoute(
             settings: const RouteSettings(name: 'settings'),
             builder: (_) => const SettingsPage(),
           ),
@@ -347,15 +382,15 @@ class _KeyboardShortcutHandlerState
         }
         return true;
       case ShortcutAction.switchToTopics:
-        ref.read(switchTabProvider.notifier).state = 0;
+        ref.requestNavDestination(NavEntryIds.home);
         return true;
       case ShortcutAction.switchToProfile:
-        ref.read(switchTabProvider.notifier).state = 1;
+        ref.requestNavDestination(NavEntryIds.profile);
         return true;
       case ShortcutAction.createTopic:
         return _pushOrRevealRoute(
           context: navContext,
-          route: MaterialPageRoute(
+          route: InteractionPageRoute(
             builder: (_) => CreateTopicPage(
               initialCategoryId: ref.read(currentTabCategoryIdProvider),
             ),
@@ -459,6 +494,23 @@ class _KeyboardShortcutHandlerState
       return true;
     });
     return composing;
+  }
+
+  /// 当前焦点祖先链是否存在活跃的 [LocalEscapeGuard]。
+  bool _hasLocalEscapeGuardAtFocus() {
+    final focus = FocusManager.instance.primaryFocus;
+    final context = focus?.context;
+    if (context == null) return false;
+    var handled = false;
+    (context as Element).visitAncestorElements((ancestor) {
+      final w = ancestor.widget;
+      if (w is LocalEscapeGuard && w.canHandle()) {
+        handled = true;
+        return false;
+      }
+      return true;
+    });
+    return handled;
   }
 
   bool _isFocusInTextInput() {

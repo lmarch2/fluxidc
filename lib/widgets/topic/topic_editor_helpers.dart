@@ -1,4 +1,7 @@
-import 'package:flutter/material.dart';
+import 'dart:math' as math;
+
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:pangutext/pangutext.dart';
@@ -8,10 +11,13 @@ import '../../services/discourse_cache_manager.dart';
 import '../../utils/dialog_utils.dart';
 import '../../utils/font_awesome_helper.dart';
 import '../../utils/url_helper.dart';
+import '../../utils/platform_utils.dart';
 import '../common/category_selection_sheet.dart';
 import '../common/tag_selection_sheet.dart';
 import '../common/topic_badges.dart';
+import '../markdown_editor/composer_page_chrome.dart';
 import '../../../../../l10n/s.dart';
+import '../../utils/color_utils.dart';
 
 /// 话题编辑器辅助函数和 Widgets
 /// 用于 CreateTopicPage 和 EditTopicPage 的公共逻辑
@@ -63,9 +69,8 @@ class SmartListHandler {
     final prevLine = currentText.substring(prevLineStart, selection.start - 1);
 
     // 检测无序列表
-    final unorderedMatch = RegExp(
-      r'^(\s*)([-*+])\s+(.*)$',
-    ).firstMatch(prevLine);
+    final unorderedMatch = RegExp(r'^(\s*)([-*+])\s+(.*)$')
+        .firstMatch(prevLine);
     if (unorderedMatch != null) {
       final indent = unorderedMatch.group(1)!;
       final marker = unorderedMatch.group(2)!;
@@ -234,15 +239,6 @@ class PanguSpacingHandler {
 // UI 辅助函数
 // ============================================================================
 
-/// 解析十六进制颜色
-Color parseHexColor(String hex) {
-  hex = hex.replaceAll('#', '');
-  if (hex.length == 6) {
-    return Color(int.parse('0xFF$hex'));
-  }
-  return Colors.grey;
-}
-
 /// 构建颜色点
 Widget buildColorDot(Color color, {double size = 8}) {
   return Container(
@@ -293,10 +289,14 @@ class CategoryTrigger extends StatelessWidget {
     if (category == null) {
       return Material(
         color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(8),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(8),
+        ),
         child: InkWell(
           onTap: () => _showPicker(context),
-          borderRadius: BorderRadius.circular(8),
+          customBorder: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(8),
+          ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(
@@ -334,21 +334,27 @@ class CategoryTrigger extends StatelessWidget {
       );
     }
 
-    final color = parseHexColor(category!.color);
+    final color = ColorUtils.category(category!.color, theme);
     FaIconData? faIcon = FontAwesomeHelper.getIcon(category!.icon);
     String? logoUrl = category!.uploadedLogo;
 
     return Material(
       color: color.withValues(alpha: 0.1),
-      borderRadius: BorderRadius.circular(8),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(8),
+      ),
       child: InkWell(
         onTap: () => _showPicker(context),
-        borderRadius: BorderRadius.circular(8),
+        customBorder: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(8),
+        ),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: color.withValues(alpha: 0.3), width: 1),
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(8),
+              side: BorderSide(color: color.withValues(alpha: 0.3), width: 1),
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -471,13 +477,15 @@ class TagsArea extends StatelessWidget {
         ...selectedTags.map(
           (tag) => Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
+            decoration: ShapeDecoration(
               color: theme.colorScheme.surfaceContainerHighest.withValues(
                 alpha: 0.3,
               ),
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(
-                color: theme.colorScheme.outline.withValues(alpha: 0.1),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(6),
+                side: BorderSide(
+                  color: theme.colorScheme.outline.withValues(alpha: 0.1),
+                ),
               ),
             ),
             child: Row(
@@ -516,20 +524,24 @@ class TagsArea extends StatelessWidget {
           color: Colors.transparent,
           child: InkWell(
             onTap: () => _showPicker(context, availableTags),
-            borderRadius: BorderRadius.circular(6),
+            customBorder: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(6),
+            ),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                border: Border.all(
-                  color: isSatisfied
-                      ? theme.colorScheme.outline.withValues(alpha: 0.2)
-                      : theme.colorScheme.error.withValues(alpha: 0.5),
-                  style: BorderStyle.solid,
-                ),
+              decoration: ShapeDecoration(
                 color: isSatisfied
                     ? null
                     : theme.colorScheme.errorContainer.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(6),
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(6),
+                  side: BorderSide(
+                    color: isSatisfied
+                        ? theme.colorScheme.outline.withValues(alpha: 0.2)
+                        : theme.colorScheme.error.withValues(alpha: 0.5),
+                    style: BorderStyle.solid,
+                  ),
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -615,6 +627,12 @@ class ComposerMetaBar extends StatelessWidget {
   final bool postVotingLocked;
   final ValueChanged<bool>? onPostVotingChanged;
 
+  /// 放在编辑页透明顶栏里（仅桌面端）：各选择器合成一块与顶栏一致的
+  /// 实色胶囊，内容滚到顶栏下面时随顶栏一起浮起
+  final bool floating;
+
+  static const double _floatingHeight = 36;
+
   const ComposerMetaBar({
     super.key,
     required this.category,
@@ -629,6 +647,7 @@ class ComposerMetaBar extends StatelessWidget {
     this.postVotingEnabled = false,
     this.postVotingLocked = false,
     this.onPostVotingChanged,
+    this.floating = false,
   });
 
   Future<void> _pickCategory(BuildContext context) async {
@@ -637,31 +656,30 @@ class ComposerMetaBar extends StatelessWidget {
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => CategorySelectionSheet(
+      builder: (_) => CategorySelectionSheet(
         categories: categories,
         selectedCategory: category,
       ),
     );
-    if (result != null) onCategorySelected(result);
+    if (context.mounted && result != null) onCategorySelected(result);
   }
 
   Future<void> _pickTags(BuildContext context) async {
-    final minTags = category?.minimumRequiredTags ?? 0;
     final result = await showAppBottomSheet<List<String>>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => TagSelectionSheet(
+      builder: (_) => TagSelectionSheet(
         categoryId: category?.id,
         availableTags: filterAvailableTagsForCategory(category, allTags),
         selectedTags: selectedTags,
         maxTags: 5,
-        minTags: minTags,
+        minTags: category?.minimumRequiredTags ?? 0,
         filterForInput: true,
       ),
     );
-    if (result != null) onTagsChanged(result);
+    if (context.mounted && result != null) onTagsChanged(result);
   }
 
   Widget _pill(
@@ -669,24 +687,115 @@ class ComposerMetaBar extends StatelessWidget {
     required List<Widget> children,
     required VoidCallback onTap,
     Color? borderColor,
+    String? tooltip,
+    Key? key,
   }) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          height: 28,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color:
-                  borderColor ??
-                  theme.colorScheme.outlineVariant.withValues(alpha: 0.8),
+    final desktop = PlatformUtils.isDesktop;
+    if (desktop && floating) {
+      // 顶栏里的分类 / 标签共用一块胶囊（见 build），这里只是其中一段；
+      // 状态（未选分类、标签不足）由文字与图标颜色表达，不再单独描边
+      final segment = InkWell(
+        key: key,
+        onTap: enabled ? onTap : null,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: _floatingHeight),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(mainAxisSize: MainAxisSize.min, children: children),
+          ),
+        ),
+      );
+      return tooltip == null
+          ? segment
+          : Tooltip(message: tooltip, child: segment);
+    }
+    if (!desktop) {
+      final pillRadius = (theme.extension<UiShapes>() ?? UiShapes.standard)
+          .borderRadius(11);
+      final pill = GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? onTap : null,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Material(
+              color: theme.colorScheme.surfaceContainerHighest.withValues(
+                alpha: .46,
+              ),
+              clipBehavior: Clip.antiAlias,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: pillRadius,
+                side: borderColor == null
+                    ? BorderSide.none
+                    : BorderSide(color: borderColor, width: .8),
+              ),
+              child: InkWell(
+                onTap: enabled ? onTap : null,
+                customBorder: RoundedSuperellipseBorder(
+                  borderRadius: pillRadius,
+                ),
+                child: SizedBox(
+                  height: 30,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: children,
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
-          child: Row(mainAxisSize: MainAxisSize.min, children: children),
+        ),
+      );
+      if (tooltip == null) return pill;
+      return Tooltip(
+        message: tooltip,
+        excludeFromSemantics: true,
+        child: Semantics(
+          button: true,
+          enabled: enabled,
+          label: tooltip,
+          onTap: enabled ? onTap : null,
+          child: ExcludeSemantics(child: pill),
+        ),
+      );
+    }
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: desktop ? 4 : 0),
+      child: Material(
+        color: desktop
+            ? theme.colorScheme.surfaceContainerHighest.withValues(alpha: .22)
+            : Colors.transparent,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: (theme.extension<UiShapes>() ?? UiShapes.standard)
+              .borderRadius(desktop ? 8 : 10),
+          side: desktop
+              ? BorderSide(
+                  width: .6,
+                  color:
+                      borderColor ??
+                      theme.colorScheme.outlineVariant.withValues(alpha: .55),
+                )
+              : BorderSide.none,
+        ),
+        child: InkWell(
+          onTap: onTap,
+          customBorder: RoundedSuperellipseBorder(
+            borderRadius: (theme.extension<UiShapes>() ?? UiShapes.standard)
+                .borderRadius(desktop ? 8 : 10),
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: desktop ? 36 : 48),
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: desktop ? 10 : 4),
+              child: Row(mainAxisSize: MainAxisSize.min, children: children),
+            ),
+          ),
         ),
       ),
     );
@@ -697,6 +806,8 @@ class ComposerMetaBar extends StatelessWidget {
       // 未选:primary 引导色
       return _pill(
         theme,
+        key: const ValueKey('composer-category-chip'),
+        tooltip: S.current.topic_selectCategory,
         onTap: () => _pickCategory(context),
         borderColor: theme.colorScheme.primary.withValues(alpha: 0.5),
         children: [
@@ -706,7 +817,7 @@ class ComposerMetaBar extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelMedium?.copyWith(
-                color: theme.colorScheme.primary,
+                color: context.emphasis.accent,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -714,14 +825,16 @@ class ComposerMetaBar extends StatelessWidget {
           Icon(
             Symbols.arrow_drop_down_rounded,
             size: 16,
-            color: theme.colorScheme.primary,
+            color: context.emphasis.accent,
           ),
         ],
       );
     }
-    final color = parseHexColor(category!.color);
+    final color = ColorUtils.category(category!.color, theme);
     return _pill(
       theme,
+      key: const ValueKey('composer-category-chip'),
+      tooltip: category!.name,
       onTap: () => _pickCategory(context),
       children: [
         buildColorDot(color, size: 7),
@@ -732,8 +845,8 @@ class ComposerMetaBar extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelMedium?.copyWith(
-              color: theme.colorScheme.onSurface,
-              fontWeight: FontWeight.w600,
+              color: theme.colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w500,
             ),
           ),
         ),
@@ -747,7 +860,12 @@ class ComposerMetaBar extends StatelessWidget {
     );
   }
 
-  Widget _tagsPill(BuildContext context, ThemeData theme) {
+  Widget _tagsPill(
+    BuildContext context,
+    ThemeData theme, {
+    bool compact = false,
+  }) {
+    final desktop = PlatformUtils.isDesktop;
     final minTags = category?.minimumRequiredTags ?? 0;
     // 分类要求标签组且一个没选 → 不满足(与 TagsArea 同判据)
     final groupsSatisfied =
@@ -756,32 +874,48 @@ class ComposerMetaBar extends StatelessWidget {
             selectedTags.isEmpty);
     final satisfied = selectedTags.length >= minTags && groupsSatisfied;
 
-    final String label;
+    final String fullLabel;
     if (selectedTags.isEmpty) {
-      label = satisfied
+      fullLabel = satisfied
           ? S.current.topic_addTags
           : S.current.topic_minTagsRequired(minTags > 0 ? minTags : 1);
     } else {
       final shown = selectedTags.take(2).map((t) => '#$t').join(' ');
       final more = selectedTags.length - 2;
-      label = more > 0 ? '$shown +$more' : shown;
+      fullLabel = more > 0 ? '$shown +$more' : shown;
     }
+    final label = desktop
+        ? fullLabel
+        : selectedTags.isEmpty
+        ? (compact && satisfied ? S.current.tag_tabTags : fullLabel)
+        : compact
+        ? '${selectedTags.length}'
+        : selectedTags.first;
     final color = satisfied
-        ? (selectedTags.isEmpty
-              ? theme.colorScheme.onSurfaceVariant
-              : theme.colorScheme.onSurface)
+        ? theme.colorScheme.onSurfaceVariant
         : theme.colorScheme.error;
 
     return _pill(
       theme,
+      key: const ValueKey('composer-tags-chip'),
+      tooltip: selectedTags.isEmpty
+          ? fullLabel
+          : '${S.current.tag_tabTags}: ${selectedTags.map((tag) => '#$tag').join(' ')}',
       onTap: () => _pickTags(context),
       borderColor: satisfied
           ? null
           : theme.colorScheme.error.withValues(alpha: 0.5),
       children: [
-        if (selectedTags.isEmpty) ...[
-          Icon(Symbols.add_rounded, size: 14, color: color),
-          const SizedBox(width: 2),
+        if (desktop) ...[
+          Icon(Symbols.sell_rounded, size: 14, color: color),
+          const SizedBox(width: 6),
+        ] else ...[
+          Icon(
+            selectedTags.isEmpty ? Symbols.add_rounded : Symbols.sell_rounded,
+            size: 14,
+            color: color,
+          ),
+          const SizedBox(width: 4),
         ],
         Flexible(
           child: Text(
@@ -791,9 +925,124 @@ class ComposerMetaBar extends StatelessWidget {
             style: theme.textTheme.labelMedium?.copyWith(color: color),
           ),
         ),
+        if (!desktop && !compact && selectedTags.length > 1) ...[
+          const SizedBox(width: 4),
+          Text(
+            '+${selectedTags.length - 1}',
+            style: theme.textTheme.labelMedium?.copyWith(color: color),
+          ),
+        ],
+        if (desktop) ...[
+          const SizedBox(width: 6),
+          Icon(Symbols.expand_more_rounded, size: 16, color: color),
+        ],
       ],
     );
   }
+
+  Widget _mobileBar(BuildContext context, ThemeData theme) => LayoutBuilder(
+    builder: (context, bounds) {
+      double textWidth(String text, {FontWeight? fontWeight}) {
+        final style = fontWeight == null
+            ? theme.textTheme.labelMedium
+            : theme.textTheme.labelMedium?.copyWith(fontWeight: fontWeight);
+        final painter = TextPainter(
+          text: TextSpan(text: text, style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        )..layout();
+        final width = painter.width.ceilToDouble();
+        painter.dispose();
+        return width;
+      }
+
+      // 与 _pill 真实水平内边距（9*2）、描边与图标宽度对齐，避免误判宽度导致提前截断。
+      final categoryWidth =
+          textWidth(
+            category?.name ?? S.current.topic_selectCategory,
+            fontWeight: category == null ? FontWeight.w600 : FontWeight.w500,
+          ) +
+          (category == null ? 40.0 : 53.0);
+      if (!showTags) {
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: bounds.maxWidth),
+            child: _categoryPill(context, theme),
+          ),
+        );
+      }
+      const gap = 6.0;
+      final minTags = category?.minimumRequiredTags ?? 0;
+      final groupsSatisfied =
+          !(category != null &&
+              category!.requiredTagGroups.isNotEmpty &&
+              selectedTags.isEmpty);
+      final satisfied = selectedTags.length >= minTags && groupsSatisfied;
+      final emptyTagLabel = satisfied
+          ? S.current.topic_addTags
+          : S.current.topic_minTagsRequired(minTags > 0 ? minTags : 1);
+      final tagWidth =
+          textWidth(
+            selectedTags.isEmpty ? emptyTagLabel : selectedTags.first,
+          ) +
+          42.0 +
+          (selectedTags.length > 1
+              ? textWidth('+${selectedTags.length - 1}') + 4.0
+              : 0.0);
+      final available = math.max(0.0, bounds.maxWidth - gap);
+      final bothFit = categoryWidth + tagWidth <= available;
+      if (bothFit) {
+        return Row(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: math.max(0.0, available - tagWidth),
+              ),
+              child: _categoryPill(context, theme),
+            ),
+            const SizedBox(width: gap),
+            Flexible(child: _tagsPill(context, theme)),
+          ],
+        );
+      }
+      // 空间不足时优先满足较短一侧，再把剩余宽度全部分配给较长一侧。
+      final double tagBudget;
+      if (categoryWidth <= available * 0.52) {
+        tagBudget = math.max(0.0, available - categoryWidth);
+      } else if (tagWidth <= available * 0.48) {
+        tagBudget = tagWidth;
+      } else {
+        tagBudget = available * 0.48;
+      }
+      final compact =
+          tagBudget < 100 * MediaQuery.textScalerOf(context).scale(12) / 12;
+      final compactTagWidth = math.max(
+        48.0,
+        textWidth(
+              selectedTags.isEmpty
+                  ? (satisfied ? S.current.tag_tabTags : emptyTagLabel)
+                  : '${selectedTags.length}',
+            ) +
+            42.0,
+      );
+      final tagMax = compact
+          ? math.min(available, math.max(48.0, math.min(tagBudget, compactTagWidth)))
+          : tagBudget;
+      final categoryMax = math.max(0.0, available - tagMax);
+      return Row(
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: categoryMax),
+            child: _categoryPill(context, theme),
+          ),
+          const SizedBox(width: gap),
+          Flexible(child: _tagsPill(context, theme, compact: compact)),
+        ],
+      );
+    },
+  );
 
   /// 问答模式 pill:选中态 primary 描边+文字(同分类未选引导色语汇);
   /// 分类强制问答时锁定不可点。
@@ -811,11 +1060,7 @@ class ComposerMetaBar extends StatelessWidget {
           ? theme.colorScheme.primary.withValues(alpha: 0.5)
           : null,
       children: [
-        Icon(
-          Symbols.thumbs_up_down_rounded,
-          size: 14,
-          color: color,
-        ),
+        Icon(Symbols.thumbs_up_down_rounded, size: 14, color: color),
         const SizedBox(width: 4),
         Text(
           S.current.createTopic_postVoting,
@@ -838,33 +1083,64 @@ class ComposerMetaBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final bar = Container(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(
-            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.3),
-            width: 0.5,
+    final desktop = PlatformUtils.isDesktop;
+    final base = Theme.of(context);
+    final theme = desktop
+        ? base.copyWith(
+            textTheme: base.textTheme.copyWith(
+              labelMedium: base.textTheme.labelMedium?.copyWith(fontSize: 13),
+            ),
+          )
+        : base;
+    Widget item(Widget child) =>
+        desktop ? Flexible(child: child) : Expanded(child: child);
+    final bar = !desktop && !showPostVotingToggle
+        ? _mobileBar(context, theme)
+        : Row(
+            mainAxisSize: desktop ? MainAxisSize.min : MainAxisSize.max,
+            children: [
+              item(_categoryPill(context, theme)),
+              if (showTags) ...[
+                if (desktop) const SizedBox(width: 8),
+                item(_tagsPill(context, theme)),
+              ],
+              if (showPostVotingToggle) Flexible(child: _postVotingPill(theme)),
+            ],
+          );
+    if (desktop && floating) {
+      final divider = SizedBox(
+        height: 16,
+        child: VerticalDivider(
+          width: 1,
+          thickness: 1,
+          color: theme.colorScheme.outlineVariant,
+        ),
+      );
+      final segments = [
+        Flexible(child: _categoryPill(context, theme)),
+        if (showTags) Flexible(child: _tagsPill(context, theme)),
+        if (showPostVotingToggle) Flexible(child: _postVotingPill(theme)),
+      ];
+      final capsule = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: ComposerBarCapsule(
+          height: _floatingHeight,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < segments.length; i++) ...[
+                if (i > 0) divider,
+                segments[i],
+              ],
+            ],
           ),
         ),
-      ),
-      // 字数展示已移出:不足时由 CharacterCountsOverlay 悬浮在输入区
-      // 右下角,达标后不再展示常驻字数(常驻计数只是噪音)。
-      child: Row(
-        children: [
-          Flexible(child: _categoryPill(context, theme)),
-          if (showTags) ...[
-            const SizedBox(width: 6),
-            Flexible(child: _tagsPill(context, theme)),
-          ],
-          if (showPostVotingToggle) ...[
-            const SizedBox(width: 6),
-            Flexible(child: _postVotingPill(theme)),
-          ],
-        ],
-      ),
-    );
+      );
+      if (!enabled) {
+        return IgnorePointer(child: Opacity(opacity: 0.6, child: capsule));
+      }
+      return capsule;
+    }
     if (!enabled) {
       return IgnorePointer(child: Opacity(opacity: 0.6, child: bar));
     }

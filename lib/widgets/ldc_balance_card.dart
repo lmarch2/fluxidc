@@ -1,37 +1,57 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../providers/core_providers.dart';
 import '../providers/ldc_providers.dart';
 import '../pages/webview_page.dart';
 import '../services/network/exceptions/oauth_exception.dart';
 import '../utils/number_utils.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
-import '../../../../l10n/s.dart';
+
+import '../l10n/s.dart';
+import 'common/balance_card_action_button.dart';
+import 'common/balance_card_cf_action.dart';
+import '../theme/app_colors.dart';
 
 class LdcBalanceCard extends ConsumerWidget {
   static const String _homeUrl = 'https://credit.linux.do/home';
 
   final bool compact;
   final bool inline;
+  final bool isProcessing;
   final VoidCallback? onDisable;
   final VoidCallback? onReauthorize;
+  final Widget? footer;
 
   const LdcBalanceCard({
     super.key,
     this.compact = false,
     this.inline = false,
+    this.isProcessing = false,
     this.onDisable,
     this.onReauthorize,
+    this.footer,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    return IgnorePointer(
+      ignoring: isProcessing,
+      child: _buildCard(context, ref),
+    );
+  }
+
+  Widget _buildCard(BuildContext context, WidgetRef ref) {
     final ldcUserInfo = ref.watch(ldcUserInfoProvider);
 
     // 授权过期时强制显示错误卡片（即使有旧数据缓存）；其他错误仅在无旧数据时显示
     if (ldcUserInfo.hasError &&
-        (!ldcUserInfo.hasValue || ldcUserInfo.error is OAuthExpiredException)) {
+        (ldcUserInfo.value == null ||
+            ldcUserInfo.error is OAuthExpiredException ||
+            OAuthErrorPolicy.isCfChallenge(ldcUserInfo.error))) {
       return _buildErrorCard(context, ref, ldcUserInfo.error!);
     }
 
@@ -57,7 +77,7 @@ class LdcBalanceCard extends ConsumerWidget {
         : NumberUtils.formatSignedInt(dailyIncome);
 
     final theme = Theme.of(context);
-    final isRefreshing = ldcUserInfo.isLoading;
+    final isRefreshing = isProcessing || ldcUserInfo.isLoading;
 
     if (inline) {
       return Material(
@@ -76,9 +96,9 @@ class LdcBalanceCard extends ConsumerWidget {
                   children: [
                     Container(
                       padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: theme.colorScheme.primaryContainer,
-                        shape: BoxShape.circle,
+                        shape: context.shapes.circle(),
                       ),
                       child: Icon(
                         Symbols.account_balance_wallet_rounded,
@@ -113,10 +133,12 @@ class LdcBalanceCard extends ConsumerWidget {
                           horizontal: 10,
                           vertical: 4,
                         ),
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: theme.colorScheme.secondaryContainer
                               .withValues(alpha: 0.5),
-                          borderRadius: BorderRadius.circular(12),
+                          shape: RoundedSuperellipseBorder(
+                            borderRadius: context.shapes.borderRadius(12),
+                          ),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -124,7 +146,7 @@ class LdcBalanceCard extends ConsumerWidget {
                             Icon(
                               Symbols.trending_up_rounded,
                               size: 14,
-                              color: theme.colorScheme.primary,
+                              color: context.emphasis.accent,
                             ),
                             const SizedBox(width: 4),
                             Text(
@@ -139,7 +161,7 @@ class LdcBalanceCard extends ConsumerWidget {
                       ),
                     const SizedBox(width: 8),
                     if (isRefreshing)
-                      LoadingSpinner(size: 20, color: theme.colorScheme.primary)
+                      LoadingSpinner(size: 20, color: context.emphasis.accent)
                     else
                       Icon(
                         Symbols.chevron_right_rounded,
@@ -162,8 +184,8 @@ class LdcBalanceCard extends ConsumerWidget {
         child: Card(
           elevation: 0,
           color: theme.colorScheme.surfaceContainerLow,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(16),
             side: BorderSide(
               color: theme.colorScheme.outlineVariant.withValues(alpha: 0.2),
             ),
@@ -175,9 +197,9 @@ class LdcBalanceCard extends ConsumerWidget {
               children: [
                 Container(
                   padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
+                  decoration: ShapeDecoration(
                     color: theme.colorScheme.primaryContainer,
-                    shape: BoxShape.circle,
+                    shape: context.shapes.circle(),
                   ),
                   child: Icon(
                     Symbols.account_balance_wallet_rounded,
@@ -211,11 +233,13 @@ class LdcBalanceCard extends ConsumerWidget {
                       horizontal: 10,
                       vertical: 4,
                     ),
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: theme.colorScheme.secondaryContainer.withValues(
                         alpha: 0.5,
                       ),
-                      borderRadius: BorderRadius.circular(12),
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: context.shapes.borderRadius(12),
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -223,7 +247,7 @@ class LdcBalanceCard extends ConsumerWidget {
                         Icon(
                           Symbols.trending_up_rounded,
                           size: 14,
-                          color: theme.colorScheme.primary,
+                          color: context.emphasis.accent,
                         ),
                         const SizedBox(width: 4),
                         Text(
@@ -238,7 +262,7 @@ class LdcBalanceCard extends ConsumerWidget {
                   ),
                 if (isRefreshing) ...[
                   const SizedBox(width: 8),
-                  LoadingSpinner(size: 20, color: theme.colorScheme.primary),
+                  LoadingSpinner(size: 20, color: context.emphasis.accent),
                 ],
               ],
             ),
@@ -253,122 +277,134 @@ class LdcBalanceCard extends ConsumerWidget {
       child: Card(
         elevation: 8,
         shadowColor: theme.colorScheme.primary.withValues(alpha: 0.3),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(24),
+        ),
         margin: EdgeInsets.zero,
         clipBehavior: Clip.antiAlias,
-        child: Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [theme.colorScheme.primary, theme.colorScheme.tertiary],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
+        child: _withFooter(
+          context,
+          Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [theme.colorScheme.primary, theme.colorScheme.tertiary],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
             ),
-          ),
-          child: Stack(
-            children: [
-              // 装饰背景
-              Positioned(
-                right: -20,
-                top: -20,
-                child: Icon(
-                  Symbols.account_balance_wallet_rounded,
-                  size: 150,
-                  color: Colors.white.withValues(alpha: 0.1),
+            child: Stack(
+              children: [
+                // 装饰背景
+                Positioned(
+                  right: -20,
+                  top: -20,
+                  child: Icon(
+                    Symbols.account_balance_wallet_rounded,
+                    size: 150,
+                    color: Colors.white.withValues(alpha: 0.1),
+                  ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.2),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(
-                            Symbols.auto_awesome_rounded,
-                            color: Colors.white,
-                            size: 20,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'LINUX DO Credits',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              color: Colors.white.withValues(alpha: 0.9),
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                        ),
-                        if (isRefreshing)
-                          const LoadingSpinner(size: 30, color: Colors.white70)
-                        else if (onDisable != null)
-                          GestureDetector(
-                            onTap: onDisable,
-                            child: Container(
-                              padding: const EdgeInsets.all(6),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.15),
-                                shape: BoxShape.circle,
-                              ),
-                              child: Icon(
-                                Symbols.power_settings_new_rounded,
-                                color: Colors.white.withValues(alpha: 0.7),
-                                size: 18,
+                Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: ShapeDecoration(
+                              color: Colors.white.withValues(alpha: 0.2),
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: context.shapes.borderRadius(12),
                               ),
                             ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 24),
-                    Text(
-                      userInfo.availableBalance,
-                      style: theme.textTheme.displaySmall?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                        fontSize: 36,
-                      ),
-                    ),
-                    if (dailyIncomeText != null) ...[
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.2),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Symbols.trending_up_rounded,
-                              color: Colors.greenAccent,
-                              size: 16,
+                            child: const Icon(
+                              Symbols.auto_awesome_rounded,
+                              color: Colors.white,
+                              size: 20,
                             ),
-                            const SizedBox(width: 6),
-                            Text(
-                              S.current.ldc_dailyIncome(dailyIncomeText),
-                              style: theme.textTheme.bodyMedium?.copyWith(
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              'LINUX DO Credits',
+                              style: theme.textTheme.titleMedium?.copyWith(
                                 color: Colors.white.withValues(alpha: 0.9),
-                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.5,
                               ),
                             ),
-                          ],
+                          ),
+                          if (isRefreshing)
+                            const LoadingSpinner(
+                              size: 30,
+                              color: Colors.white70,
+                            )
+                          else if (onDisable != null)
+                            GestureDetector(
+                              onTap: onDisable,
+                              child: Container(
+                                padding: const EdgeInsets.all(6),
+                                decoration: ShapeDecoration(
+                                  color: Colors.white.withValues(alpha: 0.15),
+                                  shape: context.shapes.circle(),
+                                ),
+                                child: Icon(
+                                  Symbols.power_settings_new_rounded,
+                                  color: Colors.white.withValues(alpha: 0.7),
+                                  size: 18,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        userInfo.availableBalance,
+                        style: theme.textTheme.displaySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                          fontSize: 36,
                         ),
                       ),
+                      if (dailyIncomeText != null) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          decoration: ShapeDecoration(
+                            color: Colors.black.withValues(alpha: 0.2),
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: context.shapes.borderRadius(20),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Symbols.trending_up_rounded,
+                                color: context.appColors.greenAccent,
+                                size: 16,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                S.current.ldc_dailyIncome(dailyIncomeText),
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: Colors.white.withValues(alpha: 0.9),
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -386,6 +422,33 @@ class LdcBalanceCard extends ConsumerWidget {
   Widget _buildErrorCard(BuildContext context, WidgetRef ref, Object error) {
     final theme = Theme.of(context);
     final isExpired = error is OAuthExpiredException;
+    final isCfChallenge = OAuthErrorPolicy.isCfChallenge(error);
+    final errorTitle = isCfChallenge
+        ? S.current.error_securityChallenge
+        : isExpired
+        ? S.current.common_authExpired
+        : S.current.common_loadFailed;
+    final isBusy = isProcessing || ref.watch(ldcUserInfoProvider).isLoading;
+    final canReauthorize = isExpired && onReauthorize != null;
+
+    Widget actionButton({bool filled = false}) => isCfChallenge
+        ? BalanceCardCfAction(
+            onRetry: () => ref
+                .read(ldcUserInfoProvider.notifier)
+                .refreshAfterCfVerification(),
+            isLoading: isBusy,
+            filled: filled,
+          )
+        : BalanceCardActionButton(
+            label: canReauthorize
+                ? S.current.common_reAuth
+                : S.current.common_retry,
+            onPressed: canReauthorize
+                ? onReauthorize!
+                : () => ref.read(ldcUserInfoProvider.notifier).refresh(),
+            isLoading: isBusy,
+            filled: filled,
+          );
 
     if (inline) {
       return Material(
@@ -398,14 +461,16 @@ class LdcBalanceCard extends ConsumerWidget {
                 children: [
                   Container(
                     padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: isExpired
                           ? theme.colorScheme.error.withValues(alpha: 0.1)
                           : theme.colorScheme.primaryContainer,
-                      shape: BoxShape.circle,
+                      shape: context.shapes.circle(),
                     ),
                     child: Icon(
-                      isExpired
+                      isCfChallenge
+                          ? Symbols.shield_rounded
+                          : isExpired
                           ? Symbols.lock_clock_rounded
                           : Symbols.error_rounded,
                       size: 20,
@@ -426,9 +491,7 @@ class LdcBalanceCard extends ConsumerWidget {
                           ),
                         ),
                         Text(
-                          isExpired
-                              ? S.current.common_authExpired
-                              : S.current.common_loadFailed,
+                          errorTitle,
                           style: theme.textTheme.titleMedium?.copyWith(
                             fontWeight: FontWeight.w600,
                             color: isExpired
@@ -439,17 +502,7 @@ class LdcBalanceCard extends ConsumerWidget {
                       ],
                     ),
                   ),
-                  if (isExpired && onReauthorize != null)
-                    TextButton(
-                      onPressed: onReauthorize,
-                      child: Text(S.current.common_reAuth),
-                    )
-                  else
-                    TextButton(
-                      onPressed: () =>
-                          ref.read(ldcUserInfoProvider.notifier).refresh(),
-                      child: Text(S.current.common_retry),
-                    ),
+                  actionButton(),
                 ],
               ),
             ),
@@ -464,8 +517,8 @@ class LdcBalanceCard extends ConsumerWidget {
         color: isExpired
             ? theme.colorScheme.errorContainer.withValues(alpha: 0.3)
             : theme.colorScheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(16),
           side: BorderSide(
             color: isExpired
                 ? theme.colorScheme.error.withValues(alpha: 0.3)
@@ -479,14 +532,16 @@ class LdcBalanceCard extends ConsumerWidget {
             children: [
               Container(
                 padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: isExpired
                       ? theme.colorScheme.error.withValues(alpha: 0.1)
                       : theme.colorScheme.primaryContainer,
-                  shape: BoxShape.circle,
+                  shape: context.shapes.circle(),
                 ),
                 child: Icon(
-                  isExpired
+                  isCfChallenge
+                      ? Symbols.shield_rounded
+                      : isExpired
                       ? Symbols.lock_clock_rounded
                       : Symbols.error_rounded,
                   size: 20,
@@ -507,9 +562,7 @@ class LdcBalanceCard extends ConsumerWidget {
                       ),
                     ),
                     Text(
-                      isExpired
-                          ? S.current.common_authExpired
-                          : S.current.common_loadFailed,
+                      errorTitle,
                       style: theme.textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                         color: isExpired
@@ -520,17 +573,7 @@ class LdcBalanceCard extends ConsumerWidget {
                   ],
                 ),
               ),
-              if (isExpired && onReauthorize != null)
-                TextButton(
-                  onPressed: onReauthorize,
-                  child: Text(S.current.common_reAuth),
-                )
-              else
-                TextButton(
-                  onPressed: () =>
-                      ref.read(ldcUserInfoProvider.notifier).refresh(),
-                  child: Text(S.current.common_retry),
-                ),
+              actionButton(),
             ],
           ),
         ),
@@ -543,130 +586,121 @@ class LdcBalanceCard extends ConsumerWidget {
       shadowColor: isExpired
           ? theme.colorScheme.error.withValues(alpha: 0.3)
           : theme.colorScheme.primary.withValues(alpha: 0.3),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(24),
+      ),
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: isExpired
-                ? [
-                    theme.colorScheme.error.withValues(alpha: 0.8),
-                    theme.colorScheme.error.withValues(alpha: 0.6),
-                  ]
-                : [theme.colorScheme.primary, theme.colorScheme.tertiary],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
+      child: _withFooter(
+        context,
+        Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: isExpired
+                  ? [
+                      theme.colorScheme.error.withValues(alpha: 0.8),
+                      theme.colorScheme.error.withValues(alpha: 0.6),
+                    ]
+                  : [theme.colorScheme.primary, theme.colorScheme.tertiary],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
           ),
-        ),
-        child: Stack(
-          children: [
-            Positioned(
-              right: -20,
-              top: -20,
-              child: Icon(
-                isExpired
-                    ? Symbols.lock_clock_rounded
-                    : Symbols.error_rounded,
-                size: 150,
-                color: Colors.white.withValues(alpha: 0.1),
+          child: Stack(
+            children: [
+              Positioned(
+                right: -20,
+                top: -20,
+                child: Icon(
+                  isCfChallenge
+                      ? Symbols.shield_rounded
+                      : isExpired
+                      ? Symbols.lock_clock_rounded
+                      : Symbols.error_rounded,
+                  size: 150,
+                  color: Colors.white.withValues(alpha: 0.1),
+                ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.2),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Icon(
-                          isExpired
-                              ? Symbols.lock_clock_rounded
-                              : Symbols.error_rounded,
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          'LINUX DO Credits',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            color: Colors.white.withValues(alpha: 0.9),
-                            letterSpacing: 0.5,
+              Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: ShapeDecoration(
+                            color: Colors.white.withValues(alpha: 0.2),
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: context.shapes.borderRadius(12),
+                            ),
+                          ),
+                          child: Icon(
+                            isCfChallenge
+                                ? Symbols.shield_rounded
+                                : isExpired
+                                ? Symbols.lock_clock_rounded
+                                : Symbols.error_rounded,
+                            color: Colors.white,
+                            size: 20,
                           ),
                         ),
-                      ),
-                      if (onDisable != null)
-                        GestureDetector(
-                          onTap: onDisable,
-                          child: Container(
-                            padding: const EdgeInsets.all(6),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.15),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              Symbols.power_settings_new_rounded,
-                              color: Colors.white.withValues(alpha: 0.7),
-                              size: 18,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'LINUX DO Credits',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              color: Colors.white.withValues(alpha: 0.9),
+                              letterSpacing: 0.5,
                             ),
                           ),
                         ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                  Text(
-                    isExpired
-                        ? S.current.common_authExpired
-                        : S.current.common_loadFailed,
-                    style: theme.textTheme.displaySmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                      fontSize: 28,
+                        if (onDisable != null && !isBusy)
+                          GestureDetector(
+                            onTap: onDisable,
+                            child: Container(
+                              padding: const EdgeInsets.all(6),
+                              decoration: ShapeDecoration(
+                                color: Colors.white.withValues(alpha: 0.15),
+                                shape: context.shapes.circle(),
+                              ),
+                              child: Icon(
+                                Symbols.power_settings_new_rounded,
+                                color: Colors.white.withValues(alpha: 0.7),
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    isExpired
-                        ? S.current.ldc_reAuthHint
-                        : S.current.common_checkNetworkRetry,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: Colors.white.withValues(alpha: 0.7),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  if (isExpired && onReauthorize != null)
-                    FilledButton.icon(
-                      onPressed: onReauthorize,
-                      icon: const Icon(Symbols.refresh_rounded, size: 18),
-                      label: Text(S.current.common_reAuth),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white.withValues(alpha: 0.2),
-                        foregroundColor: Colors.white,
-                      ),
-                    )
-                  else
-                    FilledButton.icon(
-                      onPressed: () =>
-                          ref.read(ldcUserInfoProvider.notifier).refresh(),
-                      icon: const Icon(Symbols.refresh_rounded, size: 18),
-                      label: Text(S.current.common_retry),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white.withValues(alpha: 0.2),
-                        foregroundColor: Colors.white,
+                    const SizedBox(height: 24),
+                    Text(
+                      errorTitle,
+                      style: theme.textTheme.displaySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                        fontSize: 28,
                       ),
                     ),
-                ],
+                    const SizedBox(height: 4),
+                    Text(
+                      isCfChallenge
+                          ? S.current.cf_dataBlockedByChallenge
+                          : isExpired
+                          ? S.current.ldc_reAuthHint
+                          : S.current.common_checkNetworkRetry,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: Colors.white.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    actionButton(filled: true),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -684,9 +718,9 @@ class LdcBalanceCard extends ConsumerWidget {
               children: [
                 Container(
                   padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
+                  decoration: ShapeDecoration(
                     color: theme.colorScheme.primaryContainer,
-                    shape: BoxShape.circle,
+                    shape: context.shapes.circle(),
                   ),
                   child: Icon(
                     Symbols.account_balance_wallet_rounded,
@@ -730,8 +764,8 @@ class LdcBalanceCard extends ConsumerWidget {
       return Card(
         elevation: 0,
         color: theme.colorScheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(16),
           side: BorderSide(
             color: theme.colorScheme.outlineVariant.withValues(alpha: 0.2),
           ),
@@ -743,9 +777,9 @@ class LdcBalanceCard extends ConsumerWidget {
             children: [
               Container(
                 padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: theme.colorScheme.primaryContainer,
-                  shape: BoxShape.circle,
+                  shape: context.shapes.circle(),
                 ),
                 child: Icon(
                   Symbols.account_balance_wallet_rounded,
@@ -772,46 +806,71 @@ class LdcBalanceCard extends ConsumerWidget {
     return Card(
       elevation: 8,
       shadowColor: theme.colorScheme.primary.withValues(alpha: 0.3),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(24),
+      ),
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [theme.colorScheme.primary, theme.colorScheme.tertiary],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-        ),
-        padding: const EdgeInsets.all(24),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Icon(
-                Symbols.auto_awesome_rounded,
-                color: Colors.white,
-                size: 20,
-              ),
+      child: _withFooter(
+        context,
+        Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [theme.colorScheme.primary, theme.colorScheme.tertiary],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                'LINUX DO Credits',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  color: Colors.white.withValues(alpha: 0.9),
-                  letterSpacing: 0.5,
+          ),
+          padding: const EdgeInsets.all(24),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: ShapeDecoration(
+                  color: Colors.white.withValues(alpha: 0.2),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(12),
+                  ),
+                ),
+                child: const Icon(
+                  Symbols.auto_awesome_rounded,
+                  color: Colors.white,
+                  size: 20,
                 ),
               ),
-            ),
-            const LoadingSpinner(size: 16, color: Colors.white),
-          ],
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'LINUX DO Credits',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: Colors.white.withValues(alpha: 0.9),
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+              const LoadingSpinner(size: 16, color: Colors.white),
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  Widget _withFooter(BuildContext context, Widget content) {
+    if (footer == null) return content;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        content,
+        Material(
+          color: PageBackgroundScope.contentColor(
+            context,
+            Theme.of(context).colorScheme.surfaceContainerLow,
+          ),
+          child: footer!,
+        ),
+      ],
     );
   }
 }

@@ -1,0 +1,534 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:app_icons/app_icons.dart';
+import 'package:extended_image_lite/extended_image_lite.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fluxdo/l10n/s.dart';
+import 'package:fluxdo/pages/image_viewer_page.dart';
+import 'package:fluxdo/providers/theme_provider.dart';
+import 'package:fluxdo/services/discourse_cache_manager.dart';
+import 'package:fluxdo/services/local_notification_service.dart' show navigatorKey;
+import 'package:fluxdo/utils/platform_utils.dart';
+import 'package:fluxdo/widgets/common/hero_image.dart';
+import 'package:fluxdo/widgets/layout/immersive_insets_hold.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  final imageBytes = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
+  );
+  late GlobalKey<NavigatorState> navigator;
+  late List<MethodCall> systemUiCalls;
+
+  Future<void> openViewer(
+    WidgetTester tester, {
+    Future<void> Function(BuildContext)? open,
+    Widget? homeBody,
+  }) async {
+    PlatformUtils.debugDesktopOverride = false;
+    addTearDown(() => PlatformUtils.debugDesktopOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 34);
+    tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 34);
+    addTearDown(tester.view.reset);
+
+    systemUiCalls = [];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'SystemChrome.setEnabledSystemUIMode' ||
+            call.method == 'SystemChrome.setEnabledSystemUIOverlays') {
+          systemUiCalls.add(call);
+        }
+        return null;
+      },
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    navigator = navigatorKey;
+    late BuildContext homeContext;
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+        child: TranslationProvider(
+          child: MaterialApp(
+            navigatorKey: navigator,
+            builder: (context, child) => ImmersiveInsetsHoldScope(child: child!),
+            home: Builder(
+              builder: (context) {
+                homeContext = context;
+                return Scaffold(body: homeBody);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    if (open == null) {
+      await tester.runAsync(
+        () => precacheImage(
+          ResizeImage(
+            MemoryImage(imageBytes),
+            width: 2400,
+            height: 2400,
+            policy: ResizeImagePolicy.fit,
+          ),
+          homeContext,
+        ),
+      );
+      ImageViewerPage.openBytes(homeContext, imageBytes);
+    } else {
+      await open(homeContext);
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expect(systemUiCalls, isEmpty);
+  }
+
+  Future<void> cacheGallery(
+    WidgetTester tester,
+    BuildContext context,
+    List<String> urls,
+  ) async {
+    // 原图与相邻预取只读本地测试缓存。
+    final root = (await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('fluxdo-viewer-');
+      await BlobImageCache.configureForTesting(root: dir);
+      for (final url in urls) {
+        await BlobImageCache.write(
+          BlobImageCache.originalBucket,
+          url,
+          imageBytes,
+        );
+        // 先解码测试视口（长边 800）的查看器原图，帧推进只受测试时钟控制。
+        if (context.mounted) {
+          await precacheImage(
+            ResizeImage(
+              discourseImageProvider(
+                url,
+                bucket: BlobImageCache.originalBucket,
+              ),
+              width: 2400,
+              height: 2400,
+              policy: ResizeImagePolicy.fit,
+            ),
+            context,
+          );
+        }
+      }
+      return dir;
+    }))!;
+    addTearDown(() async {
+      await BlobImageCache.configureForTesting();
+      await root.delete(recursive: true);
+    });
+  }
+
+  double controlsOpacity(WidgetTester tester, Finder control) {
+    var opacity = 1.0;
+    tester.element(control).visitAncestorElements((element) {
+      final widget = element.widget;
+      if (widget is ExtendedImageSlidePage) return false;
+      if (widget is Opacity) opacity *= widget.opacity;
+      if (widget is FadeTransition) opacity *= widget.opacity.value;
+      return true;
+    });
+    return opacity;
+  }
+
+  Future<void> toggleControls(
+    WidgetTester tester, {
+    Offset at = const Offset(200, 400),
+  }) async {
+    await tester.tapAt(at);
+    // 等待图片手势层区分单击与双击。
+    await tester.pumpAndSettle(const Duration(milliseconds: 350));
+  }
+
+  void expectSingleRestore() {
+    expect(systemUiCalls.map((call) => [call.method, call.arguments]), [
+      ['SystemChrome.setEnabledSystemUIMode', 'SystemUiMode.immersiveSticky'],
+      [
+        'SystemChrome.setEnabledSystemUIOverlays',
+        ['SystemUiOverlay.top', 'SystemUiOverlay.bottom'],
+      ],
+      ['SystemChrome.setEnabledSystemUIMode', 'SystemUiMode.edgeToEdge'],
+    ]);
+  }
+
+  testWidgets('普通查看后点关闭，不重新切换系统栏模式', (tester) async {
+    await openViewer(tester);
+    await tester.tap(find.byIcon(Symbols.close_rounded));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ImageViewerPage), findsNothing);
+    expect(systemUiCalls, isEmpty, reason: '未隐藏过系统栏，退场不能触发安全区变化');
+  });
+
+  testWidgets('从顶部工具栏的空白处点按也能收起工具栏', (tester) async {
+    await openViewer(tester);
+    await toggleControls(tester, at: const Offset(200, 75));
+    expect(systemUiCalls.map((call) => call.arguments), [
+      'SystemUiMode.immersiveSticky',
+    ]);
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    expectSingleRestore();
+  });
+
+  testWidgets('取消拖动从松手位置回弹，中途再拖可以接住图片', (tester) async {
+    await openViewer(tester);
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester.widget<GestureImageView>(
+      find.byType(GestureImageView),
+    );
+    final controller = image.controller;
+    final close = find.byIcon(Symbols.close_rounded);
+    const drag = Offset(0, 75);
+    slide.slide(drag, controller: controller);
+    await tester.pump();
+    final releaseScale = controller.slideScale;
+    expect(releaseScale, lessThan(1));
+    expect(controlsOpacity(tester, close), closeTo(1 - drag.dy / 800, 0.001));
+
+    slide.endSlide(ScaleEndDetails());
+    expect(controller.slideOffset, drag, reason: '回弹启动时图片应停在松手位置');
+    expect(controller.slideScale, releaseScale);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final halfway = controller.slideOffset;
+    expect(halfway.dy, inExclusiveRange(0, drag.dy));
+    expect(
+      controlsOpacity(tester, close),
+      closeTo(1 - halfway.dy / 800, 0.001),
+    );
+
+    const more = Offset(0, 10);
+    slide.slide(more, controller: controller);
+    expect(controller.slideOffset, halfway + more);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(controller.slideOffset, halfway + more);
+    slide.endSlide(ScaleEndDetails());
+    await tester.pumpAndSettle();
+    expect(controller.slideOffset, Offset.zero);
+    expect(controller.slideScale, 1);
+    expect(controlsOpacity(tester, close), 1);
+    expect(slide.isSliding, isFalse);
+    expect(systemUiCalls, isEmpty);
+  });
+
+  testWidgets('从顶部渐变处下滑可以直接关闭图片', (tester) async {
+    await openViewer(tester);
+    await tester.flingFrom(const Offset(200, 75), const Offset(0, 320), 1200);
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+    expect(systemUiCalls, isEmpty);
+  });
+
+  testWidgets('画廊页码和文件名可穿透点按，拖动时与按钮一起淡出', (tester) async {
+    const urls = [
+      'https://example.test/first.png',
+      'https://example.test/second.png',
+    ];
+    const filename = 'first.png';
+    await openViewer(
+      tester,
+      homeBody: const Center(
+        child: HeroImage(
+          heroTag: 'first',
+          child: SizedBox.square(dimension: 64),
+        ),
+      ),
+      open: (context) async {
+        await cacheGallery(tester, context, urls);
+        if (!context.mounted) return;
+        ImageViewerPage.open(
+          context,
+          urls.first,
+          heroTag: 'first',
+          galleryImages: urls,
+          filenames: const [filename, 'second.png'],
+          enableShare: true,
+        );
+      },
+    );
+
+    final counter = find.text('1 / 2');
+    final caption = find.text(filename);
+    final close = find.byIcon(Symbols.close_rounded);
+    final save = find.byIcon(Symbols.save_alt_rounded);
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester
+        .widgetList<GestureImageView>(find.byType(GestureImageView))
+        .first;
+    slide.slide(const Offset(0, 80), controller: image.controller);
+    await tester.pump();
+    for (final control in [counter, caption, close, save]) {
+      expect(controlsOpacity(tester, control), closeTo(0.8, 0.001));
+    }
+    slide.endSlide(ScaleEndDetails());
+    await tester.pumpAndSettle();
+    await toggleControls(tester, at: tester.getCenter(counter));
+    expect(controlsOpacity(tester, close), 0);
+    slide.slide(const Offset(0, 60), controller: image.controller);
+    slide.endSlide(ScaleEndDetails());
+    await tester.pumpAndSettle();
+    expect(controlsOpacity(tester, close), 0);
+    await toggleControls(tester);
+    await toggleControls(tester, at: tester.getCenter(caption));
+    expect(controlsOpacity(tester, close), 0);
+    expect(systemUiCalls.last.arguments, 'SystemUiMode.immersiveSticky');
+    await toggleControls(tester);
+    // 只有首图有配对缩略图。翻到普通页再翻回，工具栏始终只有一份且仍可操作。
+    await tester.flingFrom(const Offset(320, 400), const Offset(-280, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(find.text('second.png'), findsOneWidget);
+    expect(close, findsOneWidget);
+    await tester.flingFrom(const Offset(80, 400), const Offset(280, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(counter, findsOneWidget);
+    expect(close, findsOneWidget);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+  });
+
+  testWidgets('直接打开第二张或滑到末张，显隐工具栏的每一帧都保持图片水平位置', (tester) async {
+    const urls = [
+      'https://example.test/gallery-a.png',
+      'https://example.test/gallery-b.png',
+      'https://example.test/gallery-c.png',
+    ];
+    const tags = ['a', 'b', 'c'];
+    await openViewer(
+      tester,
+      homeBody: const Center(
+        child: HeroImage(heroTag: 'b', child: SizedBox.square(dimension: 64)),
+      ),
+      open: (context) async {
+        await cacheGallery(tester, context, urls);
+        if (context.mounted) {
+          ImageViewerPage.open(
+            context,
+            urls[1],
+            initialIndex: 1,
+            galleryImages: urls,
+            heroTag: tags[1],
+            heroTags: tags,
+          );
+        }
+      },
+    );
+    final pager = tester
+        .widget<ExtendedImageGesturePageView>(
+          find.byType(ExtendedImageGesturePageView),
+        )
+        .controller;
+    final close = find.byIcon(Symbols.close_rounded);
+    for (final index in [1, 2]) {
+      if (index == 2) {
+        await tester.flingFrom(
+          const Offset(320, 400),
+          const Offset(-280, 0),
+          1000,
+        );
+        await tester.pumpAndSettle();
+      }
+      final image = find.descendant(
+        of: find.byType(ImageViewerPage),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is Hero && widget.tag == tags[index],
+        ),
+      );
+      expect(find.text('${index + 1} / 3'), findsOneWidget);
+      final pixels = pager.position.pixels;
+      void expectAligned() {
+        expect(
+          tester.getTopLeft(image).dx,
+          closeTo(0, 0.01),
+          reason: '第 ${index + 1} 张，滚动偏移 ${pager.position.pixels}（原为 $pixels）',
+        );
+        expect(pager.position.pixels, closeTo(pixels, 0.01));
+        expect(pager.page, closeTo(index, 0.0001));
+      }
+
+      expectAligned();
+
+      for (final hidden in [true, false]) {
+        await tester.tapAt(const Offset(200, 400));
+        await tester.pump(const Duration(milliseconds: 310));
+        expectAligned();
+        expect(
+          systemUiCalls.last.arguments,
+          hidden ? 'SystemUiMode.immersiveSticky' : 'SystemUiMode.edgeToEdge',
+        );
+        // 原生系统栏异步改变安全区，覆盖通知到达时的第一帧与随后的动画帧。
+        final padding = hidden
+            ? FakeViewPadding.zero
+            : const FakeViewPadding(top: 24, bottom: 34);
+        tester.view.padding = padding;
+        tester.view.viewPadding = padding;
+        await tester.pump();
+        expectAligned();
+        for (var frame = 0; frame < 20; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expectAligned();
+        }
+        expect(controlsOpacity(tester, close), hidden ? 0 : 1);
+      }
+    }
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('横屏工具栏避开两侧安全区，关闭按钮边缘可以点按', (tester) async {
+    await openViewer(tester);
+    tester.view.physicalSize = const Size(800, 400);
+    tester.view.padding = const FakeViewPadding(left: 52, right: 40);
+    tester.view.viewPadding = const FakeViewPadding(left: 52, right: 40);
+    await tester.pumpAndSettle();
+    final close = find.widgetWithIcon(IconButton, Symbols.close_rounded);
+    final save = find.widgetWithIcon(IconButton, Symbols.save_alt_rounded);
+    final closeRect = tester.getRect(close);
+    expect(closeRect.width, greaterThanOrEqualTo(48));
+    expect(closeRect.height, greaterThanOrEqualTo(48));
+    expect(closeRect.right, lessThanOrEqualTo(800 - 40));
+    expect(tester.getRect(save).left, greaterThanOrEqualTo(52));
+    await tester.tapAt(Offset(closeRect.left + 1, closeRect.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+  });
+
+  testWidgets('普通查看后返回，不重新切换系统栏模式', (tester) async {
+    await openViewer(tester);
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ImageViewerPage), findsNothing);
+    expect(systemUiCalls, isEmpty);
+  });
+
+  testWidgets('沉浸状态退出在退场起点恢复，销毁时不重复恢复', (tester) async {
+    await openViewer(tester);
+    await toggleControls(tester);
+    expect(systemUiCalls.single.arguments, 'SystemUiMode.immersiveSticky');
+
+    navigator.currentState!.pop();
+    await tester.pump();
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expectSingleRestore();
+
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+    expectSingleRestore();
+  });
+
+  testWidgets('手动显示系统栏后关闭，不再次恢复', (tester) async {
+    await openViewer(tester);
+    await toggleControls(tester);
+    await toggleControls(tester);
+    expectSingleRestore();
+
+    await tester.tap(find.byIcon(Symbols.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+    expectSingleRestore();
+  });
+
+  testWidgets('移动端状态栏保护渐隐随系统栏显隐和下拉淡出，不影响点击穿透', (tester) async {
+    await openViewer(tester);
+    final scrim = find.byKey(const Key('image_viewer_status_bar_scrim'));
+    expect(scrim, findsOneWidget);
+
+    final rect = tester.getRect(scrim);
+    expect(rect.top, 0);
+    expect(rect.height, closeTo(24 + 32, 0.01));
+    expect(controlsOpacity(tester, scrim), 1);
+
+    // 下拉关闭过程中随页面透明度同步淡出。
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester.widget<GestureImageView>(
+      find.byType(GestureImageView),
+    );
+    slide.slide(const Offset(0, 80), controller: image.controller);
+    await tester.pump();
+    expect(controlsOpacity(tester, scrim), closeTo(1 - 80 / 800, 0.001));
+    slide.endSlide(ScaleEndDetails());
+    await tester.pumpAndSettle();
+    expect(controlsOpacity(tester, scrim), 1);
+
+    // 点击渐隐区内部应正常穿透触发沉浸隐藏，渐隐层同步淡出。
+    await toggleControls(tester, at: const Offset(200, 18));
+    expect(controlsOpacity(tester, scrim), 0);
+    expect(systemUiCalls.last.arguments, 'SystemUiMode.immersiveSticky');
+
+    // 再次单击恢复显示系统栏与状态栏保护渐隐。
+    await toggleControls(tester);
+    expect(controlsOpacity(tester, scrim), 1);
+  });
+
+  testWidgets('退场黑底淡出与下拉露底页时提前撤掉查看器浅色状态栏覆盖，取消下拉后恢复', (
+    tester,
+  ) async {
+    await openViewer(tester);
+
+    bool hasViewerLightStatusBar() => tester
+        .widgetList<AnnotatedRegion<SystemUiOverlayStyle>>(
+          find.descendant(
+            of: find.byType(ImageViewerPage),
+            matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+          ),
+        )
+        .any((r) => r.value.statusBarIconBrightness == Brightness.light);
+
+    expect(hasViewerLightStatusBar(), isTrue);
+
+    // 1. 下拉超过半透明阈值后撤掉状态栏覆盖，反向甩回取消下拉后恢复。
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester.widget<GestureImageView>(
+      find.byType(GestureImageView),
+    );
+    slide.slide(const Offset(0, 460), controller: image.controller);
+    await tester.pump();
+    expect(hasViewerLightStatusBar(), isFalse);
+
+    // 反向甩回（惯性投影回落阈值内），触发回弹取消关闭而非 pop。
+    slide.endSlide(
+      ScaleEndDetails(velocity: const Velocity(pixelsPerSecond: Offset(0, -2600))),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expect(hasViewerLightStatusBar(), isTrue);
+
+    // 2. pop 退场进行到黑底淡出阶段时，提前让渡状态栏样式给底页。
+    navigator.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expect(hasViewerLightStatusBar(), isFalse);
+
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
+  });
+}

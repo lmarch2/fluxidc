@@ -8,6 +8,8 @@ extension _UserActions on _TopicDetailPageState {
     final params = _params;
     final detailAsync = ref.read(topicDetailProvider(params));
     if (detailAsync.isLoading) return;
+    _imageRefreshRevision.value++;
+    _cancelReadingJump();
 
     final detail = ref.read(topicDetailProvider(params)).value;
     final notifier = ref.read(topicDetailProvider(params).notifier);
@@ -17,11 +19,12 @@ extension _UserActions on _TopicDetailPageState {
     );
 
     setState(() => _isRefreshing = true);
-    await notifier.refreshWithPostNumber(anchorPostNumber);
+    final applied = await notifier.refreshWithPostNumber(anchorPostNumber);
 
     if (!mounted) return;
     setState(() => _isRefreshing = false);
 
+    if (!applied || _controller.progressLoad.value != null) return;
     final updatedDetail = ref.read(topicDetailProvider(params)).value;
     if (updatedDetail == null) return;
 
@@ -39,64 +42,105 @@ extension _UserActions on _TopicDetailPageState {
     }
   }
 
-  Future<void> _handleReply(Post? replyToPost, {String? initialContent}) async {
+  /// 引用插入正在写的回复，普通预填（提及、Boost、待审原文等）尊重指定的回复对象。
+  Future<void> _handleReply(
+    Post? replyToPost, {
+    String? initialContent,
+    String? quote,
+    bool forceFullEditor = false,
+    ReplyEditorHandoff? handoff,
+    Rect? morphFrom,
+    double morphFromRadius = 0,
+    Color? morphFromColor,
+    VoidCallback? onHandoffComplete,
+    ui.Image? morphFromSnapshot,
+    VoidCallback? onHandoffStart,
+  }) async {
+    assert(quote == null || initialContent == null);
+    if (quote != null && replyToPost?.postNumber == 1) replyToPost = null;
+    if (handoff == null && _dockedComposerEnabled) {
+      await _dockedComposer.open(
+        target: replyToPost,
+        quote: quote,
+        initialContent: initialContent,
+      );
+      return;
+    }
+    if (handoff == null && _quickReplyEnabled) {
+      // 页面重开后可能只有本地草稿摘要，引用应接着底栏显示的那一份写。
+      if (quote != null && _replyDraftPreview.value != null) {
+        replyToPost = _replySession.target;
+      }
+      final full =
+          forceFullEditor ||
+          (!_replySession.active &&
+              await _prefersFullEditor(target: replyToPost, quote: quote));
+      if (!mounted) return;
+      if (!full || (!forceFullEditor && _replySession.active)) {
+        if (quote != null) {
+          await _replySession.insertQuote(quote, target: replyToPost);
+        } else {
+          await _replySession.open(
+            target: replyToPost,
+            initialContent: initialContent,
+          );
+        }
+        return;
+      }
+      // 直接打开完整编辑器:从底栏回复胶囊长出;草稿在后台交接,不等保存
+      handoff = await _replySession.releaseForFullEditor(
+        target: replyToPost,
+        quote: quote,
+        initialContent: initialContent,
+      );
+      if (!mounted || handoff == null) return;
+      final source = forceFullEditor ? null : _replyEntryMorphSource();
+      morphFrom ??= source?.rect;
+      if (source != null) {
+        morphFromRadius = source.radius;
+        morphFromColor ??= source.color;
+      }
+    }
     final params = _params;
     final notifier = ref.read(topicDetailProvider(params).notifier);
     final detail = ref.read(topicDetailProvider(params)).value;
     final wasAtBottom = !notifier.hasMoreAfter;
 
-    // 预加载草稿：在点击回复时就发起请求，利用 BottomSheet 动画时间并行加载
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: replyToPost?.postNumber,
-    );
-    final preloadedDraftFuture = DiscourseService().getDraft(draftKey);
-
     final newPost = await showReplySheet(
       context: context,
       topicId: widget.topicId,
       categoryId: detail?.categoryId,
-      replyToPost: replyToPost,
-      initialContent: initialContent,
+      replyToPost: handoff == null ? replyToPost : handoff.target,
+      initialContent: handoff == null
+          ? quote ?? initialContent
+          : handoff.content,
+      initialContentIsComplete: handoff?.complete ?? false,
+      morphFrom: morphFrom,
+      morphFromRadius: morphFromRadius,
+      morphFromColor: morphFromColor,
+      returnAnchor: _replyEntryMorphSource,
+      onHandoffComplete: onHandoffComplete,
+      morphFromSnapshot: morphFromSnapshot,
+      onHandoffStart: onHandoffStart,
       topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
+      draftReleased: handoff?.released,
+      onDraftClosed: handoff == null ? null : _onReplyDraftClosed,
       isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
       isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
       // 回复被送审:即时挂进帖子流底部的待审块(官方同款行为)
       onEnqueued: (pending) => ref
           .read(topicDetailProvider(params).notifier)
           .addPendingPost(pending),
-      shortcutSurface: const ShortcutSurfaceConfig(
+      shortcutSurface: ShortcutSurfaceConfig(
         id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.replyTopic,
+        triggerAction: quote != null
+            ? ShortcutAction.quotePost
+            : ShortcutAction.replyTopic,
         repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
       ),
     );
 
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-
-      if (addedToView) {
-        // 回复面板关闭后键盘收起动画约 700ms，期间 viewport 高度持续增大、
-        // maxScrollExtent 持续减小。若此时滚动，位置很快会超出 maxScrollExtent，
-        // BouncingScrollPhysics 触发弹回，表现为底部弹跳。
-        // 等待键盘完全收起（viewInsets.bottom == 0）后再滚动。
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => _scrollToPost(newPost.postNumber),
-          );
-        }
-      }
-    }
+    if (newPost != null && mounted) _afterReplyPosted(newPost, wasAtBottom);
   }
 
   /// 等待键盘完全收起后再滚动到指定帖子
@@ -110,7 +154,7 @@ extension _UserActions on _TopicDetailPageState {
         // 键盘仍在收起中，等下一帧再检查
         _scrollAfterKeyboardDismiss(postNumber);
       } else {
-        _scrollToPost(postNumber);
+        _scrollToPost(postNumber, recordHistory: false);
       }
     });
   }
@@ -234,7 +278,11 @@ extension _UserActions on _TopicDetailPageState {
     }
     if (!mounted) return;
     // 原文带回回复编辑器,重新提交后会再次进入审核队列
-    await _handleReply(replyToPost, initialContent: pending.raw);
+    await _handleReply(
+      replyToPost,
+      initialContent: pending.raw,
+      forceFullEditor: true,
+    );
   }
 
   Future<void> _handleEdit(Post post) async {
@@ -272,7 +320,7 @@ extension _UserActions on _TopicDetailPageState {
         : null;
 
     final result = await Navigator.of(context).push<EditTopicResult>(
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (context) => EditTopicPage(
           topicDetail: detail,
           firstPost: firstPost,
@@ -352,6 +400,11 @@ extension _UserActions on _TopicDetailPageState {
       );
       if (result == null || !mounted) return;
 
+      final prevFallbackId = _fallbackBookmarkId;
+      final prevFallbackName = _fallbackBookmarkName;
+      final prevFallbackReminderAt = _fallbackBookmarkReminderAt;
+      final prevFallbackType = _fallbackBookmarkableType;
+
       if (editTarget.source == TopicBookmarkTargetSource.routeFallback) {
         // 用户在本页改/删了 fallback，标记后续 didUpdateWidget 不再用父级
         // 旧 initialBookmark* 覆盖回来。
@@ -371,8 +424,33 @@ extension _UserActions on _TopicDetailPageState {
 
       if (editTarget.isTopicBookmark) {
         if (result.deleted) {
-          // BookmarkEditSheet 已调用 API 删除，刷新元数据同步本地状态
-          notifier.reloadTopicMetadata();
+          final prevBookmarked = detail.bookmarked;
+          final prevId = detail.bookmarkId;
+          final prevName = detail.bookmarkName;
+          final prevReminderAt = detail.bookmarkReminderAt;
+          // 立即本地清除状态，不额外发起 reloadTopicMetadata 二次拉取
+          notifier.clearTopicBookmarkLocally();
+          final deleteCompleted = result.deleteCompleted;
+          if (deleteCompleted != null) {
+            unawaited(
+              deleteCompleted.then((succeeded) {
+                if (succeeded || !mounted) return;
+                if (editTarget.source ==
+                    TopicBookmarkTargetSource.routeFallback) {
+                  _fallbackBookmarkId = prevFallbackId;
+                  _fallbackBookmarkName = prevFallbackName;
+                  _fallbackBookmarkReminderAt = prevFallbackReminderAt;
+                  _fallbackBookmarkableType = prevFallbackType;
+                }
+                notifier.restoreTopicBookmarkLocally(
+                  bookmarked: prevBookmarked,
+                  bookmarkId: prevId,
+                  bookmarkName: prevName,
+                  bookmarkReminderAt: prevReminderAt,
+                );
+              }),
+            );
+          }
         } else {
           notifier.updateTopicBookmarkMeta(
             name: result.name,
@@ -388,12 +466,42 @@ extension _UserActions on _TopicDetailPageState {
                 .where((post) => post.id == editTarget.postId)
                 .firstOrNull;
       if (result.deleted) {
-        // 帖子级书签：优先按 postId 拉取该帖最新状态，避免 reloadTopicMetadata
-        // 只刷话题级元数据导致本地 post.bookmarked 与服务端不一致。
+        final prevTopicBookmarked = detail.bookmarked;
+        final prevId = detail.bookmarkId;
+        final prevName = detail.bookmarkName;
+        final prevReminderAt = detail.bookmarkReminderAt;
         if (editTarget.postId != null) {
-          notifier.refreshPost(editTarget.postId!, preserveCooked: true);
+          notifier.clearPostBookmarkLocally(editTarget.postId!);
         } else {
-          notifier.reloadTopicMetadata();
+          notifier.clearTopicBookmarkLocally();
+        }
+        final deleteCompleted = result.deleteCompleted;
+        if (deleteCompleted != null) {
+          unawaited(
+            deleteCompleted.then((succeeded) {
+              if (succeeded || !mounted) return;
+              if (editTarget.source ==
+                  TopicBookmarkTargetSource.routeFallback) {
+                _fallbackBookmarkId = prevFallbackId;
+                _fallbackBookmarkName = prevFallbackName;
+                _fallbackBookmarkReminderAt = prevFallbackReminderAt;
+                _fallbackBookmarkableType = prevFallbackType;
+              }
+              if (editTarget.postId != null) {
+                notifier.restorePostBookmarkLocally(
+                  targetPost,
+                  previousTopicBookmarked: prevTopicBookmarked,
+                );
+              } else {
+                notifier.restoreTopicBookmarkLocally(
+                  bookmarked: prevTopicBookmarked,
+                  bookmarkId: prevId,
+                  bookmarkName: prevName,
+                  bookmarkReminderAt: prevReminderAt,
+                );
+              }
+            }),
+          );
         }
       } else if (targetPost != null) {
         notifier.updatePost(
@@ -401,7 +509,9 @@ extension _UserActions on _TopicDetailPageState {
             bookmarked: true,
             bookmarkId: editTarget.bookmarkId,
             bookmarkName: result.name,
+            clearBookmarkName: result.name == null,
             bookmarkReminderAt: result.reminderAt,
+            clearBookmarkReminderAt: result.reminderAt == null,
           ),
         );
       } else if (editTarget.postId != null) {
@@ -428,50 +538,18 @@ extension _UserActions on _TopicDetailPageState {
       return;
     }
 
-    // 未书签 → 创建书签，然后弹出编辑 BottomSheet
+    // 未书签 → 防重入 + 触觉反馈 + 乐观高亮，创建书签后弹出编辑 BottomSheet
+    if (_isBookmarking) return;
+    _isBookmarking = true;
+    HapticFeedback.lightImpact();
+    // 在发起论坛书签请求前固定原账号上下文，避免请求期间切号误触发新账号自动同步
+    final bookmarkAccountContext = NotionBookmarkAutoSync.captureAccountContext(
+      ref,
+    );
+
+    final int newBookmarkId;
     try {
-      final newBookmarkId = await notifier.addTopicBookmark();
-      if (!mounted) return;
-      ToastService.showSuccess(S.current.common_bookmarkAdded);
-
-      // 触发 Notion 自动同步:话题级 -> 按 syncScope 同步整篇
-      unawaited(
-        NotionBookmarkAutoSync.tryTriggerTopic(
-          ref: ref,
-          topicId: widget.topicId,
-        ),
-      );
-
-      writeBookmarkEditTrace(
-        phase: 'bookmark_created',
-        traceId: resolvedTraceId,
-        source: source,
-        message: '详情页已新建书签，准备打开编辑面板',
-        topicId: widget.topicId,
-        bookmarkId: newBookmarkId,
-        bookmarked: true,
-      );
-
-      // 弹出编辑 BottomSheet
-      final result = await showBookmarkEditSheetWithCachedNames(
-        context,
-        ref,
-        bookmarkId: newBookmarkId,
-        traceId: resolvedTraceId,
-        source: source,
-        topicId: widget.topicId,
-      );
-      if (result == null || !mounted) return;
-
-      if (result.deleted) {
-        // BookmarkEditSheet 已调用 API 删除，刷新元数据同步本地状态
-        notifier.reloadTopicMetadata();
-      } else {
-        notifier.updateTopicBookmarkMeta(
-          name: result.name,
-          reminderAt: result.reminderAt,
-        );
-      }
+      newBookmarkId = await notifier.addTopicBookmark();
     } on DioException catch (e) {
       // 网络错误的 toast 已由 ErrorInterceptor 对 POST/PUT/DELETE 默认弹出，
       // 这里只补记 trace 方便事后排障与其它分支保持一致。
@@ -481,9 +559,10 @@ extension _UserActions on _TopicDetailPageState {
         traceId: resolvedTraceId,
         source: source,
         message: '详情页新建书签失败',
-        topicId: widget.topicId,
+        topicId: detail.id,
         error: e,
       );
+      return;
     } catch (e, s) {
       writeBookmarkEditTrace(
         level: 'error',
@@ -491,6 +570,123 @@ extension _UserActions on _TopicDetailPageState {
         traceId: resolvedTraceId,
         source: source,
         message: '详情页新建书签抛出异常',
+        topicId: detail.id,
+        error: e,
+        stackTrace: s,
+      );
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
+        AppErrorHandler.handleUnexpected(e, s);
+      }
+      return;
+    } finally {
+      _isBookmarking = false;
+    }
+
+    if (!mounted ||
+        !NotionBookmarkAutoSync.isAccountContextValid(
+          ref,
+          bookmarkAccountContext,
+        )) {
+      return;
+    }
+
+    // 触发云端书签跟随同步（若用户开启）：复用当前内存中的 detail，避免重复拉详情
+    unawaited(
+      NotionBookmarkAutoSync.tryTriggerTopic(
+        ref: ref,
+        topicId: widget.topicId,
+        detail: detail,
+        accountContext: bookmarkAccountContext,
+      ),
+    );
+
+    writeBookmarkEditTrace(
+      phase: 'bookmark_created',
+      traceId: resolvedTraceId,
+      source: source,
+      message: '详情页已新建书签',
+      topicId: widget.topicId,
+      bookmarkId: newBookmarkId,
+      bookmarked: true,
+    );
+
+    // 不再自动弹出编辑面板，改为顶部胶囊 Toast 带「编辑」按钮按需打开
+    ToastService.show(
+      S.current.common_bookmarkAdded,
+      type: ToastType.success,
+      actionLabel: S.current.common_edit,
+      onAction: () => unawaited(
+        _openCreatedTopicBookmarkSheet(
+          notifier: notifier,
+          bookmarkId: newBookmarkId,
+          traceId: resolvedTraceId,
+          source: source,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCreatedTopicBookmarkSheet({
+    required TopicDetailNotifier notifier,
+    required int bookmarkId,
+    required String traceId,
+    required String source,
+  }) async {
+    if (!mounted) return;
+    final latest = ref.read(topicDetailProvider(_params)).value;
+    if (latest == null || latest.bookmarkId != bookmarkId) return;
+
+    try {
+      final result = await showBookmarkEditSheetWithCachedNames(
+        context,
+        ref,
+        bookmarkId: bookmarkId,
+        initialName: latest.bookmarkName,
+        initialReminderAt: latest.bookmarkReminderAt,
+        traceId: traceId,
+        source: source,
+        topicId: widget.topicId,
+      );
+      if (result == null || !mounted) return;
+
+      if (result.deleted) {
+        final prevBookmarked = latest.bookmarked;
+        final prevName = latest.bookmarkName;
+        final prevReminderAt = latest.bookmarkReminderAt;
+        notifier.clearTopicBookmarkLocally();
+        final deleteCompleted = result.deleteCompleted;
+        if (deleteCompleted != null) {
+          unawaited(
+            deleteCompleted.then((succeeded) {
+              if (succeeded || !mounted) return;
+              notifier.restoreTopicBookmarkLocally(
+                bookmarked: prevBookmarked,
+                bookmarkId: bookmarkId,
+                bookmarkName: prevName,
+                bookmarkReminderAt: prevReminderAt,
+              );
+            }),
+          );
+        }
+      } else {
+        notifier.updateTopicBookmarkMeta(
+          name: result.name,
+          clearName: result.name == null,
+          reminderAt: result.reminderAt,
+          clearReminderAt: result.reminderAt == null,
+        );
+      }
+    } catch (e, s) {
+      writeBookmarkEditTrace(
+        level: 'error',
+        phase: 'bookmark_create_throw',
+        traceId: traceId,
+        source: source,
+        message: '详情页新建书签后编辑抛出异常',
         topicId: widget.topicId,
         error: e,
         stackTrace: s,
@@ -500,44 +696,25 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   void _handleReadLater() {
-    final notifier = ref.read(readLaterProvider.notifier);
-    final detail = ref.read(topicDetailProvider(_params)).value;
+    toggleReadLater(ref, widget.topicId, _buildReadLaterItem);
+  }
 
-    if (notifier.contains(widget.topicId)) {
-      // 已在列表中 → 移除
-      notifier.remove(widget.topicId);
-      ToastService.showSuccess(
-        S.current.topicDetail_removeFromReadLaterSuccess,
-      );
-    } else {
-      // 不在列表中 → 添加
-      // 摘录取当前阅读楼层的正文,不在已加载窗口内则退回首楼
-      final viewportPostNumber = _resolvedViewportPostNumber;
-      final posts = detail?.postStream.posts;
-      final anchorPost = posts == null || posts.isEmpty
+  ReadLaterItem _buildReadLaterItem() {
+    final detail = ref.read(topicDetailProvider(_params)).value;
+    final posts = detail?.postStream.posts;
+    final postNumber =
+        _resolvedViewportPostNumber ?? posts?.firstOrNull?.postNumber;
+    // 目标楼层尚未加载时保留定位，避免把其他楼层的正文当成摘录。
+    final anchor = posts?.where((p) => p.postNumber == postNumber).firstOrNull;
+    return ReadLaterItem(
+      topicId: widget.topicId,
+      title: detail?.title ?? widget.initialTitle ?? '',
+      scrollToPostNumber: postNumber,
+      excerpt: anchor == null
           ? null
-          : posts.firstWhere(
-              (p) => p.postNumber == viewportPostNumber,
-              orElse: () => posts.first,
-            );
-      final item = ReadLaterItem(
-        topicId: widget.topicId,
-        title: detail?.title ?? widget.initialTitle ?? '',
-        scrollToPostNumber: viewportPostNumber,
-        excerpt: anchorPost == null
-            ? null
-            : ReadLaterItem.excerptFromCooked(anchorPost.cooked),
-        addedAt: DateTime.now(),
-      );
-      final success = notifier.add(item);
-      if (success) {
-        ToastService.showSuccess(S.current.topicDetail_addToReadLaterSuccess);
-      } else {
-        ToastService.showError(
-          S.current.topicDetail_readLaterFull(maxReadLaterItems),
-        );
-      }
-    }
+          : ReadLaterItem.excerptFromCooked(anchor.cooked),
+      addedAt: DateTime.now(),
+    );
   }
 
   void _handleVoteChanged(int newVoteCount, bool userVoted) {
@@ -739,12 +916,25 @@ extension _UserActions on _TopicDetailPageState {
     return post;
   }
 
-  Future<void> _handleQuotePost(Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
+  /// 回复发出后:并入帖子流并滚到新帖,不在当前窗口时给可跳转的提示
+  void _afterReplyPosted(Post newPost, bool wasAtBottom) {
+    _updateNestedViewAfterReply(newPost);
+    final addedToView = ref
+        .read(topicDetailProvider(_params).notifier)
+        .addPost(newPost, wasAtBottom: wasAtBottom);
+    if (addedToView) {
+      _scrollAfterKeyboardDismiss(newPost.postNumber);
+    } else {
+      ToastService.show(
+        S.current.post_replySent,
+        type: ToastType.success,
+        actionLabel: S.current.post_replySentAction,
+        onAction: () => _scrollToPost(newPost.postNumber),
+      );
+    }
+  }
 
+  Future<void> _handleQuotePost(Post post) async {
     String markdown = '';
     final raw = await DiscourseService().getPostRaw(post.id);
     if (raw != null && raw.trim().isNotEmpty) {
@@ -764,47 +954,7 @@ extension _UserActions on _TopicDetailPageState {
       topicId: widget.topicId,
     );
 
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = DiscourseService().getDraft(draftKey);
-
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        ToastService.show(
-          S.current.post_replySent,
-          type: ToastType.success,
-          actionLabel: S.current.post_replySentAction,
-          onAction: () => _scrollToPost(newPost.postNumber),
-        );
-      }
-    }
+    await _handleReply(post, quote: quote);
   }
 
   Future<void> _togglePostLike(Post post) async {
@@ -861,69 +1011,186 @@ extension _UserActions on _TopicDetailPageState {
       if (result == null || !mounted) return;
 
       if (result.deleted) {
-        notifier.refreshPost(post.id, preserveCooked: true);
+        final prevTopicBookmarked =
+            ref.read(topicDetailProvider(_params)).value?.bookmarked ?? false;
+        notifier.clearPostBookmarkLocally(post.id);
+        final deleteCompleted = result.deleteCompleted;
+        if (deleteCompleted != null) {
+          unawaited(
+            deleteCompleted.then((succeeded) {
+              if (succeeded || !mounted) return;
+              notifier.restorePostBookmarkLocally(
+                post,
+                previousTopicBookmarked: prevTopicBookmarked,
+              );
+            }),
+          );
+        }
       } else {
         notifier.updatePost(
           post.copyWith(
             bookmarked: true,
             bookmarkId: post.bookmarkId,
             bookmarkName: result.name,
+            clearBookmarkName: result.name == null,
             bookmarkReminderAt: result.reminderAt,
+            clearBookmarkReminderAt: result.reminderAt == null,
           ),
         );
       }
       return;
     }
 
-    try {
-      final bookmarkId = await DiscourseService().bookmarkPost(post.id);
-      if (!mounted) return;
+    if (_isBookmarking) return;
+    _isBookmarking = true;
+    HapticFeedback.lightImpact();
 
-      notifier.updatePost(
-        post.copyWith(
-          bookmarked: true,
-          bookmarkId: bookmarkId,
-          bookmarkName: null,
-          bookmarkReminderAt: null,
-        ),
-      );
-      ToastService.showSuccess(S.current.common_bookmarkAdded);
-      writeBookmarkEditTrace(
-        phase: 'post_bookmark_created',
-        traceId: traceId,
-        source: 'topic_detail_post_action',
-        message: '帖子级书签已创建，准备打开编辑面板',
+    final prevTopicBookmarked =
+        ref.read(topicDetailProvider(_params)).value?.bookmarked ?? false;
+    final bookmarkAccountContext = NotionBookmarkAutoSync.captureAccountContext(
+      ref,
+    );
+    notifier.updatePost(post.copyWith(bookmarked: true));
+
+    final int bookmarkId;
+    try {
+      bookmarkId = await DiscourseService().bookmarkPost(post.id);
+    } on DioException catch (_) {
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
+        notifier.restorePostBookmarkLocally(
+          post,
+          previousTopicBookmarked: prevTopicBookmarked,
+        );
+      }
+      return;
+    } catch (e, s) {
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
+        notifier.restorePostBookmarkLocally(
+          post,
+          previousTopicBookmarked: prevTopicBookmarked,
+        );
+        AppErrorHandler.handleUnexpected(e, s);
+      }
+      return;
+    } finally {
+      _isBookmarking = false;
+    }
+
+    if (!mounted ||
+        !NotionBookmarkAutoSync.isAccountContextValid(
+          ref,
+          bookmarkAccountContext,
+        )) {
+      return;
+    }
+
+    final createdPost = post.copyWith(
+      bookmarked: true,
+      bookmarkId: bookmarkId,
+      clearBookmarkName: true,
+      clearBookmarkReminderAt: true,
+    );
+    notifier.updatePost(createdPost);
+
+    unawaited(refreshBookmarkListCacheSilently(_providerContainer));
+    unawaited(
+      NotionBookmarkAutoSync.tryTriggerPost(
+        ref: ref,
         topicId: widget.topicId,
         postId: post.id,
-        bookmarkId: bookmarkId,
-        bookmarked: true,
-      );
+        detail: ref.read(topicDetailProvider(_params)).value,
+        post: createdPost,
+        accountContext: bookmarkAccountContext,
+      ),
+    );
 
+    writeBookmarkEditTrace(
+      phase: 'post_bookmark_created',
+      traceId: traceId,
+      source: 'topic_detail_post_action',
+      message: '帖子级书签已创建',
+      topicId: widget.topicId,
+      postId: post.id,
+      bookmarkId: bookmarkId,
+      bookmarked: true,
+    );
+
+    ToastService.show(
+      S.current.common_bookmarkAdded,
+      type: ToastType.success,
+      actionLabel: S.current.common_edit,
+      onAction: () => unawaited(
+        _openCreatedPostBookmarkSheet(
+          notifier: notifier,
+          postId: post.id,
+          bookmarkId: bookmarkId,
+          traceId: traceId,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCreatedPostBookmarkSheet({
+    required TopicDetailNotifier notifier,
+    required int postId,
+    required int bookmarkId,
+    required String traceId,
+  }) async {
+    if (!mounted) return;
+    final latestDetail = ref.read(topicDetailProvider(_params)).value;
+    final latestPost = latestDetail?.postStream.posts
+        .where((p) => p.id == postId)
+        .firstOrNull;
+    if (latestPost == null || latestPost.bookmarkId != bookmarkId) return;
+
+    try {
       final result = await showBookmarkEditSheetWithCachedNames(
         context,
         ref,
         bookmarkId: bookmarkId,
+        initialName: latestPost.bookmarkName,
+        initialReminderAt: latestPost.bookmarkReminderAt,
         traceId: traceId,
         source: 'topic_detail_post_action',
         topicId: widget.topicId,
-        postId: post.id,
+        postId: postId,
       );
       if (result == null || !mounted) return;
 
       if (result.deleted) {
-        notifier.refreshPost(post.id, preserveCooked: true);
+        final topicBookmarkedBeforeDelete =
+            ref.read(topicDetailProvider(_params)).value?.bookmarked ?? false;
+        notifier.clearPostBookmarkLocally(postId);
+        final deleteCompleted = result.deleteCompleted;
+        if (deleteCompleted != null) {
+          unawaited(
+            deleteCompleted.then((succeeded) {
+              if (succeeded || !mounted) return;
+              notifier.restorePostBookmarkLocally(
+                latestPost,
+                previousTopicBookmarked: topicBookmarkedBeforeDelete,
+              );
+            }),
+          );
+        }
       } else {
         notifier.updatePost(
-          post.copyWith(
-            bookmarked: true,
-            bookmarkId: bookmarkId,
+          latestPost.copyWith(
             bookmarkName: result.name,
+            clearBookmarkName: result.name == null,
             bookmarkReminderAt: result.reminderAt,
+            clearBookmarkReminderAt: result.reminderAt == null,
           ),
         );
       }
-    } on DioException catch (_) {
-      // 网络错误已由 ErrorInterceptor 处理
     } catch (e, s) {
       AppErrorHandler.handleUnexpected(e, s);
     }
@@ -960,177 +1227,22 @@ extension _UserActions on _TopicDetailPageState {
     );
   }
 
-  Future<void> _handleRemovePrivateMessageParticipant(
-    TopicUser participant,
-  ) async {
-    if (_removingPrivateMessageParticipantId != null ||
-        _removingPrivateMessageGroupName != null) {
-      return;
-    }
-
-    final detail = ref.read(topicDetailProvider(_params)).value;
-    if (detail == null || !detail.isPrivateMessage) return;
-
-    // 判据与面板同源:两个 details 权限位就是唯一真相
-    // (can_remove_allowed_users 已含 staff/房主 TL2+ 判定,
-    // can_remove_self_id 恒为当前用户 id),不再叠加客户端身份门槛,
-    // 否则 UI 与此处会各判一套。
-    final isSelf = participant.id == detail.canRemoveSelfId;
-    final canRemove = detail.canRemoveAllowedUsers || isSelf;
-    if (!canRemove) return;
-
-    final confirmed = await showAppDialog<bool>(
+  Future<void> _showPrivateMessageMembers() async {
+    final params = _params;
+    final left = await showAppBottomSheet<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(
-          isSelf ? context.l10n.common_exit : context.l10n.common_remove,
-        ),
-        content: Text(
-          isSelf
-              ? context.l10n.topicDetail_leavePrivateMessageConfirm
-              : context.l10n.topicDetail_removePrivateMessageParticipantConfirm(
-                  participant.username,
-                ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: Text(context.l10n.common_cancel),
-          ),
-          FilledButton(
-            key: const ValueKey('pm-participant-confirm'),
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: Text(
-              isSelf ? context.l10n.common_exit : context.l10n.common_remove,
-            ),
-          ),
-        ],
-      ),
+      isScrollControlled: true,
+      useSafeArea: true,
+      enableDrag: false,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        _membersRoute = ModalRoute.of<bool>(sheetContext);
+        return PrivateMessageMembersSheet(params: params);
+      },
     );
-    if (confirmed != true || !mounted) return;
-
-    setState(() => _removingPrivateMessageParticipantId = participant.id);
-    try {
-      await ref
-          .read(topicDetailProvider(_params).notifier)
-          .removePrivateMessageParticipant(participant);
-      if (!mounted) return;
-
-      if (isSelf) {
-        _closeRemovedPrivateMessage();
-      } else {
-        ToastService.showSuccess(
-          context.l10n.topicDetail_removedPrivateMessageParticipant(
-            participant.username,
-          ),
-        );
-      }
-    } catch (error) {
-      if (mounted) {
-        ToastService.showError(context.l10n.common_operationFailed('$error'));
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _removingPrivateMessageParticipantId = null);
-      }
-    }
-  }
-
-  /// 移除私信群组;群组没有「退出」语义,门禁只看 can_remove_allowed_users。
-  Future<void> _handleRemovePrivateMessageGroup(TopicGroup group) async {
-    if (_removingPrivateMessageParticipantId != null ||
-        _removingPrivateMessageGroupName != null) {
-      return;
-    }
-
-    final detail = ref.read(topicDetailProvider(_params)).value;
-    if (detail == null ||
-        !detail.isPrivateMessage ||
-        !detail.canRemoveAllowedUsers) {
-      return;
-    }
-
-    final confirmed = await showAppDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(context.l10n.common_remove),
-        content: Text(
-          context.l10n.topicDetail_removePrivateMessageGroupConfirm(group.name),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: Text(context.l10n.common_cancel),
-          ),
-          FilledButton(
-            key: const ValueKey('pm-group-confirm'),
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: Text(context.l10n.common_remove),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() => _removingPrivateMessageGroupName = group.name);
-    try {
-      await ref
-          .read(topicDetailProvider(_params).notifier)
-          .removePrivateMessageGroup(group);
-      if (!mounted) return;
-      ToastService.showSuccess(
-        context.l10n.topicDetail_removedPrivateMessageGroup(group.name),
-      );
-    } catch (error) {
-      if (mounted) {
-        ToastService.showError(context.l10n.common_operationFailed('$error'));
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _removingPrivateMessageGroupName = null);
-      }
-    }
-  }
-
-  /// 邀请新成员/群组加入私信。
-  Future<void> _handleInvitePrivateMessageParticipants() async {
-    final detail = ref.read(topicDetailProvider(_params)).value;
-    if (detail == null || !detail.isPrivateMessage || !detail.canInviteTo) {
-      return;
-    }
-
-    final result = await showInvitePrivateMessageDialog(context: context);
-    if (result == null || result.isEmpty || !mounted) return;
-
-    try {
-      final failed = await ref
-          .read(topicDetailProvider(_params).notifier)
-          .invitePrivateMessageParticipants(
-            usernames: result.usernames,
-            groupNames: result.groupNames,
-          );
-      if (!mounted) return;
-
-      if (failed.isEmpty) {
-        ToastService.showSuccess(context.l10n.pm_inviteSucceeded);
-      } else {
-        // 逐个提交,部分成功也已并入名单,这里只报失败的那几个。
-        ToastService.showError(
-          context.l10n.pm_invitePartiallyFailed(failed.join('、')),
-        );
-      }
-    } catch (error) {
-      if (mounted) {
-        ToastService.showError(context.l10n.common_operationFailed('$error'));
-      }
+    _membersRoute = null;
+    if (left == true && mounted && widget.topicId == params.topicId) {
+      _closeRemovedPrivateMessage();
     }
   }
 
@@ -1155,7 +1267,7 @@ extension _UserActions on _TopicDetailPageState {
       _invalidatePrivateMessageLists();
       if (archived) {
         ToastService.showSuccess(context.l10n.topicDetail_messageArchived);
-        _leavePrivateMessagePage();
+        _leaveTopicPage();
       } else {
         ToastService.showSuccess(context.l10n.topicDetail_messageMovedToInbox);
       }
@@ -1248,7 +1360,10 @@ extension _UserActions on _TopicDetailPageState {
               Navigator.pop(context);
               if (postNumber != null && postNumber > 0) {
                 unawaited(
-                  _jumpToPostInTopic(postNumber.clamp(1, detail.postsCount)),
+                  _jumpToPostInTopic(
+                    postNumber.clamp(1, detail.postsCount),
+                    coalesceExplore: true,
+                  ),
                 );
               }
             },
@@ -1292,10 +1407,6 @@ extension _UserActions on _TopicDetailPageState {
 
   /// 处理划词引用
   Future<void> _handleQuoteSelection(String selectedText, Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
     final codePayload = CodeSelectionContextTracker.instance.decodePayload(
       selectedText,
     );
@@ -1337,107 +1448,16 @@ extension _UserActions on _TopicDetailPageState {
       topicId: widget.topicId,
     );
 
-    // 预加载草稿
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = DiscourseService().getDraft(draftKey);
-
-    // 打开回复框，预填引用内容（回复给被引用的帖子）
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => _scrollToPost(newPost.postNumber),
-          );
-        }
-      }
-    }
+    await _handleReply(post, quote: quote);
   }
 
   /// 处理图片引用（quote 已在 ImageContextMenu 中构建好）
-  Future<void> _handleImageQuote(String quote, Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
-
-    // 预加载草稿
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = DiscourseService().getDraft(draftKey);
-
-    // 打开回复框，预填引用内容
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => unawaited(_jumpToPostInTopic(newPost.postNumber)),
-          );
-        }
-      }
-    }
-  }
+  Future<void> _handleImageQuote(String quote, Post post) =>
+      _handleReply(post, quote: quote);
 
   /// 当前活跃的嵌套视图 family 参数(context 定位模式带目标楼层)
   NestedTopicParams get _activeNestedParams => NestedTopicParams(
+    instanceId: _instanceId,
     topicId: widget.topicId,
     targetPostNumber: _nestedTargetPostNumber,
   );
@@ -1584,9 +1604,6 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   void _applyPostUpdate(TopicDetailNotifier notifier, PostUpdate update) {
-    // 锚定哨兵的武装(AnchorGuardSliver.arm)不在这里做:acted/revised
-    // 等走异步 refreshPost,高度变化在响应落地帧,这里武装会错帧失效。
-    // 武装点在 provider 的落地方法(_updatePostById/_applyPostUpdate)。
     switch (update.type) {
       case TopicMessageType.created:
         notifier.onNewPostCreated(update.postId);
@@ -1653,18 +1670,15 @@ extension _UserActions on _TopicDetailPageState {
 
   /// 整流刷新(reload_topic refresh_stream / 积压坍缩)落地后按锚点重定位。
   ///
-  /// 与手动刷新 [_handleRefresh] 对齐：刷新只替换数据而不重定位时，
-  /// center 由陈旧的 initialCenterPostNumber（初次定位楼层，阅读中不
-  /// 更新）计算，大概率错锚到新窗口首/末帖 —— 视口被甩到窗口边缘，
-  /// eyeline 随即上报错误楼层，进度条跳到顶部/底部，跳幅是窗口偏移
-  /// 量而非实际阅读位移。state 落地与 prepareRefresh 的标脏在同一
-  /// 微任务链内，合并为一帧 build，错锚帧不会上屏。
+  /// 与手动刷新 [_handleRefresh] 对齐，替换加载窗口时发起新的首帧
+  /// 索引定位。state 落地与 prepareRefresh 的标脏在同一微任务链内，
+  /// 列表重建按当前阅读楼层定位，避免沿用旧窗口的像素偏移。
   Future<void> _reloadStreamKeepingViewport(
     TopicDetailNotifier notifier,
     int anchor,
   ) async {
-    await notifier.refreshWithPostNumber(anchor);
-    if (!mounted) return;
+    final applied = await notifier.refreshWithPostNumber(anchor);
+    if (!mounted || !applied || _controller.progressLoad.value != null) return;
     final updated = ref.read(topicDetailProvider(_params)).value;
     if (updated == null) return;
     // 刷新在途(网络往返)期间用户可能已继续滚动:落地时重取当前位置,
@@ -1684,9 +1698,11 @@ extension _UserActions on _TopicDetailPageState {
 
   /// 切换嵌套视图
   void _toggleNestedView() {
+    _cancelReadingJump();
     if (_isNestedView) {
       setState(() {
         _isNestedView = false;
+        _nestedReadingSession.enabled = false;
         _nestedAutoEnabled = false;
         _nestedTargetPostNumber = null;
       });
@@ -1702,6 +1718,10 @@ extension _UserActions on _TopicDetailPageState {
         notifier.isTopLevelMode;
     setState(() {
       _isNestedView = true;
+      _nestedReadingSession.enabled = true;
+      // 手动切到树形视图时加载完整话题，不沿用进入平铺页时的初始跳转楼层进入局部上下文模式
+      _nestedTargetPostNumber = null;
+      _nestedReadingSession.contextTarget = null;
       // 手动开启:失败时显示错误页可重试,不做静默回落
       _nestedAutoEnabled = false;
     });

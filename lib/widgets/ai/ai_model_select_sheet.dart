@@ -1,12 +1,14 @@
+import '../../theme/app_colors.dart';
+
+import 'package:common_ui/common_ui.dart';
 import 'package:ai_model_manager/ai_model_manager.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 
 import '../../l10n/s.dart';
 import '../../utils/dialog_utils.dart';
-import '../common/app_bottom_sheet.dart';
 
 /// 弹出模型选择 sheet
 ///
@@ -79,37 +81,35 @@ class _AiModelSelectSheetState extends ConsumerState<_AiModelSelectSheet> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: TextField(
-              controller: _searchController,
-              autofocus: false,
-              onChanged: (value) => setState(() => _query = value),
-              decoration: InputDecoration(
-                hintText: context.l10n.ai_modelSearchHint,
-                prefixIcon: Icon(
-                  Symbols.search_rounded,
-                  size: 20,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-                suffixIcon: _query.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Symbols.close_rounded, size: 18),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() => _query = '');
-                        },
-                      ),
-                filled: true,
-                fillColor: theme.colorScheme.surfaceContainerHigh,
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide.none,
+            child: InputFieldShell(
+              color: theme.colorScheme.surfaceContainerHigh,
+              child: TextField(
+                controller: _searchController,
+                autofocus: false,
+                onChanged: (value) => setState(() => _query = value),
+                textAlignVertical: TextAlignVertical.center,
+                decoration: InputDecoration(
+                  hintText: context.l10n.ai_modelSearchHint,
+                  prefixIcon: Icon(
+                    Symbols.search_rounded,
+                    size: 20,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Symbols.close_rounded, size: 18),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _query = '');
+                          },
+                        ),
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
                 ),
               ),
             ),
@@ -268,9 +268,11 @@ class _AiModelSelectSheetState extends ConsumerState<_AiModelSelectSheet> {
                     horizontal: 8,
                     vertical: 3,
                   ),
-                  decoration: BoxDecoration(
+                  decoration: ShapeDecoration(
                     color: theme.colorScheme.surfaceContainerHigh,
-                    borderRadius: BorderRadius.circular(999),
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: context.shapes.borderRadius(999),
+                    ),
                   ),
                   child: Text(
                     context.l10n.ai_modelFavoriteSortHint,
@@ -397,18 +399,24 @@ class _AiModelSelectSheetState extends ConsumerState<_AiModelSelectSheet> {
                 : Colors.transparent;
             return Material(
               color: background,
-              borderRadius: BorderRadius.circular(14),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(14),
+              ),
               child: InkWell(
                 onTap: () => _scrollController.scrollToIndex(
                   index,
                   preferPosition: AutoScrollPosition.begin,
                   duration: const Duration(milliseconds: 280),
                 ),
-                borderRadius: BorderRadius.circular(14),
+                customBorder: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(14),
+                ),
                 child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: borderColor),
+                  decoration: ShapeDecoration(
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: context.shapes.borderRadius(14),
+                      side: BorderSide(color: borderColor),
+                    ),
                   ),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -504,7 +512,9 @@ class _ModelRow extends StatelessWidget {
       color: isCurrent
           ? theme.colorScheme.primaryContainer.withValues(alpha: 0.5)
           : Colors.transparent,
-      borderRadius: BorderRadius.circular(12),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(12),
+      ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
@@ -512,7 +522,9 @@ class _ModelRow extends StatelessWidget {
             Expanded(
               child: InkWell(
                 onTap: () => Navigator.of(context).pop(item),
-                borderRadius: BorderRadius.circular(10),
+                customBorder: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(10),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Row(
@@ -558,7 +570,7 @@ class _ModelRow extends StatelessWidget {
                                     _CapabilityBadge(
                                       icon: Symbols.image_rounded,
                                       label: 'image',
-                                      color: const Color(0xFFEA580C),
+                                      color: context.appColors.orange,
                                     ),
                                   if (item.model.input.contains(Modality.image))
                                     _CapabilityBadge(
@@ -600,7 +612,9 @@ class _ModelRow extends StatelessWidget {
                   ? context.l10n.ai_modelFavoriteRemove
                   : context.l10n.ai_modelFavoriteAdd,
               onPressed: onToggleFavorite,
-              icon: Icon(Symbols.favorite_rounded, fill: isFavorite ? 1 : 0,
+              icon: Icon(
+                Symbols.favorite_rounded,
+                fill: isFavorite ? 1 : 0,
                 size: 20,
                 color: isFavorite
                     ? theme.colorScheme.error
@@ -611,7 +625,7 @@ class _ModelRow extends StatelessWidget {
               Icon(
                 Symbols.check_circle_rounded,
                 size: 20,
-                color: theme.colorScheme.primary,
+                color: context.emphasis.selected,
               ),
             ],
           ],
@@ -636,9 +650,11 @@ class _CapabilityBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(4),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(4),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,

@@ -1,4 +1,15 @@
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+
+plugins {
+    id("org.jetbrains.kotlin.android") apply false
+}
+
+apply(from = "gradle/cargokit_compat.gradle")
+apply(from = "gradle/kotlin_compat.gradle")
+apply(from = "gradle/compile_sdk_compat.gradle")
+
 allprojects {
+    apply(from = rootProject.file("gradle/legacy-process.gradle"))
     repositories {
         google()
         mavenCentral()
@@ -16,6 +27,16 @@ subprojects {
     val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 
+    // 跨盘插件源码无法相对 Android 工程写入 Kotlin 增量缓存。
+    // 等各插件注册完编译任务，再覆盖 KGP 给任务设置的默认值。
+    if (projectDir.toPath().root != rootDir.toPath().root) {
+        gradle.projectsEvaluated {
+            tasks.withType<KotlinCompile>().configureEach {
+                incremental = false
+            }
+        }
+    }
+
     // 统一所有插件子项目的 Java/Kotlin 编译目标为 17，匹配 Kotlin 2.2 默认 JVM target。
     // 解决部分插件（如 flutter_avif_android 声明 Java 11、audio_session 声明 Kotlin 11）导致的
     // "Inconsistent JVM Target Compatibility" 构建失败。
@@ -24,6 +45,20 @@ subprojects {
         // 1. 通过反射修改 android extension 的 compileOptions，避免 AGP import 依赖
         extensions.findByName("android")?.let { androidExt ->
             try {
+                // Android 库使用至少与宿主相同的编译 SDK，避免旧插件声明
+                // compileSdk 31 与 Flutter 引入的新 AndroidX AAR 要求冲突。
+                val appAndroid = rootProject.findProject(":app")
+                    ?.extensions?.findByName("android")
+                val appSdk = appAndroid?.javaClass?.getMethod("getCompileSdkVersion")
+                    ?.invoke(appAndroid) as? String
+                val librarySdk = androidExt.javaClass.getMethod("getCompileSdkVersion")
+                    .invoke(androidExt) as? String
+                val appSdkLevel = appSdk?.removePrefix("android-")?.toIntOrNull()
+                val librarySdkLevel = librarySdk?.removePrefix("android-")?.toIntOrNull()
+                if (appSdkLevel != null && librarySdkLevel != null && librarySdkLevel < appSdkLevel) {
+                    androidExt.javaClass.getMethod("compileSdkVersion", String::class.java)
+                        .invoke(androidExt, appSdk)
+                }
                 val compileOptions = androidExt.javaClass
                     .getMethod("getCompileOptions")
                     .invoke(androidExt)

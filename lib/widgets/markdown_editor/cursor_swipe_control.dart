@@ -13,25 +13,33 @@ library;
 
 import 'dart:async';
 
+import 'package:common_ui/common_ui.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:app_icons/app_icons.dart';
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../l10n/s.dart';
+import 'composer_action_menu.dart';
 
 class CursorSwipeControl extends StatefulWidget {
   const CursorSwipeControl({
     super.key,
     this.onMove,
+    this.onMoveVertical,
     this.onPointerStart,
     this.onPointerMove,
     this.onPointerEnd,
-  }) : assert(onMove != null || onPointerStart != null,
-            '步进(onMove)与指针(onPointer*)模式二选一');
+  }) : assert(
+         onMove != null || onPointerStart != null,
+         '步进(onMove)与指针(onPointer*)模式二选一',
+       );
 
   /// 步进模式(水平):每步 [dir] = ±1,[extend] = 选择开关态。
   final void Function(int dir, {required bool extend})? onMove;
+  final void Function(int dir, {required bool extend})? onMoveVertical;
 
   /// 指针模式(二维虚拟指针):按下起步,返回 false = 编辑器无光标,
   /// 本次拖动忽略。与 [onPointerMove]/[onPointerEnd] 成组。
@@ -48,13 +56,30 @@ class CursorSwipeControl extends StatefulWidget {
 
 /// 按下即宣称胜出的 pan:滑钮区域内手势独占,外层同向识别器
 /// (页面左滑预览/返回手势)按不进竞技场。
+///
+/// 由于已在按下瞬间进入 accepted 态，系统发来 [PointerCancelEvent] 时
+/// 父类会派发 [onEnd] 而非 [onCancel]；通过 [endedByCancel] 区分取消态，
+/// 避免手势被系统打断时误判成单击弹菜单或切换选择模式。
 class _EagerPanGestureRecognizer extends PanGestureRecognizer {
   _EagerPanGestureRecognizer({super.debugOwner});
 
+  bool endedByCancel = false;
+
   @override
   void addAllowedPointer(PointerDownEvent event) {
+    endedByCancel = false;
     super.addAllowedPointer(event);
     resolve(GestureDisposition.accepted);
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event is PointerDownEvent || event is PointerUpEvent) {
+      endedByCancel = false;
+    } else if (event is PointerCancelEvent) {
+      endedByCancel = true;
+    }
+    super.handleEvent(event);
   }
 }
 
@@ -119,11 +144,15 @@ class _CursorSwipeControlState extends State<CursorSwipeControl> {
           child: IgnorePointer(
             child: Material(
               color: scheme.inverseSurface,
-              borderRadius: BorderRadius.circular(8),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(8),
+              ),
               elevation: 2,
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
                 child: Text(
                   text,
                   style: TextStyle(
@@ -146,8 +175,12 @@ class _CursorSwipeControlState extends State<CursorSwipeControl> {
   }
 
   void _removeHint() {
-    _hint?.remove();
+    final hint = _hint;
     _hint = null;
+    if (hint != null) {
+      hint.remove();
+      hint.dispose();
+    }
   }
 
   void _consume(String key, int left) {
@@ -160,7 +193,12 @@ class _CursorSwipeControlState extends State<CursorSwipeControl> {
     _moved = false;
     _pointerLive = false;
     if (_moveHintLeft > 0) {
-      _showHint('滑动移动光标 · 单击切换选择');
+      final l10n = context.l10n;
+      _showHint(
+        widget.onMoveVertical != null
+            ? l10n.composer_cursorHintMenu
+            : l10n.composer_cursorHintSelect,
+      );
       _moveHintLeft--;
       _consume(_kMoveHintKey, _moveHintLeft);
     }
@@ -199,15 +237,22 @@ class _CursorSwipeControlState extends State<CursorSwipeControl> {
     }
   }
 
-  void _onDragEnd() {
-    if (!_moved) {
+  void _onDragEnd({required bool cancelled}) {
+    if (!cancelled && !_moved) {
+      if (widget.onMoveVertical != null) {
+        _removeHint();
+        _showCursorMenu();
+        return;
+      }
       // 未越过 tapSlop = 单击:切换选择模式
       _removeHint();
       setState(() => _selecting = !_selecting);
       HapticFeedback.selectionClick();
       if (_selecting && _selectHintLeft > 0) {
-        _showHint('选择模式:滑动即选择文本',
-            autoHide: const Duration(milliseconds: 1800));
+        _showHint(
+          context.l10n.composer_cursorHintSelecting,
+          autoHide: const Duration(milliseconds: 1800),
+        );
         _selectHintLeft--;
         _consume(_kSelectHintKey, _selectHintLeft);
       }
@@ -218,56 +263,122 @@ class _CursorSwipeControlState extends State<CursorSwipeControl> {
       _pointerLive = false;
       widget.onPointerEnd?.call();
     }
-    if (mounted) setState(() => _dragging = false);
+    if (mounted && _dragging) setState(() => _dragging = false);
+  }
+
+  Future<void> _showCursorMenu() async {
+    final l10n = context.l10n;
+    final entries = [
+      (l10n.composer_cursorLeft, Icons.arrow_back_rounded),
+      (l10n.composer_cursorRight, Icons.arrow_forward_rounded),
+      (l10n.composer_cursorUp, Icons.arrow_upward_rounded),
+      (l10n.composer_cursorDown, Icons.arrow_downward_rounded),
+      (l10n.composer_cursorSelect, Icons.select_all_rounded),
+    ];
+    final picked = await showComposerActionMenu<int>(
+      context: context,
+      items: [
+        for (var i = 0; i < entries.length; i++)
+          PopupMenuItem(
+            value: i,
+            child: Row(
+              children: [
+                Icon(entries[i].$2, size: 20),
+                const SizedBox(width: 12),
+                Expanded(child: Text(entries[i].$1)),
+                if (i == 4 && _selecting)
+                  Icon(
+                    Icons.check,
+                    size: 18,
+                    color: context.emphasis.selected,
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+    if (!mounted || picked == null) return;
+    if (picked < 2) {
+      widget.onMove?.call(picked == 0 ? -1 : 1, extend: _selecting);
+    } else if (picked < 4) {
+      widget.onMoveVertical?.call(picked == 2 ? -1 : 1, extend: _selecting);
+    } else {
+      setState(() => _selecting = !_selecting);
+      HapticFeedback.selectionClick();
+      if (_selecting && _selectHintLeft > 0) {
+        _showHint(
+          context.l10n.composer_cursorHintSelecting,
+          autoHide: const Duration(milliseconds: 1800),
+        );
+        _selectHintLeft--;
+        _consume(_kSelectHintKey, _selectHintLeft);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final active = _dragging || _selecting;
+    final l10n = context.l10n;
+    final hasMenu = widget.onMoveVertical != null;
     // 单控件单识别器:按下即独占(外层左滑预览抢不走);位移 < 阈值
-    // 的按放 = 单击切换选择模式;越过阈值 = 拖动(移动/扩选)
+    // 的按放 = 单击打开菜单或切换选择模式;越过阈值 = 拖动(移动/扩选)
     return RawGestureDetector(
       behavior: HitTestBehavior.opaque,
       gestures: {
         _EagerPanGestureRecognizer:
             GestureRecognizerFactoryWithHandlers<_EagerPanGestureRecognizer>(
-          () => _EagerPanGestureRecognizer(debugOwner: this),
-          (r) {
-            r
-              ..onDown = ((_) => _onDown())
-              ..onUpdate = _onDragUpdate
-              ..onEnd = ((_) => _onDragEnd())
-              ..onCancel = _onDragEnd;
-          },
-        ),
+              () => _EagerPanGestureRecognizer(debugOwner: this),
+              (r) {
+                r
+                  ..gestureSettings = MediaQuery.maybeGestureSettingsOf(context)
+                  ..onDown = ((_) => _onDown())
+                  ..onUpdate = _onDragUpdate
+                  ..onEnd = ((_) => _onDragEnd(cancelled: r.endedByCancel))
+                  ..onCancel = (() => _onDragEnd(cancelled: true));
+              },
+            ),
       },
       // 不用 Tooltip:其长按触发与「按住拖动」手势冲突(按住先弹提示,
       // 拖不起来)。说明留给 Semantics(无障碍)。
       child: Semantics(
-        label: _selecting ? '选择模式:滑动选择文本,单击退出' : '按住滑动移动光标,单击进入选择模式',
+        button: true,
+        onTap: hasMenu ? _showCursorMenu : null,
+        label: _selecting
+            ? (hasMenu
+                  ? l10n.composer_cursorSemanticsSelectingMenu
+                  : l10n.composer_cursorSemanticsSelecting)
+            : (hasMenu
+                  ? l10n.composer_cursorSemanticsMenu
+                  : l10n.composer_cursorSemantics),
         child: Container(
           key: const ValueKey('cursor-swipe-knob'),
-          width: 44,
-          height: 36,
+          width: 36,
+          height: 30,
           alignment: Alignment.center,
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: active
-                ? scheme.primary.withValues(alpha: _dragging ? 0.18 : 0.12)
+                ? context.emphasis.accent.withValues(
+                    alpha: _dragging ? 0.18 : 0.12,
+                  )
                 : Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(11),
+            ),
           ),
           child: _selecting
               ? Icon(
                   Symbols.text_select_start_rounded,
-                  size: 20,
-                  color: scheme.primary,
+                  size: 18,
+                  color: context.emphasis.accent,
                 )
               : FaIcon(
                   FontAwesomeIcons.iCursor,
-                  size: 19,
-                  color:
-                      active ? scheme.primary : scheme.onSurfaceVariant,
+                  size: 16,
+                  color: active
+                      ? context.emphasis.selected
+                      : scheme.onSurfaceVariant,
                 ),
         ),
       ),
@@ -291,9 +402,7 @@ TextSelection? moveTextSelectionByGrapheme(
   final from = sel.extentOffset;
   final int to;
   if (dir < 0) {
-    to = from <= 0
-        ? 0
-        : from - text.substring(0, from).characters.last.length;
+    to = from <= 0 ? 0 : from - text.substring(0, from).characters.last.length;
   } else {
     to = from >= text.length
         ? text.length

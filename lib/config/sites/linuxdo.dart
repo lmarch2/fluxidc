@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../site_customization.dart';
 import '../../plugins/character_counts/character_counts_plugin.dart';
 import '../../plugins/reply_cost/reply_cost_plugin.dart';
@@ -10,6 +10,10 @@ final linuxdoCustomization = SiteCustomization(
   avatarGlowRules: [
     AvatarGlowRule(
       primaryGroupName: 'g-merchant',
+      glowColor: Color(0xFFF5BF03),
+    ),
+    AvatarGlowRule(
+      primaryGroupName: 'g-merchant2',
       glowColor: Color(0xFFF5BF03),
     ),
     AvatarGlowRule(

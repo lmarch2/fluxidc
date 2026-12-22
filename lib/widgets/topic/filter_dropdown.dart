@@ -1,12 +1,15 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../providers/topic_list/filter_provider.dart';
 import '../../providers/topic_list/sort_provider.dart';
 import '../../providers/topic_list/tab_state_provider.dart';
 import '../../providers/message_bus/topic_tracking_providers.dart';
 import 'sort_and_tags_bar.dart';
+
 import 'package:common_ui/common_ui.dart';
+
 import '../../l10n/s.dart';
 
 /// 下拉样式
@@ -33,54 +36,95 @@ class FilterDropdown extends ConsumerWidget {
     this.style = DropdownStyle.normal,
   });
 
+  /// 仅供测试：观测 FilterDropdown build 次数。
+  @visibleForTesting
+  static VoidCallback? debugOnBuild;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    assert(() {
+      debugOnBuild?.call();
+      return true;
+    }());
     final colorScheme = Theme.of(context).colorScheme;
 
-    // 读取追踪状态计数
-    final trackingNotifier = ref.watch(topicTrackingStateProvider.notifier);
-    final categoryId = ref.watch(currentTabCategoryIdProvider);
-    // watch state 本身以触发 rebuild
-    ref.watch(topicTrackingStateProvider);
-    final newCount = isLoggedIn ? trackingNotifier.countNew(categoryId: categoryId) : 0;
-    final unreadCount = isLoggedIn ? trackingNotifier.countUnread(categoryId: categoryId) : 0;
-
-    /// 获取筛选选项的显示文本（带计数）
-    String optionLabel(TopicListFilter filter, String baseLabel) {
-      final count = _countForFilter(filter, newCount, unreadCount);
-      if (count > 0) return '$baseLabel ($count)';
-      return baseLabel;
-    }
+    // 精准 .select 仅订阅当前按钮真实展示所需的计数；未登录或不展示计数的筛选模式不订阅。
+    final needsButtonCount =
+        isLoggedIn &&
+        (currentFilter == TopicListFilter.newTopics ||
+            currentFilter == TopicListFilter.unread);
+    final categoryId = needsButtonCount
+        ? ref.watch(currentTabCategoryIdProvider)
+        : null;
+    final buttonCount = needsButtonCount
+        ? ref.watch(
+            topicTrackingCountsProvider(categoryId).select(
+              (counts) => _countForFilter(
+                currentFilter,
+                counts.newCount,
+                counts.unreadCount,
+              ),
+            ),
+          )
+        : 0;
 
     /// 获取当前筛选按钮的显示文本（带计数）
     String buttonLabel() {
       final base = filterLabel(currentFilter);
-      final count = _countForFilter(currentFilter, newCount, unreadCount);
-      if (count > 0) return '$base ($count)';
+      if (buttonCount > 0) return '$base ($buttonCount)';
       return base;
     }
 
     return SwipeDismissiblePopupMenuButton<TopicListFilter>(
       onSelected: onFilterChanged,
       offset: const Offset(0, 36),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedSuperellipseBorder(borderRadius: context.shapes.borderRadius(12)),
       tooltip: S.current.topic_filterTooltip(filterLabel(currentFilter)),
       itemBuilder: (context) {
+        final menuCategoryId = isLoggedIn
+            ? ref.read(currentTabCategoryIdProvider)
+            : null;
+        final menuCounts = isLoggedIn
+            ? ref.read(topicTrackingCountsProvider(menuCategoryId))
+            : (newCount: 0, unreadCount: 0);
+
+        String optionLabel(TopicListFilter filter, String baseLabel) {
+          final count = _countForFilter(
+            filter,
+            menuCounts.newCount,
+            menuCounts.unreadCount,
+          );
+          if (count > 0) return '$baseLabel ($count)';
+          return baseLabel;
+        }
+
         return filterOptions
-            .where((option) => isLoggedIn || (option.$1 != TopicListFilter.newTopics && option.$1 != TopicListFilter.unread && option.$1 != TopicListFilter.unseen))
-            .map((option) => PopupMenuItem<TopicListFilter>(
-                  value: option.$1,
-                  child: Row(
-                    children: [
-                      if (option.$1 == currentFilter)
-                        Icon(Symbols.check_rounded, size: 16, color: colorScheme.primary)
-                      else
-                        const SizedBox(width: 16),
-                      const SizedBox(width: 8),
-                      Text(optionLabel(option.$1, option.$2)),
-                    ],
-                  ),
-                ))
+            .where(
+              (option) =>
+                  isLoggedIn ||
+                  (option.$1 != TopicListFilter.newTopics &&
+                      option.$1 != TopicListFilter.unread &&
+                      option.$1 != TopicListFilter.unseen),
+            )
+            .map(
+              (option) => PopupMenuItem<TopicListFilter>(
+                value: option.$1,
+                child: Row(
+                  children: [
+                    if (option.$1 == currentFilter)
+                      Icon(
+                        Symbols.check_rounded,
+                        size: 16,
+                        color: context.emphasis.selected,
+                      )
+                    else
+                      const SizedBox(width: 16),
+                    const SizedBox(width: 8),
+                    Text(optionLabel(option.$1, option.$2)),
+                  ],
+                ),
+              ),
+            )
             .toList();
       },
       child: style == DropdownStyle.compact
@@ -90,7 +134,11 @@ class FilterDropdown extends ConsumerWidget {
   }
 
   /// 根据筛选类型返回对应计数
-  static int _countForFilter(TopicListFilter filter, int newCount, int unreadCount) {
+  static int _countForFilter(
+    TopicListFilter filter,
+    int newCount,
+    int unreadCount,
+  ) {
     switch (filter) {
       case TopicListFilter.newTopics:
         return newCount + unreadCount;
@@ -104,9 +152,11 @@ class FilterDropdown extends ConsumerWidget {
   Widget _buildNormalChild(ColorScheme colorScheme, String label) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(8),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: UiShapes.current.borderRadius(8),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -120,7 +170,11 @@ class FilterDropdown extends ConsumerWidget {
             ),
           ),
           const SizedBox(width: 2),
-          Icon(Symbols.arrow_drop_down_rounded, size: 18, color: colorScheme.onSurfaceVariant),
+          Icon(
+            Symbols.arrow_drop_down_rounded,
+            size: 18,
+            color: colorScheme.onSurfaceVariant,
+          ),
         ],
       ),
     );
@@ -132,14 +186,15 @@ class FilterDropdown extends ConsumerWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Symbols.filter_list_rounded, size: 18, color: colorScheme.onSurfaceVariant),
+          Icon(
+            Symbols.filter_list_rounded,
+            size: 18,
+            color: colorScheme.onSurfaceVariant,
+          ),
           const SizedBox(width: 2),
           Text(
             label,
-            style: TextStyle(
-              fontSize: 12,
-              color: colorScheme.onSurfaceVariant,
-            ),
+            style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
           ),
         ],
       ),
@@ -179,7 +234,7 @@ class OrderDropdown extends StatelessWidget {
         }
       },
       offset: const Offset(0, 36),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedSuperellipseBorder(borderRadius: context.shapes.borderRadius(12)),
       tooltip: S.current.topic_sortTooltip(currentOrder.label),
       itemBuilder: (context) {
         return TopicSortOrder.values.map((order) {
@@ -189,7 +244,11 @@ class OrderDropdown extends StatelessWidget {
             child: Row(
               children: [
                 if (isSelected)
-                  Icon(Symbols.check_rounded, size: 16, color: colorScheme.primary)
+                  Icon(
+                    Symbols.check_rounded,
+                    size: 16,
+                    color: context.emphasis.selected,
+                  )
                 else
                   const SizedBox(width: 16),
                 const SizedBox(width: 8),
@@ -197,9 +256,11 @@ class OrderDropdown extends StatelessWidget {
                 // 当前选中的非默认项显示方向箭头
                 if (isSelected && order != TopicSortOrder.defaultOrder)
                   Icon(
-                    ascending ? Symbols.arrow_upward_rounded : Symbols.arrow_downward_rounded,
+                    ascending
+                        ? Symbols.arrow_upward_rounded
+                        : Symbols.arrow_downward_rounded,
                     size: 14,
-                    color: colorScheme.primary,
+                    color: context.emphasis.selected,
                   ),
               ],
             ),
@@ -207,19 +268,25 @@ class OrderDropdown extends StatelessWidget {
         }).toList();
       },
       child: style == DropdownStyle.compact
-          ? _buildCompactChild(colorScheme, isActive)
-          : _buildNormalChild(colorScheme, isActive),
+          ? _buildCompactChild(context, colorScheme, isActive)
+          : _buildNormalChild(context, colorScheme, isActive),
     );
   }
 
-  Widget _buildNormalChild(ColorScheme colorScheme, bool isActive) {
+  Widget _buildNormalChild(
+    BuildContext context,
+    ColorScheme colorScheme,
+    bool isActive,
+  ) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: isActive
             ? colorScheme.primaryContainer.withValues(alpha: 0.3)
             : colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(8),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: UiShapes.current.borderRadius(8),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -229,24 +296,34 @@ class OrderDropdown extends StatelessWidget {
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w500,
-              color: isActive ? colorScheme.primary : colorScheme.onSurface,
+              color: isActive ? context.emphasis.selected : colorScheme.onSurface,
             ),
           ),
           const SizedBox(width: 2),
           if (isActive)
             Icon(
-              ascending ? Symbols.arrow_upward_rounded : Symbols.arrow_downward_rounded,
+              ascending
+                  ? Symbols.arrow_upward_rounded
+                  : Symbols.arrow_downward_rounded,
               size: 14,
-              color: colorScheme.primary,
+              color: context.emphasis.selected,
             )
           else
-            Icon(Symbols.arrow_drop_down_rounded, size: 18, color: colorScheme.onSurfaceVariant),
+            Icon(
+              Symbols.arrow_drop_down_rounded,
+              size: 18,
+              color: colorScheme.onSurfaceVariant,
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildCompactChild(ColorScheme colorScheme, bool isActive) {
+  Widget _buildCompactChild(
+    BuildContext context,
+    ColorScheme colorScheme,
+    bool isActive,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
       child: Row(
@@ -255,21 +332,22 @@ class OrderDropdown extends StatelessWidget {
           Icon(
             Symbols.sort_rounded,
             size: 18,
-            color: isActive ? colorScheme.primary : colorScheme.onSurfaceVariant,
+            color: isActive
+                ? context.emphasis.selected
+                : colorScheme.onSurfaceVariant,
           ),
           if (isActive) ...[
             const SizedBox(width: 2),
             Text(
               currentOrder.label,
-              style: TextStyle(
-                fontSize: 12,
-                color: colorScheme.primary,
-              ),
+              style: TextStyle(fontSize: 12, color: context.emphasis.selected),
             ),
             Icon(
-              ascending ? Symbols.arrow_upward_rounded : Symbols.arrow_downward_rounded,
+              ascending
+                  ? Symbols.arrow_upward_rounded
+                  : Symbols.arrow_downward_rounded,
               size: 12,
-              color: colorScheme.primary,
+              color: context.emphasis.selected,
             ),
           ],
         ],
@@ -310,7 +388,7 @@ class NewSubsetDropdown extends StatelessWidget {
     return SwipeDismissiblePopupMenuButton<NewSubset>(
       onSelected: onSubsetChanged,
       offset: const Offset(0, 36),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedSuperellipseBorder(borderRadius: context.shapes.borderRadius(12)),
       tooltip: _shortLabel(currentSubset),
       itemBuilder: (context) {
         return NewSubset.values.map((subset) {
@@ -320,7 +398,11 @@ class NewSubsetDropdown extends StatelessWidget {
             child: Row(
               children: [
                 if (isSelected)
-                  Icon(Symbols.check_rounded, size: 16, color: colorScheme.primary)
+                  Icon(
+                    Symbols.check_rounded,
+                    size: 16,
+                    color: context.emphasis.selected,
+                  )
                 else
                   const SizedBox(width: 16),
                 const SizedBox(width: 8),
@@ -331,19 +413,25 @@ class NewSubsetDropdown extends StatelessWidget {
         }).toList();
       },
       child: compact
-          ? _buildCompactChild(colorScheme, isActive)
-          : _buildNormalChild(colorScheme, isActive),
+          ? _buildCompactChild(context, colorScheme, isActive)
+          : _buildNormalChild(context, colorScheme, isActive),
     );
   }
 
-  Widget _buildNormalChild(ColorScheme colorScheme, bool isActive) {
+  Widget _buildNormalChild(
+    BuildContext context,
+    ColorScheme colorScheme,
+    bool isActive,
+  ) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: isActive
             ? colorScheme.primaryContainer.withValues(alpha: 0.3)
             : colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(8),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: UiShapes.current.borderRadius(8),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -357,13 +445,21 @@ class NewSubsetDropdown extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 2),
-          Icon(Symbols.arrow_drop_down_rounded, size: 18, color: colorScheme.onSurfaceVariant),
+          Icon(
+            Symbols.arrow_drop_down_rounded,
+            size: 18,
+            color: colorScheme.onSurfaceVariant,
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildCompactChild(ColorScheme colorScheme, bool isActive) {
+  Widget _buildCompactChild(
+    BuildContext context,
+    ColorScheme colorScheme,
+    bool isActive,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
       child: Row(

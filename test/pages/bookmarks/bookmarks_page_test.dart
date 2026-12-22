@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/l10n/slang/strings.g.dart';
@@ -8,18 +7,23 @@ import 'package:fluxdo/models/category.dart';
 import 'package:fluxdo/models/topic.dart';
 import 'package:fluxdo/navigation/nav_action_bus.dart';
 import 'package:fluxdo/pages/bookmarks_page.dart';
+import 'package:fluxdo/pages/bookmarks/bookmarks_models.dart';
 import 'package:fluxdo/pages/topics_page.dart';
 import 'package:fluxdo/providers/bookmark_name_suggestions_provider.dart';
 import 'package:fluxdo/providers/bookmarks_reconciler.dart';
 import 'package:fluxdo/providers/bookmarks_repository.dart';
 import 'package:fluxdo/providers/category_provider.dart';
+import 'package:fluxdo/providers/cloud_bookmark_providers.dart';
+import 'package:fluxdo/providers/preferences_provider.dart';
 import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/providers/user_content_providers.dart';
 import 'package:fluxdo/services/local_notification_service.dart';
+import 'package:fluxdo/services/webdav/webdav_config.dart';
 import 'package:fluxdo/storage/bookmark_cache_dao.dart';
 import 'package:fluxdo/utils/platform_utils.dart';
 import 'package:fluxdo/widgets/bookmark/bookmarks_list_content.dart';
 import 'package:fluxdo/widgets/bookmark/bookmarks_workspace_tab_bar.dart';
+import 'package:fluxdo/widgets/common/emoji_text.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../storage/bookmark_hive_test_support.dart';
@@ -122,6 +126,10 @@ Future<ProviderContainer> _createContainer({
       ),
       bookmarksRepositoryProvider.overrideWithValue(repo),
       currentUsernameProvider.overrideWith((ref) async => 'test_user'),
+      cloudBookmarksProvider.overrideWithBuild(
+        (_, _) => const CloudBookmarkStoreState(),
+      ),
+      webDavConfigProvider.overrideWithBuild((_, _) => const WebDavConfig()),
       bookmarkRawPageLoaderProvider.overrideWithValue(
         (_) async => BookmarkPageParseResult(
           topics: const [],
@@ -150,6 +158,21 @@ Future<ProviderContainer> _createContainerForWidgetTest(
     () => _createContainer(suggestionRequests: suggestionRequests),
   ))!;
   ProviderSubscription<AsyncValue<List<Topic>>>? sub;
+  // 初始化或断言失败也先卸载页面，让延迟清理在容器仍存活时完成。
+  // 此回调后注册，先于 repository 和 Hive 存储的清理执行。
+  addTearDown(() async {
+    try {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(Duration.zero);
+      await tester.pumpAndSettle();
+    } finally {
+      try {
+        sub?.close();
+      } finally {
+        container.dispose();
+      }
+    }
+  });
   await tester.runAsync(() async {
     sub = container.listen<AsyncValue<List<Topic>>>(
       bookmarksProvider,
@@ -160,7 +183,6 @@ Future<ProviderContainer> _createContainerForWidgetTest(
         .read(bookmarkNameSuggestionsProvider.notifier)
         .ensureLoaded();
   });
-  addTearDown(() => sub?.close());
   return container;
 }
 
@@ -170,12 +192,21 @@ Future<void> _pumpPage(WidgetTester tester) async {
   }
 }
 
-Finder _findBookmarkInList(String title) {
+Finder _findBookmarkInList(Topic topic) {
+  // 自绘卡片没有标题 Text，使用与生产代码一致的书签身份。
   return find.descendant(
     of: find.byType(BookmarksListContent),
-    matching: find.text(title),
+    matching: find.byKey(ValueKey(bookmarkTopicIdentity(topic))),
   );
 }
+
+final _alphaBookmark = _bookmarkTopic(
+  topicId: 1,
+  bookmarkId: 101,
+  title: 'Alpha',
+  bookmarkName: 'image',
+  bookmarkableType: 'Post',
+);
 
 Finder _findWorkspaceTab(String title) {
   return find.descendant(
@@ -184,8 +215,72 @@ Finder _findWorkspaceTab(String title) {
   );
 }
 
+// Widget 测试的不变量检查早于 addTearDown，必须在测试体退出前
+// 卸载页面并处理 disposeDeferred 的事件队列任务。
+void _testPage(String description, Future<void> Function(WidgetTester) body) {
+  testWidgets(description, (tester) async {
+    try {
+      await body(tester);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(Duration.zero);
+    }
+  });
+}
+
 void main() {
-  testWidgets('工作区会复用同一话题标签并在关闭后回到书签页', (tester) async {
+  for (final mode in BookmarksOpenMode.values) {
+    _testPage('${mode.name} 中横滑和点按都能切换书签页签，并保留所选分类', (tester) async {
+      PlatformUtils.debugDesktopOverride = false;
+      addTearDown(() => PlatformUtils.debugDesktopOverride = null);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+
+      final container = await _createContainerForWidgetTest(tester);
+      await container
+          .read(preferencesProvider.notifier)
+          .setBookmarksOpenMode(mode);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const _BookmarksPageTestApp(),
+        ),
+      );
+      await _pumpPage(tester);
+
+      final tabBar = tester.widget<TabBar>(find.byType(TabBar));
+      final category = find.text('image (1)');
+      final localEmpty = find.text('本地收藏暂无条目');
+      await tester.tap(find.byKey(const ValueKey('bookmark-summary-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(category);
+      await tester.pumpAndSettle();
+
+      await tester.fling(
+        _findBookmarkInList(_alphaBookmark),
+        const Offset(-160, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(tabBar.controller!.index, 1);
+      expect(localEmpty.hitTestable(), findsOneWidget);
+
+      await tester.fling(localEmpty, const Offset(160, 0), 1000);
+      await tester.pumpAndSettle();
+      expect(tabBar.controller!.index, 0);
+      expect(category.hitTestable(), findsOneWidget);
+      expect(_findBookmarkInList(_alphaBookmark).hitTestable(), findsOneWidget);
+
+      await tester.tap(find.text('本地收藏'));
+      await tester.pumpAndSettle();
+      expect(localEmpty.hitTestable(), findsOneWidget);
+      await tester.tap(find.text('论坛书签'));
+      await tester.pumpAndSettle();
+      expect(category.hitTestable(), findsOneWidget);
+    });
+  }
+
+  _testPage('工作区会复用同一话题标签并在关闭后回到书签页', (tester) async {
     PlatformUtils.debugDesktopOverride = true;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
 
@@ -194,7 +289,6 @@ void main() {
       tester,
       suggestionRequests: suggestionRequests,
     );
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -210,7 +304,7 @@ void main() {
     expect(loaded, ['beta', 'image']);
     expect(suggestionRequests, isEmpty);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsOneWidget);
@@ -220,32 +314,29 @@ void main() {
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(find.text('Alpha'), findsNWidgets(2));
+    expect(_findWorkspaceTab('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsOneWidget);
     expect(_findWorkspaceTab('Alpha'), findsOneWidget);
-    expect(find.text('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsNothing);
 
     await tester.tap(find.byIcon(Symbols.close_rounded));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsNothing);
     expect(_findWorkspaceTab('Alpha'), findsNothing);
-    expect(find.text('Alpha'), findsOneWidget);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
   });
 
-  testWidgets('离开书签页时会清空工作区标签', (tester) async {
+  _testPage('离开书签页时会清空工作区标签', (tester) async {
     PlatformUtils.debugDesktopOverride = true;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -259,7 +350,7 @@ void main() {
       find.byType(_BookmarksPageLifecycleHost),
     );
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(_findWorkspaceTab('Alpha'), findsOneWidget);
@@ -273,9 +364,9 @@ void main() {
 
     expect(_findWorkspaceTab('Alpha'), findsNothing);
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(find.text('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(_findWorkspaceTab('Alpha'), findsOneWidget);
@@ -288,15 +379,14 @@ void main() {
 
     expect(_findWorkspaceTab('Alpha'), findsNothing);
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(find.text('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
   });
 
-  testWidgets('打开书签话题时会把书签上下文传给工作区详情页', (tester) async {
+  _testPage('打开书签话题时会把书签上下文传给工作区详情页', (tester) async {
     PlatformUtils.debugDesktopOverride = true;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -305,11 +395,7 @@ void main() {
           child: MaterialApp(
             locale: const Locale('zh'),
             navigatorKey: navigatorKey,
-            localizationsDelegates: const [
-              GlobalMaterialLocalizations.delegate,
-              GlobalWidgetsLocalizations.delegate,
-              GlobalCupertinoLocalizations.delegate,
-            ],
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
             supportedLocales: AppLocaleUtils.supportedLocales,
             home: Scaffold(
               body: BookmarksPage(
@@ -328,20 +414,19 @@ void main() {
     );
     await _pumpPage(tester);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 bookmark:101 type:Post'), findsOneWidget);
   });
 
-  testWidgets('手机端标签页模式会显示数字方框并可打开切换器', (tester) async {
+  _testPage('手机端标签页模式会显示数字方框并可打开切换器', (tester) async {
     PlatformUtils.debugDesktopOverride = false;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.binding.setSurfaceSize(const Size(390, 844));
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -353,7 +438,7 @@ void main() {
 
     expect(find.byType(BookmarksWorkspaceTabBar), findsNothing);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsOneWidget);
@@ -373,10 +458,10 @@ void main() {
     expect(find.text('已打开 1 个'), findsNothing);
     expect(find.text('1'), findsOneWidget);
 
-    final titleText = tester.widget<Text>(
+    final titleText = tester.widget<EmojiText>(
       find.byKey(const ValueKey('bookmark-workspace-mobile-title-text')),
     );
-    expect(titleText.data, 'Alpha');
+    expect(titleText.text, 'Alpha');
     expect(titleText.maxLines, 1);
     expect(titleText.overflow, TextOverflow.ellipsis);
 
@@ -405,7 +490,13 @@ void main() {
       find.byKey(const ValueKey('bookmark-workspace-switcher-sheet')),
       findsOneWidget,
     );
-    expect(find.text('Alpha'), findsAtLeastNWidgets(1));
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('bookmark-workspace-switcher-sheet')),
+        matching: find.text('Alpha'),
+      ),
+      findsOneWidget,
+    );
 
     Navigator.of(
       tester.element(
@@ -427,14 +518,13 @@ void main() {
     expect(find.text('已打开 1 个'), findsNothing);
   });
 
-  testWidgets('手机端工作区返回按钮会回到书签列表并保留已打开话题', (tester) async {
+  _testPage('手机端工作区返回按钮会回到书签列表并保留已打开话题', (tester) async {
     PlatformUtils.debugDesktopOverride = false;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.binding.setSurfaceSize(const Size(390, 844));
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -444,7 +534,7 @@ void main() {
     );
     await _pumpPage(tester);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsOneWidget);
@@ -456,21 +546,20 @@ void main() {
 
     expect(container.read(barVisibilityProvider), 1);
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(_findBookmarkInList('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
     expect(
       find.byKey(const ValueKey('bookmark-workspace-mobile-title-bar')),
       findsNothing,
     );
   });
 
-  testWidgets('手机端工作区关闭按钮会关闭当前标签页', (tester) async {
+  _testPage('手机端工作区关闭按钮会关闭当前标签页', (tester) async {
     PlatformUtils.debugDesktopOverride = false;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.binding.setSurfaceSize(const Size(390, 844));
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -480,7 +569,7 @@ void main() {
     );
     await _pumpPage(tester);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     await tester.tap(
@@ -490,17 +579,16 @@ void main() {
 
     expect(container.read(barVisibilityProvider), 1);
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(_findBookmarkInList('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
   });
 
-  testWidgets('手机端重选底栏书签会回到书签列表', (tester) async {
+  _testPage('手机端重选底栏书签会回到书签列表', (tester) async {
     PlatformUtils.debugDesktopOverride = false;
     addTearDown(() => PlatformUtils.debugDesktopOverride = null);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.binding.setSurfaceSize(const Size(390, 844));
 
     final container = await _createContainerForWidgetTest(tester);
-    addTearDown(container.dispose);
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -510,7 +598,7 @@ void main() {
     );
     await _pumpPage(tester);
 
-    await tester.tap(_findBookmarkInList('Alpha'));
+    await tester.tap(_findBookmarkInList(_alphaBookmark));
     await _pumpPage(tester);
 
     container.read(navActionBusProvider.notifier).state = const NavActionEvent(
@@ -521,7 +609,7 @@ void main() {
     await _pumpPage(tester);
 
     expect(find.text('detail:1 active:true'), findsNothing);
-    expect(_findBookmarkInList('Alpha'), findsOneWidget);
+    expect(_findBookmarkInList(_alphaBookmark), findsOneWidget);
   });
 }
 
@@ -534,11 +622,7 @@ class _BookmarksPageTestApp extends StatelessWidget {
       child: MaterialApp(
         locale: const Locale('zh'),
         navigatorKey: navigatorKey,
-        localizationsDelegates: const [
-          GlobalMaterialLocalizations.delegate,
-          GlobalWidgetsLocalizations.delegate,
-          GlobalCupertinoLocalizations.delegate,
-        ],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: AppLocaleUtils.supportedLocales,
         home: Scaffold(
           body: BookmarksPage(
@@ -585,11 +669,7 @@ class _BookmarksPageLifecycleHostState
       child: MaterialApp(
         locale: const Locale('zh'),
         navigatorKey: navigatorKey,
-        localizationsDelegates: const [
-          GlobalMaterialLocalizations.delegate,
-          GlobalWidgetsLocalizations.delegate,
-          GlobalCupertinoLocalizations.delegate,
-        ],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: AppLocaleUtils.supportedLocales,
         home: Scaffold(
           body: _isVisible

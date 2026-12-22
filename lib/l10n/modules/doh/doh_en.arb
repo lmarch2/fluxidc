@@ -50,15 +50,7 @@
   "dohDetail_editServer": "Edit Server",
   "dohDetail_exampleDns": "e.g. My DNS",
   "dohDetail_forceRefresh": "Force Refresh",
-  "dohDetail_gatewayDisabledDesc": "Disabled, using MITM dual TLS",
-  "dohDetail_gatewayEnabledDesc": "Single TLS, forwarded via reverse proxy",
-  "dohDetail_gatewayMode": "Gateway Mode",
-  "dohDetail_h2Mitm": "WebView HTTP/2 (Experimental)",
-  "dohDetail_h2MitmDisabledDesc": "Disabled, WebView locked to HTTP/1.1 via proxy",
-  "dohDetail_h2MitmEnabledDesc": "Enabled, WebView uses h2 multiplexing via proxy (test CF first)",
   "dohDetail_ipAddress": "IP Address",
-  "dohDetail_ipv6Prefer": "Prefer IPv6",
-  "dohDetail_ipv6PreferDesc": "Try IPv6 first, fallback to IPv4 on failure",
   "dohDetail_localDnsCache": "Shared Local DNS Cache",
   "dohDetail_noServers": "No servers",
   "dohDetail_noDnsRecords": "No DNS cache records",
@@ -130,26 +122,11 @@
   "dohSettings_certTrustHint": "Go to Settings → General → About → Certificate Trust Settings, enable the trust switch for DOH Proxy CA.",
   "dohSettings_disabledDesc": "Using system default DNS",
   "dohSettings_enabledDesc": "Encrypted DNS resolution enabled",
-  "dohSettings_errorCopied": "Error message copied",
   "dohSettings_moreSettings": "More Settings",
   "dohSettings_moreSettingsDesc": "Servers, IPv6, ECH, etc.",
   "dohSettings_perDeviceCert": "Per-Device Certificate",
   "dohSettings_perDeviceCertDisabledDesc": "Enable to generate a unique CA certificate per device for better security",
   "dohSettings_perDeviceCertEnabledDesc": "Enabled, each device uses its own CA certificate",
-  "dohSettings_port": "Port {port}",
-  "@dohSettings_port": {
-    "placeholders": {
-      "port": {
-        "type": "int"
-      }
-    }
-  },
-  "dohSettings_proxyNotStarted": "Proxy Not Started",
-  "dohSettings_proxyRunning": "Proxy Running",
-  "dohSettings_proxyStartFailed": "Proxy start failed, DoH/ECH cannot take effect",
-  "dohSettings_restartProxy": "Restart Proxy",
-  "dohSettings_restarting": "Restarting...",
-  "dohSettings_starting": "Starting...",
   "dohSettings_suppressedByVpn": "Auto-disabled by VPN, will restore when VPN disconnects",
   "dohSettings_webViewRestartRequired": "The WebView proxy change will take effect after restarting the app. This session will keep using the previous WebView network route.",
   "doh_cannotConnect": "Cannot connect to DOH service",
@@ -160,5 +137,31 @@
   "doh_serverError": "DOH server error: {statusLine}",
   "doh_serverTencent": "Tencent DNS",
   "doh_startTimeout": "Proxy start timeout (5s)",
-  "doh_unknownReason": "Unknown reason"
+  "doh_unknownReason": "Unknown reason",
+  "dohDetail_publicEch": "Public ECH endpoint",
+  "dohDetail_publicEchDesc": "Resolve selected domains through Cloudflare’s public endpoint to reduce DNS poisoning",
+  "dohDetail_publicEchDisabledDesc": "Resolve original domains and continue using each site’s own ECH",
+  "dohDetail_echDomains": "Included domains",
+  "dohDetail_echDomainsCount": "{builtinCount} built-in · {customCount} custom",
+  "dohDetail_echDomainsHint": "Only add domains that support Cloudflare ECH. All rules include subdomains; built-in domains do not need to be added again.",
+  "dohDetail_builtinDomains": "Built-in domains",
+  "dohDetail_customDomains": "Custom domains",
+  "dohDetail_includesSubdomains": "Includes all subdomains",
+  "dohDetail_noCustomDomains": "No custom domains. Built-in rules cover the forum and its static assets.",
+  "dohDetail_addEchDomain": "Add domain",
+  "dohDetail_editEchDomain": "Edit domain",
+  "dohDetail_domain": "Domain",
+  "dohDetail_domainHelper": "Enter a domain without a scheme, path, or wildcard. Subdomains are included.",
+  "dohDetail_invalidDomain": "Enter a valid domain without a scheme, port, path, or wildcard",
+  "dohDetail_domainAlreadyCovered": "This domain is already covered by an existing rule",
+  "@dohDetail_echDomainsCount": {
+    "placeholders": {
+      "builtinCount": {
+        "type": "int"
+      },
+      "customCount": {
+        "type": "int"
+      }
+    }
+  }
 }

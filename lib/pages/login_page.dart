@@ -1,15 +1,14 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../constants.dart';
 import '../l10n/s.dart';
-import '../services/auth_session.dart';
-import '../services/cf_challenge_service.dart';
+import '../services/browser_trust_coordinator.dart';
 import '../services/credential_store_service.dart';
 import '../services/discourse/discourse_service.dart';
-import '../services/network/cookie/boundary_sync_service.dart';
-import '../services/network/cookie/cookie_jar_service.dart';
+import '../services/navigation/app_route_observer.dart';
 import '../services/toast_service.dart';
 import '../services/user_api_key_login_flow.dart';
 import '../utils/blur_config.dart';
@@ -18,7 +17,9 @@ import '../widgets/auth/login_form.dart';
 import '../widgets/auth/two_factor_dialog.dart';
 import '../widgets/common/ambient_background.dart';
 import '../widgets/common/floating_logo.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
+
 import 'qr_login_scan_page.dart';
 import 'webview_login_page.dart';
 
@@ -35,7 +36,6 @@ import 'webview_login_page.dart';
 ///
 /// 失败 / 高级场景 (OAuth / 注册 / 找回密码 / 2FA 走 backup code 等) 兜底跳
 /// [WebViewLoginPage]。
-///
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -43,12 +43,14 @@ class LoginPage extends StatefulWidget {
   State<LoginPage> createState() => _LoginPageState();
 }
 
-class _LoginPageState extends State<LoginPage>
-    with TickerProviderStateMixin {
+class _LoginPageState extends State<LoginPage> with TickerProviderStateMixin {
   String? _savedUsername;
   String? _savedPassword;
   bool _credentialsLoaded = false;
   bool _browserAuthLaunching = false;
+  bool _passwordSubmitting = false;
+  LoginSubmissionPhase? _submissionPhase;
+  final _webLogin = GlobalKey<WebViewLoginHostState>();
 
   late final AnimationController _entryController;
   final List<Animation<double>> _fade = [];
@@ -59,6 +61,11 @@ class _LoginPageState extends State<LoginPage>
     super.initState();
     _setupEntryAnimations();
     _loadSavedCredentials();
+    // 登出时会停止静默续期；进入登录页后若已有 sitekey，恢复 Turnstile 预热，
+    // 让用户在填写凭据与人机验证期间提前准备好 cf_clearance。
+    BrowserTrustCoordinator.instance.startClearanceRefresh(
+      reason: 'login_page_open',
+    );
   }
 
   /// staggered 入场动画 (对齐 onboarding 的节奏)
@@ -92,7 +99,10 @@ class _LoginPageState extends State<LoginPage>
 
   @override
   void dispose() {
-    if (identical(UserApiKeyLoginFlow.instance.onFlowFinished, _onBrowserAuthFinished)) {
+    if (identical(
+      UserApiKeyLoginFlow.instance.onFlowFinished,
+      _onBrowserAuthFinished,
+    )) {
       UserApiKeyLoginFlow.instance.onFlowFinished = null;
     }
     _entryController.dispose();
@@ -110,7 +120,7 @@ class _LoginPageState extends State<LoginPage>
       // 首次会懒生成 RSA 密钥对(isolate),可能耗时数秒
       final launched = await UserApiKeyLoginFlow.instance.start();
       if (!launched && mounted) {
-        ToastService.showError('无法打开浏览器,请重试');
+        ToastService.showError(context.l10n.common_cannotOpenBrowser);
       }
     } finally {
       if (mounted) setState(() => _browserAuthLaunching = false);
@@ -137,54 +147,36 @@ class _LoginPageState extends State<LoginPage>
     }
   }
 
-  /// 确保 jar 里有 cf_clearance。没有 → 弹 fluxdo 现有的 CF 手动验证页让用户
-  /// 人机交互拿 cookie, 然后**显式 sync** 从 WebView cookie store 到 dart jar
-  /// (这步 [CfChallengeService.showManualVerify] 本身不做, sync 一般是
-  /// [CfChallengeInterceptor._syncCookiesOnce] 触发, 我们直接调 showManualVerify
-  /// 不经过 interceptor, 所以要手动 sync, 不然 jar 还是空)。
-  Future<bool> _ensureCfClearance() async {
-    final jar = CookieJarService();
-    var clearance = await jar.getCfClearance();
-    if (clearance != null && clearance.isNotEmpty) return true;
-    if (!mounted) return false;
-
-    final requestGeneration = AuthSession().generation;
-    final ok = await CfChallengeService().showManualVerify(context, true);
-    if (ok != true) return false;
-
-    // 等 1.5s 让 WV 网络栈把 Set-Cookie 写完, 然后同步 CF/验证码相关 cookie。
-    // 这里明确排除 Discourse session cookie，登录成功收口流程会单独同步它们。
-    await Future<void>.delayed(const Duration(milliseconds: 1500));
-    for (var i = 0; i < 3; i++) {
-      await BoundarySyncService.instance.syncFromWebView(
-        cookieNames: null,
-        excludeCookieNames: CookieJarService.authCookieNames,
-        requestGeneration: requestGeneration,
-      );
-      clearance = await jar.getCfClearance();
-      if (clearance != null && clearance.isNotEmpty) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-    }
-    return false;
-  }
-
   /// 表单提交回调。返 true 表示走完成功路径并已 pop, false 留在表单。
   Future<bool> _handleSubmit({
     required String identifier,
     required String password,
     required bool rememberCredentials,
   }) async {
-    final service = DiscourseService();
-
-    // Step 0: jar 必须有 cf_clearance, 否则 native dio 任何请求都被 CF 当 bot
-    // 直接 403 (TLS 指纹不对). 没有就弹 CF 手动验证页让用户人机过一次。
-    if (!await _ensureCfClearance()) {
+    if (_passwordSubmitting) return false;
+    setState(() => _passwordSubmitting = true);
+    try {
+      return await _loginWithPassword(
+        identifier,
+        password,
+        rememberCredentials,
+      );
+    } finally {
       if (mounted) {
-        ToastService.showError('Cloudflare 验证未完成,请重试');
+        setState(() {
+          _passwordSubmitting = false;
+          _submissionPhase = null;
+        });
       }
-      return false;
     }
-    if (!mounted) return false;
+  }
+
+  Future<bool> _loginWithPassword(
+    String identifier,
+    String password,
+    bool rememberCredentials,
+  ) async {
+    final service = DiscourseService();
 
     // hcaptcha endpoint: 从 SharedPreferences 拿 (站长改 mount 时填到设置里);
     // 没配就让 dialog 用内置 fallback 列表 (/captcha/hcaptcha/create.json →
@@ -192,28 +184,32 @@ class _LoginPageState extends State<LoginPage>
     // riverpod, LoginPage 是普通 StatefulWidget)。
     final prefs = await SharedPreferences.getInstance();
     final hcaptchaEndpoint = prefs.getString('pref_hcaptcha_create_endpoint');
-    if (!mounted) return false;
+    if (!mounted || ModalRoute.of(context)?.isActive == false) return false;
 
     // Step 1-3: WebView 内 JS 全流程登录 (csrf → hcaptcha/create → session)。
-    // 三个请求都由 WebView 内核发出, TLS/JA3 指纹与 CF 签发 cf_clearance 时一致,
-    // 避开 dio (IO/rhttp 适配器) 指纹不匹配导致的 403 (BAD CSRF)。
-    // 2FA 通过 onNeedSecondFactor 回调弹 TOTP, 由 dialog 内同一 WebView 重试。
-    final result = await showWebViewLoginDialog(
-      context,
+    // 不在请求前强求 cf_clearance（源站无盾放行时 /challenge 返回 404 且不签发
+    // clearance，强求会死锁）；若登录请求真实命中 CF 挑战，由 WebViewLoginHost 内部
+    // 识别响应特征后按需拉起验证并重试。
+    final result = await _webLogin.currentState!.show(
       siteKey: AppConstants.hcaptchaSiteKey,
       identifier: identifier,
       password: password,
       hcaptchaCreateEndpoint: hcaptchaEndpoint,
+      onProgress: (phase) {
+        if (mounted && _submissionPhase != phase) {
+          setState(() => _submissionPhase = phase);
+        }
+      },
       onNeedSecondFactor: (need) => showTwoFactorDialog(
         context,
         hint: need.totpEnabled
-            ? '请输入身份验证器 App 显示的 6 位验证码'
-            : '此账号需要二步验证',
+            ? context.l10n.login_totpHint
+            : context.l10n.login_secondFactorRequired,
         onUseBackupCode: () => _loginWithWebView(),
       ),
     );
-    if (!mounted) return false;
-    if (result == null || result.status == WebViewLoginStatus.canceled) {
+    if (!mounted || ModalRoute.of(context)?.isActive == false) return false;
+    if (result.status == WebViewLoginStatus.canceled) {
       return false;
     }
 
@@ -229,7 +225,7 @@ class _LoginPageState extends State<LoginPage>
           debugPrint('[LoginPage] 保存账号失败,不影响登录: $e');
         }
       }
-      if (!mounted) return true;
+      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return true;
       ToastService.showSuccess(S.current.webviewLogin_loginSuccess);
       Navigator.of(context).pop(true);
       return true;
@@ -247,21 +243,25 @@ class _LoginPageState extends State<LoginPage>
 
   void _showFailureToast(LoginFailure f) {
     final msg = switch (f.kind) {
-      LoginErrorKind.invalidCredentials => '用户名或密码错误',
-      LoginErrorKind.secondFactorRequired => f.message ?? '二步验证失败',
-      LoginErrorKind.notActivated =>
-        '账号未激活,请到邮箱 ${f.sentToEmail ?? ''} 完成激活',
-      LoginErrorKind.notApproved => '账号尚未通过审核',
-      LoginErrorKind.passwordExpired => '密码已过期,请用浏览器登录重设密码',
-      LoginErrorKind.network => f.message ?? '网络异常',
-      LoginErrorKind.unknown => f.message ?? '登录失败',
+      LoginErrorKind.invalidCredentials =>
+        context.l10n.login_invalidCredentials,
+      LoginErrorKind.secondFactorRequired =>
+        f.message ?? context.l10n.login_secondFactorFailed,
+      LoginErrorKind.notActivated => context.l10n.login_notActivated(
+        f.sentToEmail ?? '',
+      ),
+      LoginErrorKind.notApproved => context.l10n.login_notApproved,
+      LoginErrorKind.passwordExpired => context.l10n.login_passwordExpired,
+      LoginErrorKind.network => f.message ?? context.l10n.login_networkError,
+      LoginErrorKind.unknown => f.message ?? context.l10n.login_failed,
     };
     ToastService.showError(msg);
   }
 
   Future<void> _loginWithWebView([String? initialUrl]) async {
     final result = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
+      InteractionPageRoute(
+        settings: const RouteSettings(arguments: ExternalStateRoute()),
         builder: (_) => WebViewLoginPage(initialUrl: initialUrl),
       ),
     );
@@ -277,7 +277,7 @@ class _LoginPageState extends State<LoginPage>
       _savedUsername = null;
       _savedPassword = null;
     });
-    ToastService.showSuccess('已清除保存的账号密码');
+    ToastService.showSuccess(context.l10n.login_savedCredentialsCleared);
   }
 
   @override
@@ -289,6 +289,12 @@ class _LoginPageState extends State<LoginPage>
       body: Stack(
         children: [
           const AmbientBackground(),
+          PopScope<Object?>(
+            onPopInvokedWithResult: (didPop, _) {
+              if (didPop) _webLogin.currentState?.cancel();
+            },
+            child: WebViewLoginHost(key: _webLogin),
+          ),
           SafeArea(
             child: Stack(
               children: [
@@ -300,7 +306,7 @@ class _LoginPageState extends State<LoginPage>
                     0,
                     AmbientIconButton(
                       icon: Symbols.arrow_back_rounded,
-                      tooltip: '返回',
+                      tooltip: context.l10n.common_back,
                       onPressed: () => Navigator.of(context).maybePop(),
                     ),
                   ),
@@ -314,8 +320,10 @@ class _LoginPageState extends State<LoginPage>
                       0,
                       AmbientIconButton(
                         icon: Symbols.delete_rounded,
-                        tooltip: '清除保存的账号',
-                        onPressed: _clearSavedCredentials,
+                        tooltip: context.l10n.login_clearSavedCredentials,
+                        onPressed: _passwordSubmitting
+                            ? null
+                            : _clearSavedCredentials,
                       ),
                     ),
                   ),
@@ -394,9 +402,8 @@ class _LoginPageState extends State<LoginPage>
   /// 磨砂玻璃表单卡片
   Widget _buildFormCard(ThemeData theme, ColorScheme scheme) {
     return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: [
+      decoration: ShapeDecoration(
+        shadows: [
           BoxShadow(
             color: Colors.black.withValues(
               alpha: theme.brightness == Brightness.dark ? 0.4 : 0.1,
@@ -405,18 +412,23 @@ class _LoginPageState extends State<LoginPage>
             offset: const Offset(0, 8),
           ),
         ],
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(24),
+        ),
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(24),
+      child: ClipRSuperellipse(
+        borderRadius: context.shapes.borderRadius(24),
         child: BackdropFilter(
           filter: createBlurFilter(blurSigma),
           child: Container(
             padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
-            decoration: BoxDecoration(
+            decoration: ShapeDecoration(
               color: scheme.surfaceContainer.withValues(alpha: 0.72),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: scheme.outlineVariant.withValues(alpha: 0.4),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(24),
+                side: BorderSide(
+                  color: scheme.outlineVariant.withValues(alpha: 0.4),
+                ),
               ),
             ),
             child: !_credentialsLoaded
@@ -426,6 +438,13 @@ class _LoginPageState extends State<LoginPage>
                   )
                 : LoginForm(
                     onSubmit: _handleSubmit,
+                    progressLabel: switch (_submissionPhase) {
+                      LoginSubmissionPhase.verifying =>
+                        context.l10n.login_confirmingVerification,
+                      LoginSubmissionPhase.signingIn =>
+                        context.l10n.login_captchaSubmitting,
+                      null => null,
+                    },
                     onForgotPassword: () => _loginWithWebView(
                       '${AppConstants.baseUrl}/password-reset',
                     ),
@@ -444,16 +463,16 @@ class _LoginPageState extends State<LoginPage>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const _DividerWithLabel(label: '或'),
+        _DividerWithLabel(label: context.l10n.login_or),
         const SizedBox(height: 16),
         OutlinedButton.icon(
-          onPressed: _loginWithQrScan,
+          onPressed: _passwordSubmitting ? null : _loginWithQrScan,
           icon: const Icon(Symbols.qr_code_scanner_rounded, size: 20),
           label: Text(context.l10n.login_scanToLogin),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size(double.infinity, 52),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(28),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(28),
             ),
             side: BorderSide(
               color: scheme.outlineVariant.withValues(alpha: 0.6),
@@ -462,7 +481,9 @@ class _LoginPageState extends State<LoginPage>
         ),
         const SizedBox(height: 10),
         OutlinedButton.icon(
-          onPressed: _browserAuthLaunching ? null : _loginWithBrowserAuth,
+          onPressed: _browserAuthLaunching || _passwordSubmitting
+              ? null
+              : _loginWithBrowserAuth,
           icon: _browserAuthLaunching
               ? const SizedBox(
                   width: 20,
@@ -470,11 +491,11 @@ class _LoginPageState extends State<LoginPage>
                   child: LoadingSpinner(size: 20),
                 )
               : const Icon(Symbols.verified_user_rounded, size: 20),
-          label: const Text('浏览器授权登录'),
+          label: Text(context.l10n.login_browserAuth),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size(double.infinity, 52),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(28),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(28),
             ),
             side: BorderSide(
               color: scheme.outlineVariant.withValues(alpha: 0.6),
@@ -483,13 +504,13 @@ class _LoginPageState extends State<LoginPage>
         ),
         const SizedBox(height: 10),
         OutlinedButton.icon(
-          onPressed: () => _loginWithWebView(),
+          onPressed: _passwordSubmitting ? null : () => _loginWithWebView(),
           icon: const Icon(Symbols.open_in_browser_rounded, size: 20),
-          label: const Text('其他方式登录 (OAuth / Passkey / 注册)'),
+          label: Text(context.l10n.login_otherMethods),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size(double.infinity, 52),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(28),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(28),
             ),
             side: BorderSide(
               color: scheme.outlineVariant.withValues(alpha: 0.6),
@@ -510,9 +531,9 @@ class _LoginPageState extends State<LoginPage>
 
   /// 扫码登录:跳转扫码页,成功后 pop 登录页
   Future<void> _loginWithQrScan() async {
-    final result = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(builder: (_) => const QrLoginScanPage()),
-    );
+    final result = await Navigator.of(
+      context,
+    ).push<bool>(InteractionPageRoute(builder: (_) => const QrLoginScanPage()));
     if (result == true && mounted) {
       Navigator.of(context).pop(true);
     }

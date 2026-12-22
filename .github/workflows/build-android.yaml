@@ -48,13 +48,18 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.8'
+          flutter-version: '3.50.2'
           cache: true
+
+      - name: Install Flutter dependencies
+        run: |
+          dart tool/package_patch.dart
+          flutter pub get
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -64,7 +69,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core/doh_proxy
+          workspaces: core
           key: android-arm64-release
 
       - name: Setup Android build environment
@@ -108,12 +113,16 @@ jobs:
         run: |
           dart tool/flutterw.dart build apk --release \
             --target-platform android-arm64 \
-            --dart-define=cronetHttpNoPlay=true \
             --split-debug-info=build/symbols
 
           apk="build/app/outputs/flutter-apk/app-release.apk"
           test -f "${apk}"
-          unzip -l "${apk}" | grep "lib/arm64-v8a/libdoh_proxy.so"
+          unzip -l "${apk}" | grep "lib/arm64-v8a/libfluxdo_core.so"
+          unzip -p "${apk}" "lib/arm64-v8a/libfluxdo_core.so" > /tmp/libfluxdo_core.so
+          nm -D /tmp/libfluxdo_core.so | grep "Java_com_fdcflare_client_NetCoreBridge_nativeInit"
+          rm -f /tmp/libfluxdo_core.so
+          cmp -s core/net_core/certs/ca.der android/app/src/main/res/raw/proxy_ca.der
+          cmp -s core/net_core/certs/ca.crt assets/certs/proxy_ca.pem
           if unzip -Z1 "${apk}" | grep -Eq '^lib/(armeabi-v7a|x86|x86_64)/'; then
             echo "Unexpected non-arm64 native library found in APK." >&2
             exit 1

@@ -269,39 +269,72 @@ mixin _UploadsMixin on _DiscourseServiceBase {
   /// 请求体),契约见 test/services/network/recovery/non_replayable_body_test.dart。
   Future<UploadResult> uploadFile(
     String filePath, {
+    String uploadType = 'composer',
     String? filenameOverride,
     DioMediaType? contentTypeOverride,
+    CancelToken? cancelToken,
+    UploadProgressCallback? onProgress,
   }) async {
+    checkUploadCancelled(cancelToken);
+    onProgress?.call(const UploadProgress(phase: UploadPhase.preparing));
+    final uploadTrace = UploadTrace();
+    final direct = await waitForUpload(
+      UploadSettings.shouldUseMultipart(
+        trace: uploadTrace,
+        loadSiteSettings: PreloadedDataService().getSiteSettings,
+      ),
+      cancelToken,
+    );
     const maxRetries = 3;
 
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
       try {
+        checkUploadCancelled(cancelToken);
         final fileName = filenameOverride ?? filePath.split('/').last;
 
-        final formData = FormData.fromMap({
-          'upload_type': 'composer',
-          'synchronous': true,
-          'file': await MultipartFile.fromFile(
-            filePath,
-            filename: fileName,
-            contentType: contentTypeOverride,
-          ),
-        });
+        dynamic data;
+        if (direct) {
+          data = await S3MultipartUpload(_dio, trace: uploadTrace).upload(
+            File(filePath),
+            fileName,
+            uploadType: uploadType,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+        } else {
+          final formData = FormData.fromMap({
+            'upload_type': uploadType,
+            'synchronous': true,
+            'file': await MultipartFile.fromFile(
+              filePath,
+              filename: fileName,
+              contentType: contentTypeOverride,
+            ),
+          });
 
-        final response = await _dio.post(
-          '/uploads.json',
-          queryParameters: {'client_id': MessageBusService().clientId},
-          data: formData,
-          options: Options(
-            extra: {
-              'showErrorToast': attempt >= maxRetries,
-              WebViewHttpAdapter.resourceKindExtraKey:
-                  WebViewHttpAdapter.resourceKindUpload,
-            },
-          ), // 仅最后一次尝试才弹 toast
-        );
+          checkUploadCancelled(cancelToken);
+          // WebView 的流读取只是桥接编码，不是真实网络发送，不能显示百分比。
+          onProgress?.call(const UploadProgress(phase: UploadPhase.uploading));
+          final response = await _dio.post(
+            '/uploads.json',
+            cancelToken: cancelToken,
+            queryParameters: {'client_id': MessageBusService().clientId},
+            data: formData,
+            options: Options(
+              extra: {
+                FluxRequestKeys.noRecovery: true,
+                'showErrorToast': attempt >= maxRetries,
+                '_networkLogFields': {'uploadTraceId': uploadTrace.id},
+                WebViewHttpAdapter.resourceKindExtraKey:
+                    WebViewHttpAdapter.resourceKindUpload,
+              },
+            ), // 仅最后一次尝试才弹 toast
+          );
 
-        final data = response.data;
+          data = response.data;
+          onProgress?.call(const UploadProgress(phase: UploadPhase.processing));
+        }
+        checkUploadCancelled(cancelToken);
         if (data is Map) {
           final shortUrl = data['short_url'] as String?;
           if (shortUrl != null) {
@@ -342,18 +375,25 @@ mixin _UploadsMixin on _DiscourseServiceBase {
 
         throw Exception(S.current.error_uploadNoUrl);
       } on DioException catch (e) {
+        checkUploadCancelled(cancelToken);
+        if (CancelToken.isCancel(e)) rethrow;
         debugPrint('[DiscourseService] Upload image failed: $e');
 
         // ErrorInterceptor 把 429 转成 DioException.error = RateLimitException
         // (response 保留),这里按类型判定重试
         final innerError = e.error;
-        if (innerError is RateLimitException && attempt < maxRetries) {
+        if (!direct &&
+            innerError is RateLimitException &&
+            attempt < maxRetries) {
           final waitSeconds = innerError.retryAfterSeconds ?? 10;
           debugPrint(
             '[DiscourseService] 速率限制，等待 ${waitSeconds}s 后重试 '
             '(${attempt + 1}/$maxRetries)',
           );
-          await Future.delayed(Duration(seconds: waitSeconds));
+          await waitForUpload(
+            Future<void>.delayed(Duration(seconds: waitSeconds)),
+            cancelToken,
+          );
           continue;
         }
 
@@ -379,20 +419,28 @@ mixin _UploadsMixin on _DiscourseServiceBase {
   }
 
   /// 上传图片（uploadFile 的别名，保持向后兼容）
-  Future<UploadResult> uploadImage(String filePath) => uploadFile(filePath);
+  Future<UploadResult> uploadImage(
+    String filePath, {
+    CancelToken? cancelToken,
+    UploadProgressCallback? onProgress,
+  }) => uploadFile(filePath, cancelToken: cancelToken, onProgress: onProgress);
 
-  /// 媒体上传的站点体积上限(linux.do 4MB;超限服务端 413)。
-  static const int maxMediaUploadBytes = 4 * 1024 * 1024;
-
-  /// 音视频改名上传(与社区「媒体上传」脚本同 hack):站点扩展名白名单
-  /// 不含音视频,把文件名换 `.xz`(application/x-xz)绕过 —— 播放端
-  /// (本 app MediaCompatService 嗅探 / 网页原生 audio·video 标签)不受
-  /// 扩展名影响。4MB 前置检查,超限直接抛(不做压缩,调用方提示)。
-  Future<UploadResult> uploadMediaAsXz(String filePath) async {
+  /// 受限站点的媒体附件路径，保留原字节并使用 `.xz` 名称上传。
+  /// App 播放经过 MediaCompatService；网页兼容性仍取决于服务端响应头。
+  /// 上传前按站点附件上限检查体积，压缩由调用方完成。
+  Future<UploadResult> uploadMediaAsXz(
+    String filePath, {
+    CancelToken? cancelToken,
+    UploadProgressCallback? onProgress,
+  }) async {
+    checkUploadCancelled(cancelToken);
+    onProgress?.call(const UploadProgress(phase: UploadPhase.preparing));
     final size = await File(filePath).length();
-    if (size >= maxMediaUploadBytes) {
+    final maxBytes = await waitForUpload(MediaUploadLimits.load(), cancelToken);
+    checkUploadCancelled(cancelToken);
+    if (maxBytes != null && size >= maxBytes) {
       throw Exception(
-        '媒体文件须小于 4MB,当前 ${UploadResult.formatFileSize(size)};'
+        '媒体文件须小于 ${UploadResult.formatFileSize(maxBytes)},当前 ${UploadResult.formatFileSize(size)};'
         '请先压缩后再上传',
       );
     }
@@ -404,23 +452,34 @@ mixin _UploadsMixin on _DiscourseServiceBase {
       filePath,
       filenameOverride: xzName,
       contentTypeOverride: DioMediaType('application', 'x-xz'),
+      cancelToken: cancelToken,
+      onProgress: onProgress,
     );
   }
 
-  /// 批量解析 short_url。
-  ///
-  /// 限流重试交给恢复层(RateLimitPolicy 按 Retry-After 等待后重放):这个
-  /// 请求的体是普通 Map,可以安全重放 —— 与 [uploadFile] 的 FormData 不同,
-  /// 那边必须自己循环重建请求体。
-  ///
-  /// 曾经这里也有一份手写的 maxRetries=3 循环,与恢复层职责重叠:同一个 429
-  /// 先被恢复层退避重试、失败后再进本循环等 5 秒重试,最坏叠成十几次尝试。
-  Future<List<Map<String, dynamic>>> lookupUrls(List<String> shortUrls) async {
-    final missingUrls = shortUrls
-        .where((url) => !_urlCache.containsKey(url))
-        .toList();
+  Future<
+    ({
+      List<Map<String, dynamic>> rawUploads,
+      Map<String, ResolvedUploadUrl>? resolved,
+    })
+  >
+  _lookupUrlsCore(List<String> shortUrls) async {
+    final batchResolved = <String, ResolvedUploadUrl>{};
+    final missingUrls = <String>[];
+    final seenMissing = <String>{};
 
-    if (missingUrls.isEmpty) return [];
+    for (final url in shortUrls) {
+      final cached = _urlCache[url];
+      if (cached != null) {
+        batchResolved[url] = cached;
+      } else if (seenMissing.add(url)) {
+        missingUrls.add(url);
+      }
+    }
+
+    if (missingUrls.isEmpty) {
+      return (rawUploads: <Map<String, dynamic>>[], resolved: batchResolved);
+    }
 
     try {
       final response = await _dio.post(
@@ -437,64 +496,89 @@ mixin _UploadsMixin on _DiscourseServiceBase {
           final shortUrl = item['short_url'] as String?;
           final url = item['url'] as String?;
           if (shortUrl != null && url != null) {
-            _urlCache[shortUrl] = ResolvedUploadUrl(
+            final entry = ResolvedUploadUrl(
               url: url,
               shortPath: item['short_path'] as String?,
             );
+            batchResolved[shortUrl] = entry;
+            _urlCache[shortUrl] = entry;
           }
         }
       }
       // 请求成功但未返回的短链 = 上传不存在(已删除/失效),写负缓存
       // 会话内不再重试(对齐官方 MISSING);网络失败(catch 分支)不写,
       // 临时性失败下次仍可重试。
+      // 必须以本次响应的局部结果表 batchResolved 为准，绝不回查有 LRU 上限的
+      // _urlCache，避免单批超过缓存上限时刚写入的成功短链被淘汰后误标为 missing。
       for (final url in missingUrls) {
-        _urlCache.putIfAbsent(url, () => ResolvedUploadUrl.missing);
+        if (!batchResolved.containsKey(url)) {
+          batchResolved[url] = ResolvedUploadUrl.missing;
+          _urlCache[url] = ResolvedUploadUrl.missing;
+        }
       }
-      return result;
+      return (rawUploads: result, resolved: batchResolved);
     } catch (e) {
       // 解析失败不影响正文渲染:返回空表让调用方走原始 URL 兜底。
       debugPrint('[DiscourseService] lookupUrls failed: $e');
-      return [];
+      return (
+        rawUploads: <Map<String, dynamic>>[],
+        resolved: batchResolved.isEmpty ? null : batchResolved,
+      );
     }
   }
 
-  /// 微批量合并窗口内待解析的 short_url（与 _pendingLookupCompleter 同生命周期）
-  List<String>? _pendingLookupBatch;
-  Completer<void>? _pendingLookupCompleter;
+  /// 批量解析 short_url。
+  ///
+  /// 限流重试交给恢复层(RateLimitPolicy 按 Retry-After 等待后重放):这个
+  /// 请求的体是普通 Map,可以安全重放 —— 与 [uploadFile] 的 FormData 不同,
+  /// 那边必须自己循环重建请求体。
+  ///
+  /// 曾经这里也有一份手写的 maxRetries=3 循环,与恢复层职责重叠:同一个 429
+  /// 先被恢复层退避重试、失败后再进本循环等 5 秒重试,最坏叠成十几次尝试。
+  Future<List<Map<String, dynamic>>> lookupUrls(List<String> shortUrls) async {
+    final res = await _lookupUrlsCore(shortUrls);
+    return res.rawUploads;
+  }
+
+  /// 微批量合并窗口内待解析的 short_url 及其结果 Completer
+  Map<String, Completer<ResolvedUploadUrl?>>? _pendingLookupBatch;
 
   /// 进行中的解析请求（同一 short_url 共享同一个 Future，避免重复请求）
-  final Map<String, Future<void>> _inflightLookups = {};
+  final Map<String, Future<ResolvedUploadUrl?>> _inflightLookups = {};
 
   /// 将单条解析请求合并进微批量窗口：
   /// 同一帧/短时间内多张图片各自触发的解析会合并为一次 lookup-urls 请求，
-  /// 避免上传多张图后瞬时并发多个 POST 触发速率限制
-  Future<void> _lookupBatched(String shortUrl) {
+  /// 避免上传多张图后瞬时并发多个 POST 触发速率限制，同时直接向等待者交付
+  /// 本次批量的局部解析结果，避免大批量场景受全局 LRU 淘汰影响。
+  Future<ResolvedUploadUrl?> _lookupBatched(String shortUrl) {
     final inflight = _inflightLookups[shortUrl];
     if (inflight != null) return inflight;
 
     if (_pendingLookupBatch == null) {
-      final batch = <String>[];
-      final completer = Completer<void>();
+      final batch = <String, Completer<ResolvedUploadUrl?>>{};
       _pendingLookupBatch = batch;
-      _pendingLookupCompleter = completer;
 
       Future.delayed(const Duration(milliseconds: 50), () async {
         // 关闭收集窗口，后续请求进入下一批
         _pendingLookupBatch = null;
-        _pendingLookupCompleter = null;
+        Map<String, ResolvedUploadUrl>? resolved;
         try {
-          await lookupUrls(batch);
+          final res = await _lookupUrlsCore(batch.keys.toList());
+          resolved = res.resolved;
         } finally {
-          for (final url in batch) {
-            _inflightLookups.remove(url);
+          for (final entry in batch.entries) {
+            _inflightLookups.remove(entry.key);
+            if (!entry.value.isCompleted) {
+              entry.value.complete(resolved?[entry.key]);
+            }
           }
-          completer.complete();
         }
       });
     }
 
-    _pendingLookupBatch!.add(shortUrl);
-    final future = _pendingLookupCompleter!.future;
+    final completer = Completer<ResolvedUploadUrl?>();
+    _pendingLookupBatch![shortUrl] = completer;
+    final future = completer.future;
     _inflightLookups[shortUrl] = future;
     return future;
   }
@@ -506,12 +590,12 @@ mixin _UploadsMixin on _DiscourseServiceBase {
       return ResolvedUploadUrl(url: shortUrl, shortPath: shortUrl);
     }
 
-    if (_urlCache.containsKey(shortUrl)) {
-      return _urlCache[shortUrl];
+    final cached = _urlCache[shortUrl];
+    if (cached != null) {
+      return cached;
     }
 
-    await _lookupBatched(shortUrl);
-    return _urlCache[shortUrl];
+    return _lookupBatched(shortUrl);
   }
 
   Future<String?> resolveShortUrl(String shortUrl) async {

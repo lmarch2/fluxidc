@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:common_ui/common_ui.dart' show showInteractionDialog;
 import 'package:flutter/services.dart';
 
 /// 二步验证 (TOTP) 输入对话框。返回用户输入的 6 位 code,取消返 null。
@@ -15,13 +16,11 @@ Future<String?> showTwoFactorDialog(
   String? hint,
   VoidCallback? onUseBackupCode,
 }) {
-  return showDialog<String>(
+  return showInteractionDialog<String>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _TwoFactorDialog(
-      hint: hint,
-      onUseBackupCode: onUseBackupCode,
-    ),
+    builder: (_) =>
+        _TwoFactorDialog(hint: hint, onUseBackupCode: onUseBackupCode),
   );
 }
 
@@ -42,7 +41,9 @@ class _TwoFactorDialogState extends State<_TwoFactorDialog> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _focusNode.requestFocus());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _focusNode.requestFocus(),
+    );
   }
 
   @override
@@ -77,15 +78,16 @@ class _TwoFactorDialogState extends State<_TwoFactorDialog> {
             keyboardType: TextInputType.number,
             textAlign: TextAlign.center,
             autofillHints: const [AutofillHints.oneTimeCode],
-            style: const TextStyle(fontSize: 24, letterSpacing: 8, fontFeatures: [FontFeature.tabularFigures()]),
+            style: const TextStyle(
+              fontSize: 24,
+              letterSpacing: 8,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
             inputFormatters: [
               FilteringTextInputFormatter.digitsOnly,
               LengthLimitingTextInputFormatter(6),
             ],
-            decoration: const InputDecoration(
-              hintText: '000000',
-              border: OutlineInputBorder(),
-            ),
+            decoration: const InputDecoration(hintText: '000000'),
             onChanged: (v) {
               if (v.length == 6) _submit();
             },

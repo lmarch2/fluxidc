@@ -1,8 +1,31 @@
 {
   "@@locale": "zh",
+  "livePhoto_label": "LIVE",
+  "livePhoto_uploadAsLive": "上传为 Live 图",
+  "livePhoto_missingVideo": "动态照片缺少视频轨道，无法上传动态片段",
+  "livePhoto_editedStill": "图片已编辑，将仅上传处理后的静态图片。",
+  "livePhoto_gridStill": "图片组仅支持静态图片，将上传此 Live 图片的封面。",
+  "livePhoto_playHint": "播放动态照片",
+  "livePhoto_stop": "停止播放",
+  "livePhoto_playFailed": "动态片段加载失败，点击重试",
+  "livePhoto_uploadTooLarge": "媒体超过站点上传限制，请重新压缩后上传",
   "codeBlock_chart": "图表",
   "codeBlock_chartLoadFailed": "图表加载失败",
   "codeBlock_code": "代码",
+  "codeBlock_copied": "已复制",
+  "codeBlock_wrapOn": "开启自动换行",
+  "codeBlock_wrapOff": "关闭自动换行",
+  "codeBlock_expand": "展开全部",
+  "codeBlock_collapse": "收起代码",
+  "codeBlock_plainText": "纯文本",
+  "codeBlock_linesCount": "{count} 行",
+  "@codeBlock_linesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "codeBlock_renderFailed": "代码块渲染失败: {error}",
   "@codeBlock_renderFailed": {
     "placeholders": {
@@ -19,6 +42,22 @@
       }
     }
   },
+  "composer_draftLocal": "草稿已存本机，待同步",
+  "composer_draftConflict": "草稿版本冲突",
+  "composer_draftConflictTitle": "草稿版本冲突",
+  "composer_draftConflictBody": "本机和云端都有修改。使用云端版本会替换本机当前内容；覆盖云端会上传本机当前内容。取消可继续保留本机内容。",
+  "composer_draftOverwrite": "覆盖云端",
+  "composer_draftAutoSave": "草稿自动保存",
+  "composer_draftPending": "草稿待保存",
+  "composer_draftSaving": "正在保存草稿",
+  "composer_draftSaved": "草稿已保存",
+  "composer_draftError": "草稿保存失败",
+  "composer_discardChangesTitle": "放弃未保存的修改？",
+  "composer_discardChangesBody": "关闭后，未保存的修改将丢失。",
+  "composer_closeSyncFailed": "最新修改暂时无法保存。你可以继续编辑并重试，或放弃未保存的修改并关闭。",
+  "composer_discardAndClose": "放弃修改并关闭",
+  "composer_syncFailed": "正文暂时无法同步，请稍后重试。当前编辑内容已保留。",
+  "composer_richSwitchFailed": "当前内容包含暂不支持富文本编辑的语法，已保持源码模式。",
   "draft_untitled": "无标题",
   "drafts_deleteContent": "确定要删除这个草稿吗？",
   "drafts_deleteDraft": "删除草稿",
@@ -49,6 +88,24 @@
   "drafts_title": "我的草稿",
   "editor_hintText": "说点什么吧... (支持 Markdown)",
   "editor_noContent": "（无内容）",
+  "editor_copyPlainText": "复制纯文本",
+  "editor_invalidTimezone": "请输入有效的时区（例如 Asia/Shanghai）",
+  "editor_invalidDateRange": "结束时间不能早于开始时间",
+  "editor_invalidLinkUrl": "请输入有效的链接地址",
+  "editor_shortcutPastePlainText": "粘贴为纯文本",
+  "editor_shortcutUnderline": "下划线",
+  "editor_shortcutHorizontalRule": "分隔线",
+  "editor_shortcutSwitchMode": "切换富文本 / 源码",
+  "editor_shortcutClearHeading": "正文段落",
+  "editor_linkPreviewFailed": "加载预览失败",
+  "editor_linkPreviewLimitReached": "已达到单帖链接预览上限",
+  "editor_moveBlockUp": "上移",
+  "editor_moveBlockDown": "下移",
+  "editor_imageAlt": "替代文本",
+  "editor_imageAltHint": "描述图片内容",
+  "editor_exitSelection": "退出选中",
+  "editor_typeAfterObject": "在后面输入",
+  "editor_continueWriting": "续写",
   "link_insertTitle": "插入链接",
   "link_textHint": "显示的文字",
   "link_textLabel": "链接文本",
@@ -56,7 +113,7 @@
   "link_urlRequired": "请输入 URL",
   "mention_group": "群组",
   "mention_noUserFound": "未找到匹配用户",
-  "mention_searchHint": "输入用户名搜索",
+  "mention_searchHint": "输入用户名或昵称搜索",
   "template_empty": "暂无可用模板",
   "template_insertTitle": "插入模板",
   "template_loadError": "加载模板失败",
@@ -66,6 +123,12 @@
   "toolPanel_bold": "粗体",
   "toolPanel_bulletList": "无序列表",
   "toolPanel_callout": "标注",
+  "editor_aiContent": "AI 内容",
+  "editor_aiCode": "AI 代码块",
+  "editor_aiQuote": "AI 引用",
+  "editor_aiDetails": "AI 折叠详情",
+  "editor_aiDescription": "此内容部分或全部由 AI 生成。",
+  "editor_aiDetailsTitle": "折叠详情",
   "toolPanel_codeBlock": "代码块",
   "toolPanel_customize": "自定义",
   "toolPanel_customizeHint": "点击工具，切换是否常驻工具栏",
@@ -76,6 +139,8 @@
   "toolPanel_italic": "斜体",
   "toolPanel_link": "链接",
   "toolPanel_numberedList": "有序列表",
+  "toolPanel_indentList": "增加缩进",
+  "toolPanel_outdentList": "减少缩进",
   "toolPanel_quote": "引用",
   "toolPanel_spoiler": "剧透",
   "toolPanel_strikethrough": "删除线",
@@ -87,20 +152,202 @@
   "toolbar_codePlaceholder": "在此处键入或粘贴代码",
   "toolbar_gridMinImages": "需要至少 2 张图片才能创建网格",
   "toolbar_gridNeedConsecutive": "需要至少 2 张连续的图片才能创建网格",
+  "toolbar_paragraph": "正文",
   "toolbar_h1": "H1 - 一级标题",
   "toolbar_h2": "H2 - 二级标题",
   "toolbar_h3": "H3 - 三级标题",
   "toolbar_h4": "H4 - 四级标题",
   "toolbar_h5": "H5 - 五级标题",
+  "toolbar_h6": "H6 - 六级标题",
   "toolbar_imageGridTooltip": "图片网格",
   "toolbar_imagesAlreadyInGrid": "这些图片已经在网格中了",
   "toolbar_italicPlaceholder": "斜体文本",
   "toolbar_mixOptimize": "混排优化",
+  "toolbar_clearFormatting": "清除格式",
   "toolbar_moreTools": "更多工具",
   "toolbar_quotePlaceholder": "引用文本",
+  "composerView_preview": "预览",
+  "composerView_rich": "富文本",
+  "composerView_source": "源码",
+  "composerView_switch": "切换视图",
+  "toolbar_contentActions": "内容操作",
+  "toolbar_cut": "剪切",
+  "toolbar_selectAll": "全选",
+  "toolbar_redo": "恢复",
+  "toolbar_undo": "撤销",
   "toolbar_spoilerPlaceholder": "剧透内容",
   "toolbar_spoilerTooltip": "剧透",
   "toolbar_calloutPlaceholder": "内容",
   "toolbar_calloutTooltip": "插入标注",
-  "toolbar_strikethroughPlaceholder": "删除线文本"
+  "toolbar_strikethroughPlaceholder": "删除线文本",
+  "composer_searchTools": "搜索全部工具",
+  "composer_noTools": "没有匹配的工具",
+  "composer_cursorLeft": "向左移动",
+  "composer_cursorRight": "向右移动",
+  "composer_cursorUp": "向上移动",
+  "composer_cursorDown": "向下移动",
+  "composer_cursorSelect": "扩展选区",
+  "composer_cursorHintSelect": "滑动移动光标 · 单击切换选择",
+  "composer_cursorHintMenu": "滑动移动光标 · 单击打开方向菜单",
+  "composer_cursorHintSelecting": "选择模式:滑动即选择文本",
+  "composer_cursorSemantics": "按住滑动移动光标，单击进入选择模式",
+  "composer_cursorSemanticsMenu": "按住滑动移动光标，单击打开方向菜单",
+  "composer_cursorSemanticsSelecting": "选择模式：滑动选择文本，单击退出",
+  "composer_cursorSemanticsSelectingMenu": "选择模式：滑动选择文本，单击打开方向菜单",
+  "composer_kindTopic": "创建话题",
+  "composer_kindQuestion": "创建问答",
+  "composer_toolsNavigate": "选择",
+  "composer_toolsApply": "应用",
+  "composer_toolsFormat": "格式",
+  "composer_toolsInsert": "插入",
+  "composer_toolsEditing": "编辑",
+  "composer_quickPanel": "快捷面板",
+  "composer_expandToolbar": "展开工具栏",
+  "composer_collapseToolbar": "收起工具栏",
+  "composer_draftUseRemote": "使用云端版本",
+  "composer_draftResolve": "选择版本",
+  "composer_draftReloadFailed": "无法加载云端草稿，已保留本机内容",
+  "table_operations": "表格操作",
+  "table_position": "第 {row} 行 · 第 {column} 列",
+  "table_row_before": "上方插入行",
+  "table_row_after": "下方插入行",
+  "table_column_before": "左侧插入列",
+  "table_column_after": "右侧插入列",
+  "table_delete_row": "删除此行",
+  "table_delete_column": "删除此列",
+  "table_align_left": "左对齐",
+  "table_align_center": "居中对齐",
+  "table_align_right": "右对齐",
+  "table_close": "关闭",
+  "table_cancel": "取消",
+  "table_confirm_delete": "删除",
+  "table_delete_warning": "将删除整行或整列内容，可通过撤销恢复。",
+  "table_changed": "表格已变化或操作失败，请重新操作。",
+  "table_keep_row": "至少保留一行",
+  "table_keep_column": "至少保留一列",
+  "table_select_cell": "点选单元格后操作行列",
+  "@table_position": {
+    "placeholders": {
+      "row": {
+        "type": "int"
+      },
+      "column": {
+        "type": "int"
+      }
+    }
+  },
+  "table_row_target": "第 {number} 行",
+  "table_column_target": "第 {number} 列",
+  "table_format_unavailable": "暂不支持单元格文本格式",
+  "@table_row_target": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      }
+    }
+  },
+  "@table_column_target": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_title": "表格",
+  "tableViewer_dimensions": "{rows} 行 · {columns} 列",
+  "@tableViewer_dimensions": {
+    "placeholders": {
+      "rows": {
+        "type": "int"
+      },
+      "columns": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_matchedCount": "匹配 {matched} / {total} 行",
+  "@tableViewer_matchedCount": {
+    "placeholders": {
+      "matched": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_search": "表内搜索",
+  "tableViewer_searchHint": "搜索单元格内容…",
+  "tableViewer_clearSearch": "清除搜索",
+  "tableViewer_noMatches": "没有找到匹配的行",
+  "tableViewer_freezeFirstColumn": "冻结首列",
+  "tableViewer_zebraStripes": "斑马纹",
+  "tableViewer_displayOptions": "显示选项",
+  "tableViewer_fontSize": "字号缩放",
+  "tableViewer_clearSort": "恢复原序",
+  "tableViewer_landscape": "横屏查看",
+  "tableViewer_exitLandscape": "退出横屏",
+  "tableViewer_export": "复制 / 导出",
+  "tableViewer_copyMarkdown": "复制为 Markdown",
+  "tableViewer_copyCsv": "复制为 CSV",
+  "tableViewer_copyTsv": "复制为制表符 (Excel)",
+  "tableViewer_copiedMarkdown": "已复制为 Markdown 表格",
+  "tableViewer_copiedCsv": "已复制为 CSV",
+  "tableViewer_copiedTsv": "已复制为制表符文本",
+  "tableViewer_cellCopied": "已复制单元格内容",
+  "tableViewer_rowCopied": "已复制整行内容",
+  "tableViewer_copyCell": "复制单元格",
+  "tableViewer_copyRow": "复制整行",
+  "tableViewer_clearSelection": "取消选中",
+  "tableViewer_cellCoord": "第 {row} 行 · {column}",
+  "@tableViewer_cellCoord": {
+    "placeholders": {
+      "row": {
+        "type": "int"
+      },
+      "column": {
+        "type": "String"
+      }
+    }
+  },
+  "tableViewer_filteredColumnsDimensions": "{rows} 行 · {visible}/{total} 列",
+  "@tableViewer_filteredColumnsDimensions": {
+    "placeholders": {
+      "rows": {
+        "type": "int"
+      },
+      "visible": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "tableViewer_viewGrid": "表格视图",
+  "tableViewer_viewCards": "卡片视图",
+  "tableViewer_columns": "显示列",
+  "tableViewer_columnsHint": "勾选需要对比的列",
+  "tableViewer_showAllColumns": "全选",
+  "tableViewer_keepOneColumn": "至少保留一列",
+  "tableViewer_numericSummary": "共 {count} 项 · 合计 {sum} · 均值 {avg} · 范围 {min}~{max}",
+  "@tableViewer_numericSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "sum": {
+        "type": "String"
+      },
+      "avg": {
+        "type": "String"
+      },
+      "min": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  }
 }

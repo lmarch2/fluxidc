@@ -6,12 +6,15 @@ import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../constants.dart';
-import '../network/adapters/cronet_fallback_service.dart';
+import '../app_logger.dart';
+import '../network/adapters/platform_adapter.dart';
 import '../network/doh/network_settings_service.dart';
+import '../network/core/net_core_service.dart';
 import '../network/health/network_health_controller.dart';
 import '../network/proxy/proxy_settings_service.dart';
 import '../../l10n/s.dart';
 import 'log_writer.dart';
+import 'log_policy.dart';
 
 /// 日志文件管理工具
 class LoggerUtils {
@@ -21,20 +24,55 @@ class LoggerUtils {
   static Future<File> getLogFile() => LogWriter.getLogFile();
 
   /// 生成带设备/APP 头信息的分享文件，返回临时文件路径
-  static Future<String> getShareFilePath() async {
-    // 分享前补一条网络健康快照:用户反馈网络问题时,日志里往往只有"某请求
-    // 失败"的结果,没有引擎/降级/盾态/凭证这些状态,归因只能靠猜。
-    NetworkHealthController.instance.dumpToLog('log_share');
-    await LogWriter.instance.flushNow();
+  static Future<String> getShareFilePath({
+    bool fullHistory = true,
+    String? pluginId,
+  }) async {
+    var stage = 'flushLogs';
+    String? sharePath;
+    try {
+      // 分享前补一条网络健康快照:用户反馈网络问题时,日志里往往只有"某请求
+      // 失败"的结果,没有引擎/降级/盾态/凭证这些状态,归因只能靠猜。
+      NetworkHealthController.instance.dumpToLog('log_share');
+      await LogWriter.instance.flushNow();
 
-    final header = await _buildShareHeader();
-    final logContent = await LogWriter.readAllContent();
+      stage = 'buildHeader';
+      final header = await _buildShareHeader();
+      stage = 'readLogs';
+      final logContent = await readLogContent(pluginId: pluginId);
 
-    final logFile = await getLogFile();
-    final dir = logFile.parent;
-    final shareFile = File('${dir.path}/app_log_share.jsonl');
-    await shareFile.writeAsString('$header$logContent');
-    return shareFile.path;
+      stage = 'resolveLogDirectory';
+      final logFile = await getLogFile();
+      final dir = logFile.parent;
+      // 插件和导出范围分别命名，保留系统分享面板正在读取的文件。
+      final scope = fullHistory ? 'all' : 'session';
+      final name = pluginId == null
+          ? 'app_log'
+          : 'plugin_log_${Uri.encodeComponent(pluginId)}';
+      final shareFile = File('${dir.path}/${name}_${scope}_share.jsonl');
+      sharePath = shareFile.path;
+      stage = 'writeExportFile';
+      await shareFile.writeAsString(
+        LogPolicy.export(logContent, fullHistory: fullHistory, headers: header),
+      );
+      return shareFile.path;
+    } catch (error, stackTrace) {
+      AppLogger.error(
+        '生成日志导出文件失败',
+        tag: 'LogExport',
+        error: error,
+        stackTrace: stackTrace,
+        fields: {
+          'stage': stage,
+          'sourcePath': ?sharePath,
+          if (error is FileSystemException) ...{
+            'filePath': error.path,
+            'osErrorCode': error.osError?.errorCode,
+          },
+        },
+      );
+      rethrow;
+    }
   }
 
   /// 获取人类可读的设备和应用信息文本（用于复制）
@@ -52,7 +90,9 @@ class LoggerUtils {
       final deviceInfo = DeviceInfoPlugin();
       if (Platform.isAndroid) {
         final info = await deviceInfo.androidInfo;
-        buf.writeln('平台: Android ${info.version.release} (SDK ${info.version.sdkInt})');
+        buf.writeln(
+          '平台: Android ${info.version.release} (SDK ${info.version.sdkInt})',
+        );
         buf.writeln('设备: ${info.brand} ${info.model}');
       } else if (Platform.isIOS) {
         final info = await deviceInfo.iosInfo;
@@ -60,7 +100,9 @@ class LoggerUtils {
         buf.writeln('设备: ${info.utsname.machine}');
       } else if (Platform.isMacOS) {
         final info = await deviceInfo.macOsInfo;
-        buf.writeln('平台: macOS ${info.majorVersion}.${info.minorVersion}.${info.patchVersion}');
+        buf.writeln(
+          '平台: macOS ${info.majorVersion}.${info.minorVersion}.${info.patchVersion}',
+        );
         buf.writeln('设备: ${info.model} (${info.arch})');
       } else if (Platform.isLinux) {
         final info = await deviceInfo.linuxInfo;
@@ -68,7 +110,6 @@ class LoggerUtils {
       } else if (Platform.isWindows) {
         final info = await deviceInfo.windowsInfo;
         buf.writeln('平台: Windows (${info.buildNumber})');
-        buf.writeln('设备: ${info.computerName}');
       }
     } catch (_) {}
 
@@ -88,18 +129,18 @@ class LoggerUtils {
   }
 
   /// 构建分享文件头部的设备和应用信息（JSONL 格式）
-  static Future<String> _buildShareHeader() async {
-    final buf = StringBuffer();
+  static Future<List<Map<String, dynamic>>> _buildShareHeader() async {
+    final headers = <Map<String, dynamic>>[];
 
     try {
       final pkg = await PackageInfo.fromPlatform();
-      buf.writeln(jsonEncode({
+      headers.add({
         '_header': 'app_info',
         'appName': pkg.appName,
         'version': pkg.version,
         'buildNumber': pkg.buildNumber,
         'packageName': pkg.packageName,
-      }));
+      });
     } catch (_) {}
 
     try {
@@ -145,15 +186,20 @@ class LoggerUtils {
         device = {
           '_header': 'device_info',
           'platform': 'Windows',
-          'computerName': info.computerName,
           'buildNumber': info.buildNumber,
         };
       } else {
-        device = {'_header': 'device_info', 'platform': Platform.operatingSystem};
+        device = {
+          '_header': 'device_info',
+          'platform': Platform.operatingSystem,
+        };
       }
 
       // User-Agent
       device['userAgent'] = AppConstants.userAgent;
+      if (Platform.isIOS || Platform.isMacOS) {
+        device['browserIdentity'] = AppConstants.browserIdentityDiagnostics;
+      }
 
       // WebView 版本
       final webViewVersion = _parseWebViewVersion();
@@ -162,23 +208,25 @@ class LoggerUtils {
       }
 
       // 网络配置信息
-      device.addAll(_getNetworkConfigMap());
+      device.addAll(await _getNetworkConfigMap());
 
-      buf.writeln(jsonEncode(device));
+      headers.add(device);
     } catch (_) {}
 
-    return buf.toString();
+    return headers;
   }
 
   /// 从缓存的 User-Agent 中解析 WebView/浏览器引擎版本
   static String? _parseWebViewVersion() {
+    // Apple UA 的 Version 可能来自兼容回退，不能记录为已确认的内核版本。
+    if (Platform.isIOS || Platform.isMacOS) {
+      final version = AppConstants.verifiedSafariProductVersion;
+      return version == null ? null : 'Safari/$version';
+    }
     final ua = AppConstants.userAgent;
     // Chrome/xxx.x.x.x（Android WebView 和桌面端）
     final chromeMatch = RegExp(r'Chrome/([\d.]+)').firstMatch(ua);
     if (chromeMatch != null) return 'Chrome/${chromeMatch.group(1)}';
-    // Safari/xxx（iOS WKWebView）
-    final safariMatch = RegExp(r'Version/([\d.]+).*Safari').firstMatch(ua);
-    if (safariMatch != null) return 'Safari/${safariMatch.group(1)}';
     return null;
   }
 
@@ -187,24 +235,24 @@ class LoggerUtils {
     final lines = <String>[];
 
     // 适配器
-    final cronet = CronetFallbackService.instance;
-    lines.add('适配器: ${cronet.hasFallenBack ? 'Dart IO' : 'Cronet'}');
+    lines.add('适配器: ${resolveEffectiveAdapter().type.name}');
 
     // DOH 配置
     final doh = NetworkSettingsService.instance.current;
     if (doh.dohEnabled) {
-      final serverName = _findDohServerName(doh.selectedServerUrl);
-      final parts = <String>[serverName];
-      if (doh.preferIPv6) parts.add('IPv6');
-      lines.add('DOH: ${parts.join(', ')}');
+      lines.add('DOH: ${S.current.common_enable}');
     } else {
       lines.add(S.current.deviceInfo_dohOff);
     }
 
+    lines.add(
+      '${S.current.networkSettings_ipProtocol}: ${doh.ipPreference.storageValue}',
+    );
+
     // HTTP 代理
     final proxy = ProxySettingsService.instance.current;
     if (proxy.isValid) {
-      lines.add('代理: ${proxy.host}:${proxy.port}');
+      lines.add('代理: ${proxy.protocol.storageValue}');
     } else {
       lines.add(S.current.deviceInfo_proxyOff);
     }
@@ -212,43 +260,33 @@ class LoggerUtils {
     return lines;
   }
 
-  /// 获取网络配置的 Map（用于分享日志头）
-  static Map<String, dynamic> _getNetworkConfigMap() {
+  /// 获取网络配置的 Map（用于分享日志头，经后台控制 Isolate 异步采集核心诊断）。
+  static Future<Map<String, dynamic>> _getNetworkConfigMap() async {
     final map = <String, dynamic>{};
 
-    final cronet = CronetFallbackService.instance;
-    map['adapter'] = cronet.hasFallenBack ? 'Dart IO' : 'Cronet';
+    map['adapter'] = resolveEffectiveAdapter().type.name;
 
     final doh = NetworkSettingsService.instance.current;
     map['dohEnabled'] = doh.dohEnabled;
-    if (doh.dohEnabled) {
-      map['dohServer'] = doh.selectedServerUrl;
-      map['preferIPv6'] = doh.preferIPv6;
-    }
+    map['ipPreference'] = doh.ipPreference.storageValue;
 
     final proxy = ProxySettingsService.instance.current;
-    map['proxyEnabled'] = proxy.isValid;
-    if (proxy.isValid) {
-      map['proxyHost'] = '${proxy.host}:${proxy.port}';
-    }
+    final diagnostics = await NetCoreService.instance.readDiagnosticsAsync();
+    map.addAll(
+      diagnostics.toLogFields(
+        appProxyEnabled: proxy.isValid,
+      ),
+    );
+    map['fingerprintSelection'] = doh.fingerprintPreset;
 
     return map;
-  }
-
-  /// 根据 DOH 服务器 URL 查找名称
-  static String _findDohServerName(String url) {
-    final servers = NetworkSettingsService.instance.servers;
-    for (final server in servers) {
-      if (server.url == url) return server.name;
-    }
-    return url;
   }
 
   /// 读取并解析 JSONL，逆序返回（最新在前）。
   /// 解析放 isolate，避免数 MB JSONL 在主线程 jsonDecode 造成掉帧。
   /// 对旧格式条目（无 level/type 字段）默认当作 error + general
-  static Future<List<Map<String, dynamic>>> readLogEntries() async {
-    final content = await LogWriter.readAllContent();
+  static Future<List<Map<String, dynamic>>> readLogEntries({String? pluginId}) async {
+    final content = await readLogContent(pluginId: pluginId);
     if (content.trim().isEmpty) return [];
     return compute(_parseLogEntries, content);
   }
@@ -269,8 +307,8 @@ class LoggerUtils {
         if (json['message'] == null) {
           final customParams =
               json['customParameters'] as Map<String, dynamic>?;
-          json['message'] = customParams?['message']?.toString() ??
-              json['error']?.toString();
+          json['message'] =
+              customParams?['message']?.toString() ?? json['error']?.toString();
           // 同时提升 tag
           json['tag'] ??= customParams?['tag']?.toString();
         }
@@ -284,8 +322,12 @@ class LoggerUtils {
   }
 
   /// 读取原始文本（用于复制/分享）
-  static Future<String> readLogContent() => LogWriter.readAllContent();
+  static Future<String> readLogContent({String? pluginId}) => pluginId == null
+      ? LogWriter.readAllContent()
+      : LogWriter.readPluginContent(pluginId);
 
   /// 清空日志
-  static Future<void> clearLogs() => LogWriter.instance.clearAll();
+  static Future<void> clearLogs({String? pluginId}) => pluginId == null
+      ? LogWriter.instance.clearAll()
+      : LogWriter.instance.clearPlugin(pluginId);
 }

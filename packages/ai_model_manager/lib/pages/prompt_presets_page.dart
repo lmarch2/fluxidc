@@ -1,7 +1,8 @@
 import 'dart:convert';
 
 import 'package:common_ui/common_ui.dart';
-import 'package:flutter/material.dart';
+import 'package:m3e_ui/m3e_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -106,21 +107,21 @@ class _PromptPresetsPageState extends ConsumerState<PromptPresetsPage> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: SegmentedButton<PromptType>(
-              segments: [
-                ButtonSegment(
+            child: M3eButtonGroup<PromptType>(
+              items: [
+                M3eButtonGroupItem(
                   value: PromptType.image,
                   label: Text(AiL10n.current.quickPromptsImageTab),
                   icon: const Icon(Symbols.image_rounded),
                 ),
-                ButtonSegment(
+                M3eButtonGroupItem(
                   value: PromptType.text,
                   label: Text(AiL10n.current.quickPromptsTextTab),
                   icon: const Icon(Symbols.chat_rounded),
                 ),
               ],
-              selected: {_type},
-              onSelectionChanged: (s) => setState(() => _type = s.first),
+              selected: _type,
+              onSelected: (type) => setState(() => _type = type),
             ),
           ),
           const SizedBox(height: 12),
@@ -169,7 +170,7 @@ class _PromptPresetsPageState extends ConsumerState<PromptPresetsPage> {
 
   void _addNew() {
     Navigator.of(context).push(
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => PromptPresetEditPage(initialType: _type),
       ),
     );
@@ -177,14 +178,14 @@ class _PromptPresetsPageState extends ConsumerState<PromptPresetsPage> {
 
   void _openEdit(PromptPreset preset) {
     Navigator.of(context).push(
-      MaterialPageRoute(
+      InteractionPageRoute(
         builder: (_) => PromptPresetEditPage(preset: preset),
       ),
     );
   }
 
   Future<void> _confirmReset() async {
-    final ok = await showDialog<bool>(
+    final ok = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         content: Text(AiL10n.current.quickPromptsResetBuiltInsConfirm),
@@ -200,7 +201,7 @@ class _PromptPresetsPageState extends ConsumerState<PromptPresetsPage> {
         ],
       ),
     );
-    if (ok == true) {
+    if (ok == true && mounted) {
       await ref
           .read(promptPresetListProvider.notifier)
           .resetBuiltInsToDefault();
@@ -396,7 +397,8 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
               if (!preset.builtIn)
                 SwipeAction(
                   icon: Symbols.edit_rounded,
-                  color: Colors.blue,
+                  color: Theme.of(context).colorScheme.primary,
+                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
                   label: AiL10n.current.edit,
                   onPressed: () => widget.onEdit(preset),
                 ),
@@ -405,7 +407,8 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
                   icon: preset.hidden
                       ? Symbols.visibility_rounded
                       : Symbols.visibility_off_rounded,
-                  color: Colors.orange,
+                  color: Theme.of(context).colorScheme.tertiary,
+                  foregroundColor: Theme.of(context).colorScheme.onTertiary,
                   label: preset.hidden
                       ? AiL10n.current.quickPromptsUnhide
                       : AiL10n.current.quickPromptsHide,
@@ -422,18 +425,20 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
               if (!preset.builtIn)
                 SwipeAction(
                   icon: Symbols.content_copy_rounded,
-                  color: Colors.teal,
+                  color: Theme.of(context).colorScheme.secondary,
+                  foregroundColor: Theme.of(context).colorScheme.onSecondary,
                   label: AiL10n.current.presetExport,
                   onPressed: () => _PromptPresetsPageState.exportPreset(preset),
                 ),
               if (!preset.builtIn)
                 SwipeAction(
                   icon: Symbols.delete_rounded,
-                  color: Colors.red,
+                  color: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                   label: AiL10n.current.delete,
                   onPressed: () async {
                     final ok = await _confirmDelete(context, preset.name);
-                    if (ok) {
+                    if (ok && mounted) {
                       await ref
                           .read(promptPresetListProvider.notifier)
                           .deletePreset(preset.id);
@@ -443,8 +448,8 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
             ],
             child: Card(
               clipBehavior: Clip.antiAlias,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(12),
               ),
               child: InkWell(
                 onTap: !preset.builtIn ? () => widget.onEdit(preset) : null,
@@ -466,9 +471,11 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
                         width: 36,
                         height: 36,
                         alignment: Alignment.center,
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: theme.colorScheme.surfaceContainerHigh,
-                          borderRadius: BorderRadius.circular(8),
+                          shape: RoundedSuperellipseBorder(
+                            borderRadius: context.shapes.borderRadius(8),
+                          ),
                         ),
                         child: PresetIcon(
                           iconRaw: preset.iconRaw,
@@ -555,11 +562,13 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
   Widget _badge(ThemeData theme, String text, {bool dim = false}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: dim
             ? theme.colorScheme.surfaceContainerHighest
             : theme.colorScheme.primaryContainer.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(4),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(4),
+        ),
       ),
       child: Text(
         text,
@@ -574,7 +583,7 @@ class _ReorderableGroupState extends ConsumerState<_ReorderableGroup> {
   }
 
   Future<bool> _confirmDelete(BuildContext context, String name) async {
-    final result = await showDialog<bool>(
+    final result = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         content: Text(AiL10n.current.quickPromptsDeleteConfirm(name)),

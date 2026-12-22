@@ -1,6 +1,9 @@
+import 'package:common_ui/common_ui.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
+import '../modules/metaverse/plugin/providers/metaverse_plugin_providers.dart';
+import '../modules/metaverse/plugin/metaverse_plugin_backup.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cross_file/cross_file.dart';
@@ -10,14 +13,17 @@ import '../l10n/s.dart';
 import '../utils/share_utils.dart';
 import '../providers/app_state_refresher.dart';
 import '../providers/core_providers.dart';
+import '../providers/image_ocr_provider.dart';
 import '../providers/theme_provider.dart';
 import '../utils/dialog_utils.dart';
 import '../services/data_management/cache_size_service.dart';
 import '../services/data_management/data_backup_service.dart';
 import '../services/toast_service.dart';
 import '../settings/definitions/data_management_defs.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
 import 'package:path/path.dart' as p;
+
 import '../widgets/settings/settings_group_page.dart';
 
 /// 数据管理页面（数据驱动版）
@@ -61,6 +67,7 @@ class _CacheManagementSectionState
   Map<ImageCacheCategory, int>? _breakdown;
   int _aiChatDataSize = -1;
   int _cookieCacheSize = -1;
+  int _ocrModelSize = -1;
   bool _isClearing = false;
 
   /// 勾选状态。默认全选(Telegram 同款)。
@@ -74,22 +81,24 @@ class _CacheManagementSectionState
 
   Future<void> _loadCacheSizes() async {
     final prefs = ref.read(sharedPreferencesProvider);
+    final ocrStore = ref.read(ocrModelStoreProvider);
     final results = await Future.wait([
       CacheSizeService.getImageCacheBreakdown(),
       CacheSizeService.getAiChatDataSize(prefs),
       CacheSizeService.getCookieCacheSize(),
+      ocrStore.installedBytes(),
     ]);
     if (mounted) {
       setState(() {
         _breakdown = results[0] as Map<ImageCacheCategory, int>;
         _aiChatDataSize = results[1] as int;
         _cookieCacheSize = results[2] as int;
+        _ocrModelSize = results[3] as int;
       });
     }
   }
 
-  int get _imageTotal =>
-      _breakdown?.values.fold(0, (a, b) => a! + b) ?? -1;
+  int get _imageTotal => _breakdown?.values.fold(0, (a, b) => a! + b) ?? -1;
 
   int get _selectedSize {
     final b = _breakdown;
@@ -108,14 +117,13 @@ class _CacheManagementSectionState
   }
 
   String _categoryName(ImageCacheCategory c) => switch (c) {
-        ImageCacheCategory.content => S.current.dataManagement_categoryContent,
-        ImageCacheCategory.emoji => S.current.dataManagement_categoryEmoji,
-        ImageCacheCategory.avatar => S.current.dataManagement_categoryAvatar,
-        ImageCacheCategory.sticker => S.current.dataManagement_categorySticker,
-        ImageCacheCategory.external =>
-          S.current.dataManagement_categoryExternal,
-        ImageCacheCategory.other => S.current.dataManagement_categoryOther,
-      };
+    ImageCacheCategory.content => S.current.dataManagement_categoryContent,
+    ImageCacheCategory.emoji => S.current.dataManagement_categoryEmoji,
+    ImageCacheCategory.avatar => S.current.dataManagement_categoryAvatar,
+    ImageCacheCategory.sticker => S.current.dataManagement_categorySticker,
+    ImageCacheCategory.external => S.current.dataManagement_categoryExternal,
+    ImageCacheCategory.other => S.current.dataManagement_categoryOther,
+  };
 
   /// 分类色:固定统计色板 + harmonizeWith(primary) 向主题色调和。
   ///
@@ -171,10 +179,37 @@ class _CacheManagementSectionState
 
     setState(() => _isClearing = true);
     try {
-      final prefs = ref.read(sharedPreferencesProvider);
-      await AiChatStorageService(prefs).deleteAllSessions();
-      setState(() => _aiChatDataSize = 0);
+      await ref.read(aiChatStorageServiceProvider).deleteAllSessions();
+      if (mounted) {
+        setState(() => _aiChatDataSize = 0);
+      }
       ToastService.showSuccess(S.current.dataManagement_aiChatCleared);
+    } catch (e) {
+      ToastService.showError(S.current.common_clearFailed(e.toString()));
+    } finally {
+      if (mounted) setState(() => _isClearing = false);
+    }
+  }
+
+  Future<void> _clearOcrModel() async {
+    final size = _ocrModelSize;
+    final confirmed = await _showConfirmDialog(
+      title: S.current.dataManagement_clearOcrModelTitle,
+      content: S.current.dataManagement_clearOcrModelContent,
+      confirmText: S.current.common_clear,
+    );
+    if (confirmed != true) return;
+
+    setState(() => _isClearing = true);
+    try {
+      await ref.read(ocrModelStoreProvider).clear();
+      ref.read(localOcrServiceProvider).clearCache();
+      if (mounted) {
+        setState(() => _ocrModelSize = 0);
+      }
+      ToastService.showSuccess(
+        S.current.dataManagement_freedSpace(CacheSizeService.formatSize(size)),
+      );
     } catch (e) {
       ToastService.showError(S.current.common_clearFailed(e.toString()));
     } finally {
@@ -307,9 +342,8 @@ class _CacheManagementSectionState
                 width: double.infinity,
                 height: 44,
                 child: FilledButton(
-                  onPressed: _isClearing ||
-                          breakdown == null ||
-                          _selectedSize <= 0
+                  onPressed:
+                      _isClearing || breakdown == null || _selectedSize <= 0
                       ? null
                       : _clearSelected,
                   child: _isClearing
@@ -330,6 +364,14 @@ class _CacheManagementSectionState
           children: [
             _buildLocalDataTile(
               theme: theme,
+              icon: Symbols.document_scanner_rounded,
+              title: context.l10n.dataManagement_ocrModel,
+              size: _ocrModelSize,
+              emptyLabel: context.l10n.dataManagement_ocrModelNotDownloaded,
+              onClear: _isClearing ? null : _clearOcrModel,
+            ),
+            _buildLocalDataTile(
+              theme: theme,
               icon: Symbols.smart_toy_rounded,
               title: context.l10n.dataManagement_aiChatData,
               size: _aiChatDataSize,
@@ -348,11 +390,7 @@ class _CacheManagementSectionState
     );
   }
 
-  Widget _buildCategoryTile(
-    ThemeData theme,
-    ImageCacheCategory c,
-    int? size,
-  ) {
+  Widget _buildCategoryTile(ThemeData theme, ImageCacheCategory c, int? size) {
     final color = _categoryColor(c, theme.colorScheme);
     final empty = size != null && size <= 0;
     final checked = _selected.contains(c) && !empty;
@@ -377,12 +415,12 @@ class _CacheManagementSectionState
         onChanged: empty || _isClearing
             ? null
             : (v) => setState(() {
-                  if (v == true) {
-                    _selected.add(c);
-                  } else {
-                    _selected.remove(c);
-                  }
-                }),
+                if (v == true) {
+                  _selected.add(c);
+                } else {
+                  _selected.remove(c);
+                }
+              }),
       ),
       title: Text.rich(
         TextSpan(
@@ -412,12 +450,12 @@ class _CacheManagementSectionState
       onTap: empty || _isClearing
           ? null
           : () => setState(() {
-                if (_selected.contains(c)) {
-                  _selected.remove(c);
-                } else {
-                  _selected.add(c);
-                }
-              }),
+              if (_selected.contains(c)) {
+                _selected.remove(c);
+              } else {
+                _selected.add(c);
+              }
+            }),
     );
   }
 
@@ -426,12 +464,16 @@ class _CacheManagementSectionState
     required IconData icon,
     required String title,
     required int size,
+    String? emptyLabel,
     required VoidCallback? onClear,
   }) {
+    final subtitle = size == 0 && emptyLabel != null
+        ? emptyLabel
+        : _formatCacheSize(size);
     return ListTile(
       leading: Icon(icon),
       title: Text(title),
-      subtitle: Text(_formatCacheSize(size)),
+      subtitle: Text(subtitle),
       trailing: TextButton(
         onPressed: size <= 0 ? null : onClear,
         child: Text(S.current.common_clear),
@@ -484,8 +526,8 @@ class _SegmentedBarPainter extends CustomPainter {
     final total = segments.fold<int>(0, (a, s) => a + s.size);
     if (total <= 0 || segments.isEmpty) {
       paint.color = emptyColor;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(Offset.zero & size, radius),
+      canvas.drawRSuperellipse(
+        RSuperellipse.fromRectAndRadius(Offset.zero & size, radius),
         paint,
       );
       return;
@@ -494,9 +536,7 @@ class _SegmentedBarPainter extends CustomPainter {
     final usable = (size.width - gapTotal).clamp(0.0, double.infinity);
 
     // 先按占比分宽,再把不足保底的段抬到保底,超出部分从最大段扣回。
-    final widths = [
-      for (final s in segments) usable * s.size / total,
-    ];
+    final widths = [for (final s in segments) usable * s.size / total];
     var deficit = 0.0;
     for (var i = 0; i < widths.length; i++) {
       if (widths[i] < _minSegWidth) {
@@ -509,15 +549,17 @@ class _SegmentedBarPainter extends CustomPainter {
       for (var i = 1; i < widths.length; i++) {
         if (widths[i] > widths[maxIdx]) maxIdx = i;
       }
-      widths[maxIdx] =
-          (widths[maxIdx] - deficit).clamp(_minSegWidth, double.infinity);
+      widths[maxIdx] = (widths[maxIdx] - deficit).clamp(
+        _minSegWidth,
+        double.infinity,
+      );
     }
 
     var x = 0.0;
     for (var i = 0; i < segments.length; i++) {
       paint.color = segments[i].color;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
+      canvas.drawRSuperellipse(
+        RSuperellipse.fromRectAndRadius(
           Rect.fromLTWH(x, 0, widths[i], size.height),
           radius,
         ),
@@ -549,9 +591,11 @@ class _ShimmerBox extends StatelessWidget {
     return Container(
       width: width,
       height: height,
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(4),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(4),
+        ),
       ),
     );
   }
@@ -588,7 +632,10 @@ class DataBackupSection extends ConsumerWidget {
 
     try {
       final prefs = ref.read(sharedPreferencesProvider);
-      final filePath = await DataBackupService.exportToFile(prefs);
+      final plugins = await ref.read(metaversePluginBackupProvider.future);
+      final filePath = await DataBackupService.exportToFile(prefs, sections: {
+        MetaversePluginBackup.section: await plugins.export(ref.read(metaversePluginStoreProvider)),
+      });
       // 只保存、不走分享面板:备份里是明文 API Key / 代理密码 / Notion Token,
       // 分享面板一手滑就发进聊天软件了。
       final outcome = await ShareUtils.saveFile(
@@ -600,22 +647,26 @@ class DataBackupSection extends ConsumerWidget {
       }
     } catch (e) {
       ToastService.showError(
-          S.current.dataManagement_exportFailed(e.toString()));
+        S.current.dataManagement_exportFailed(e.toString()),
+      );
     }
   }
 
   Future<void> _importData(BuildContext context, WidgetRef ref) async {
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final result = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['json'],
       );
-      if (result == null || result.files.isEmpty) return;
+      if (result == null) return;
 
-      final filePath = result.files.single.path;
+      final filePath = result.path;
       if (filePath == null) return;
 
       final backup = await DataBackupService.parseBackupFile(filePath);
+      final pluginBackup = await ref.read(metaversePluginBackupProvider.future);
+      final pluginSection = pluginBackup.sectionFrom(backup);
+      final restore = pluginBackup.validate(pluginSection);
       final data = backup['data'] as Map<String, dynamic>;
       final apiKeys = backup['apiKeys'] as Map<String, dynamic>?;
       final appVersion =
@@ -633,6 +684,7 @@ class DataBackupSection extends ConsumerWidget {
         details.writeln(S.current.dataManagement_apiKeysCount(apiKeys.length));
       }
       details.write('\n${S.current.dataManagement_importWarning}');
+      if (restore.isNotEmpty) details.write('\n${S.current.metaverse_restoreNote}');
 
       final confirmed = await showAppDialog<bool>(
         context: context,
@@ -655,12 +707,15 @@ class DataBackupSection extends ConsumerWidget {
 
       final prefs = ref.read(sharedPreferencesProvider);
       await DataBackupService.importData(prefs, backup);
+      pluginBackup.stage(pluginSection);
+      ref.invalidate(metaversePendingRestoreProvider);
       ToastService.showSuccess(S.current.dataManagement_importSuccess);
     } on FormatException catch (e) {
       ToastService.showError(e.message);
     } catch (e) {
       ToastService.showError(
-          S.current.dataManagement_importFailed(e.toString()));
+        S.current.dataManagement_importFailed(e.toString()),
+      );
     }
   }
 

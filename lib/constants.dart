@@ -1,12 +1,26 @@
 import 'dart:async';
 import 'dart:io';
+
+import 'package:dio/dio.dart' show Dio;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:ua_client_hints/ua_client_hints.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 import 'config/site_customization.dart';
 import 'config/sites/idcflare.dart';
+import 'services/network/apple_user_agent.dart';
+import 'services/network/client_hints.dart';
 import 'services/windows_webview_environment_service.dart';
+
+/// 桌面端 Headless WebView UA 采样的最小可控抽象（用于测试注入与统一超时释放）。
+typedef DesktopUaRunner = ({
+  Future<void> Function() run,
+  Future<String?> userAgentFuture,
+  Future<void> Function() dispose,
+});
+
+typedef DesktopUaRunnerFactory = DesktopUaRunner Function();
 
 /// 应用常量
 class AppConstants {
@@ -33,144 +47,523 @@ class AppConstants {
   /// 设为 false 时，不使用 WebView 同步，Cookie 由 Dio Set-Cookie 与本地存储维护
   static const bool enableWebViewCookieSync = false;
 
+  /// 持久化缓存真实 WebView UA 的偏好键（配合平台与系统版本键自动失效刷新）。
+  static const String cachedUserAgentPrefKey = 'cached_webview_user_agent_v1';
+  static const String cachedUserAgentEnvKey =
+      'cached_webview_user_agent_env_v1';
+  static const String cachedSafariVersionPrefKey = 'cached_safari_version_v1';
+
   /// 缓存的 User-Agent
   static String? _cachedUserAgent;
-  static final Completer<String> _uaCompleter = Completer<String>();
+  static Completer<String> _uaCompleter = Completer<String>();
   static bool _uaInitialized = false;
+  static bool _uaFromValidCache = false;
+  static Future<String?>? _backgroundRefreshFuture;
 
-  /// macOS Safari 真实版本号（从 /Applications/Safari.app 读取），
+  /// 上一轮桌面端 UA 刷新超时后仍在原生层挂起的清理任务。
+  /// 挂起期间阻止并发新建第二个原生实例，直到迟到的 `run()` 结束并精确释放 1 次。
+  static Future<void>? _pendingNativeDesktopUaCleanup;
+
+  /// UA 变化通知（首帧后后台校验发现系统或内核升级导致 UA 变化时触发）。
+  static final ValueNotifier<String?> userAgentNotifier = ValueNotifier<String?>(
+    null,
+  );
+
+  /// 弱引用登记需要同步默认 `User-Agent` header 的 Dio 实例，避免泄漏。
+  static final List<WeakReference<Dio>> _registeredDios = [];
+
+  @visibleForTesting
+  static String Function()? debugEnvKeyProvider;
+
+  @visibleForTesting
+  static Future<String?> Function()? debugRuntimeUaFetcher;
+
+  @visibleForTesting
+  static Future<String?> Function()? debugSafariVersionReader;
+
+  @visibleForTesting
+  static Future<void> Function()? debugDesktopEnsureEnvironment;
+
+  @visibleForTesting
+  static DesktopUaRunnerFactory? debugDesktopUaRunnerFactory;
+
+  @visibleForTesting
+  static Duration debugWebViewUaTimeout = const Duration(seconds: 10);
+
+  @visibleForTesting
+  static bool get hasPendingDesktopUaCleanupForTesting =>
+      _pendingNativeDesktopUaCleanup != null;
+
+  /// Apple 平台 Safari 真实产品版本号（从 Safari Bundle 读取），
   /// 用于补齐 WKWebView 默认 UA 缺失的 `Version/x.y`。
-  static String? _cachedMacSafariVersion;
+  static String? _cachedSafariVersion;
+  static String _safariReadStatus = 'not_read';
+  static Map<String, dynamic> _nativeBrowserIdentity = {};
 
-  /// 与原生层通信的系统信息 channel（目前只有 macOS 用到）
-  static const MethodChannel _systemInfoChannel = MethodChannel('com.fluxdo/system_info');
+  static String? get verifiedSafariProductVersion =>
+      iosSafariUserAgentVersion(_cachedSafariVersion);
 
-  /// 缓存的 Client Hints 请求头（仅移动端可用）
+  static Map<String, Object?> get browserIdentityDiagnostics => {
+    ..._nativeBrowserIdentity,
+    ...appleBrowserIdentityDiagnostics(
+      userAgent: userAgent,
+      safariProductVersion: _cachedSafariVersion,
+      readStatus: _safariReadStatus,
+    ),
+  };
+
+  /// 与 Apple 原生层通信的系统信息 channel。
+  static const MethodChannel _systemInfoChannel = MethodChannel(
+    'com.fluxdo/system_info',
+  );
+
+  /// 缓存的 Client Hints 请求头（仅安卓；iOS 的 Safari 内核不支持 Client Hints）
   static Map<String, String>? _cachedClientHints;
 
-  /// 初始化 User-Agent（应用启动时调用一次）
-  /// 获取 WebView 的真实 UA 并移除 wv 标识（解决 Google 登录问题）
-  static Future<void> initUserAgent() async {
-    if (_uaInitialized) return;
-    _uaInitialized = true;
+  /// 当前运行环境的平台与系统版本键；系统升级后自动失效旧 UA 缓存并触发刷新。
+  static String currentUserAgentEnvKey() =>
+      debugEnvKeyProvider?.call() ??
+      '${Platform.operatingSystem}|${Platform.operatingSystemVersion}';
 
-    if (Platform.isWindows || Platform.isLinux) {
-      try {
-        final runtimeUa = await _getDesktopWebViewUserAgent();
-        if (runtimeUa != null && runtimeUa.isNotEmpty) {
-          _cachedUserAgent = runtimeUa;
-          debugPrint(
-            '[AppConstants] Desktop WebView runtime UA: $_cachedUserAgent',
-          );
-        } else {
-          _cachedUserAgent = _buildDefaultUserAgent();
-          debugPrint(
-            '[AppConstants] Desktop WebView runtime UA 为空，使用内置默认 UA: '
-            '$_cachedUserAgent',
-          );
-        }
-      } catch (e) {
-        debugPrint('[AppConstants] 获取 Desktop WebView UA 失败: $e');
-        _cachedUserAgent = _buildDefaultUserAgent();
+  /// 登记一个 Dio 实例，使其默认 headers 中的 `User-Agent` 与最新 UA 保持同步。
+  static void registerDioForUserAgentSync(Dio dio) {
+    _registeredDios.removeWhere((ref) => ref.target == null);
+    if (!_registeredDios.any((ref) => identical(ref.target, dio))) {
+      _registeredDios.add(WeakReference(dio));
+    }
+    if (_cachedUserAgent != null) {
+      dio.options.headers['User-Agent'] = _cachedUserAgent;
+    }
+  }
+
+  static void _syncRegisteredDioHeaders(String ua) {
+    _registeredDios.removeWhere((ref) {
+      final dio = ref.target;
+      if (dio == null) return true;
+      dio.options.headers['User-Agent'] = ua;
+      return false;
+    });
+  }
+
+  static void _applyResolvedUserAgent(String ua) {
+    final changed = _cachedUserAgent != ua;
+    _cachedUserAgent = ua;
+    _initClientHints();
+    if (!_uaCompleter.isCompleted) {
+      _uaCompleter.complete(ua);
+    }
+    if (changed) {
+      _syncRegisteredDioHeaders(ua);
+      userAgentNotifier.value = ua;
+    }
+  }
+
+  /// 冷启动首帧前极速同步初始化 UA（零 WebView 启动、零平台通道阻塞）。
+  ///
+  /// - 若持久化缓存命中且系统版本/平台键一致，立即采用缓存的真实 WebView UA；
+  /// - 无缓存或系统版本升级导致键失效时，立即采用平台默认 UA 保障首帧零阻塞启动，
+  ///   待首帧渲染完成后由 [refreshUserAgentInBackground] 后台校验刷新真实 UA。
+  /// 返回值表示本次是否命中有效持久化缓存。
+  static bool initUserAgentFromCache(SharedPreferences prefs) {
+    final envKey = currentUserAgentEnvKey();
+    final cachedEnv = prefs.getString(cachedUserAgentEnvKey);
+    final cachedUa = prefs.getString(cachedUserAgentPrefKey);
+    final envMatches = cachedEnv == envKey;
+
+    if (envMatches && (Platform.isMacOS || Platform.isIOS)) {
+      final cachedSafari = iosSafariUserAgentVersion(
+        prefs.getString(cachedSafariVersionPrefKey),
+      );
+      if (cachedSafari != null) {
+        _cachedSafariVersion = cachedSafari;
+        _safariReadStatus = 'cached';
       }
-      _uaCompleter.complete(_cachedUserAgent!);
-      await _initClientHints();
+    }
+
+    _uaInitialized = true;
+    if (envMatches && cachedUa != null && cachedUa.isNotEmpty) {
+      _uaFromValidCache = true;
+      _applyResolvedUserAgent(cachedUa);
+      debugPrint('[AppConstants] 命中持久化缓存 UA: $_cachedUserAgent');
+      return true;
+    }
+
+    _uaFromValidCache = false;
+    _applyResolvedUserAgent(_buildDefaultUserAgent());
+    debugPrint(
+      '[AppConstants] UA 缓存${cachedUa == null ? '未命中' : '因系统版本变化失效'}，'
+      '使用默认 UA 立即启动，待首帧后后台校验刷新: $_cachedUserAgent',
+    );
+    return false;
+  }
+
+  /// 初始化 User-Agent（兼容入口：优先秒读持久化缓存，绝不在首帧前阻塞冷启 WebView）。
+  static Future<void> initUserAgent({SharedPreferences? prefs}) async {
+    if (_uaInitialized) {
+      await _uaCompleter.future;
       return;
     }
+    SharedPreferences? resolvedPrefs = prefs;
+    if (resolvedPrefs == null) {
+      try {
+        resolvedPrefs = await SharedPreferences.getInstance();
+      } catch (e) {
+        debugPrint('[AppConstants] 读取 SharedPreferences 失败，回退默认 UA: $e');
+      }
+    }
+    if (resolvedPrefs != null) {
+      initUserAgentFromCache(resolvedPrefs);
+      return;
+    }
+    _uaInitialized = true;
+    _uaFromValidCache = false;
+    _applyResolvedUserAgent(_buildDefaultUserAgent());
+  }
+
+  /// 首帧渲染完成后后台校验并刷新真实 WebView UA（single-flight 防并发）。
+  ///
+  /// 若获取到的真实 UA 与缓存或当前环境键不一致，则持久化新 UA 并同步更新
+  /// [userAgent]、[clientHints]、[userAgentNotifier] 与已登记 Dio 的默认 headers。
+  /// 异常与超时全部静默兜底，绝不留下未释放的 [HeadlessInAppWebView] 孤儿实例。
+  static Future<String?> refreshUserAgentInBackground({
+    SharedPreferences? prefs,
+  }) {
+    final existing = _backgroundRefreshFuture;
+    if (existing != null) return existing;
+
+    final task = _runBackgroundUserAgentRefresh(prefs: prefs);
+    _backgroundRefreshFuture = task;
+    task.whenComplete(() {
+      if (identical(_backgroundRefreshFuture, task)) {
+        _backgroundRefreshFuture = null;
+      }
+    });
+    return task;
+  }
+
+  static Future<String?> _runBackgroundUserAgentRefresh({
+    SharedPreferences? prefs,
+  }) async {
+    SharedPreferences? resolvedPrefs = prefs;
+    if (resolvedPrefs == null) {
+      try {
+        resolvedPrefs = await SharedPreferences.getInstance();
+      } catch (e) {
+        debugPrint('[AppConstants] 后台刷新 UA 获取 SharedPreferences 失败: $e');
+      }
+    }
+
+    final envKey = currentUserAgentEnvKey();
+    String? freshUa;
 
     try {
-      // 移动端 / macOS 尝试获取 WebView 的真实 UA，确保 UA 与 WebView 能力匹配
-      if (Platform.isMacOS) {
-        // macOS WKWebView 默认 UA 缺 Version/x.y 和 Safari/，sanitize 时要补；
-        // 这里先读真实 Safari 版本号缓存住。
-        _cachedMacSafariVersion = await _readMacSafariVersion();
-      }
-      final webViewUA = await InAppWebViewController.getDefaultUserAgent();
-      // 清理 UA，使其看起来像普通浏览器
-      _cachedUserAgent = _sanitizeUserAgent(webViewUA);
-      debugPrint('[AppConstants] WebView UA: $webViewUA');
-      debugPrint('[AppConstants] Sanitized UA: $_cachedUserAgent');
-    } catch (e) {
-      debugPrint('[AppConstants] 获取 WebView UA 失败: $e');
-      _cachedUserAgent = _buildDefaultUserAgent();
-    }
-    _uaCompleter.complete(_cachedUserAgent!);
+      if (debugRuntimeUaFetcher != null) {
+        final stopwatch = Stopwatch()..start();
+        Duration remainingTimeout() {
+          final remaining = debugWebViewUaTimeout - stopwatch.elapsed;
+          return remaining.isNegative ? Duration.zero : remaining;
+        }
 
-    // 初始化 Client Hints（仅 Android/iOS）
-    await _initClientHints();
+        if (Platform.isMacOS || Platform.isIOS) {
+          final Future<String?> safariFuture = () async {
+            return await (debugSafariVersionReader?.call() ??
+                _readSafariVersion());
+          }();
+          _cachedSafariVersion = await safariFuture.timeout(
+            remainingTimeout(),
+            onTimeout: () => _cachedSafariVersion,
+          );
+        }
+        // 显式包装为 Future<String?>，防止 fetcher 仅 throw 推导为 Future<Never>
+        // 导致 `.timeout(onTimeout: () => null)` 触发协变 TypeError 与未捕获异常。
+        final Future<String?> rawFuture = () async {
+          return await debugRuntimeUaFetcher!();
+        }();
+        final raw = await rawFuture.timeout(
+          remainingTimeout(),
+          onTimeout: () => null,
+        );
+        if (raw != null && raw.isNotEmpty) {
+          freshUa = Platform.isWindows ? raw : _sanitizeUserAgent(raw);
+        }
+      } else if (Platform.isWindows ||
+          debugDesktopEnsureEnvironment != null ||
+          debugDesktopUaRunnerFactory != null) {
+        final runtimeUa = await _getDesktopWebViewUserAgent();
+        if (runtimeUa != null && runtimeUa.isNotEmpty) {
+          freshUa = runtimeUa;
+        }
+      } else {
+        final stopwatch = Stopwatch()..start();
+        Duration remainingTimeout() {
+          final remaining = debugWebViewUaTimeout - stopwatch.elapsed;
+          return remaining.isNegative ? Duration.zero : remaining;
+        }
+
+        if (Platform.isMacOS || Platform.isIOS) {
+          final Future<String?> safariFuture = () async {
+            return await (debugSafariVersionReader?.call() ??
+                _readSafariVersion());
+          }();
+          _cachedSafariVersion = await safariFuture.timeout(
+            remainingTimeout(),
+            onTimeout: () => _cachedSafariVersion,
+          );
+        }
+        final Future<String?> webViewFuture = () async {
+          return await InAppWebViewController.getDefaultUserAgent();
+        }();
+        final webViewUA = await webViewFuture.timeout(
+          remainingTimeout(),
+          onTimeout: () => null,
+        );
+        if (webViewUA != null && webViewUA.isNotEmpty) {
+          freshUa = _sanitizeUserAgent(webViewUA);
+        }
+      }
+    } catch (e) {
+      debugPrint('[AppConstants] 后台校验刷新 WebView UA 失败（静默兜底）: $e');
+      return null;
+    }
+
+    if (freshUa == null || freshUa.isEmpty) {
+      return null;
+    }
+
+    if (resolvedPrefs != null) {
+      final prevUa = resolvedPrefs.getString(cachedUserAgentPrefKey);
+      final prevEnv = resolvedPrefs.getString(cachedUserAgentEnvKey);
+      final prevSafari = resolvedPrefs.getString(cachedSafariVersionPrefKey);
+      final safari = verifiedSafariProductVersion;
+      if (prevUa != freshUa || prevEnv != envKey) {
+        try {
+          await resolvedPrefs.setString(cachedUserAgentPrefKey, freshUa);
+          await resolvedPrefs.setString(cachedUserAgentEnvKey, envKey);
+        } catch (e) {
+          debugPrint('[AppConstants] 持久化缓存 UA 失败（忽略）: $e');
+        }
+      }
+      if (safari != null && safari != prevSafari) {
+        try {
+          await resolvedPrefs.setString(cachedSafariVersionPrefKey, safari);
+        } catch (e) {
+          debugPrint('[AppConstants] 持久化 Safari 版本失败（忽略）: $e');
+        }
+      }
+    }
+
+    _uaInitialized = true;
+    _uaFromValidCache = true;
+    _applyResolvedUserAgent(freshUa);
+    debugPrint('[AppConstants] 后台 UA 校验刷新完成: $_cachedUserAgent');
+    return freshUa;
+  }
+
+  /// 当前是否已经从有效持久化缓存或真实 WebView 刷新确认过 UA。
+  @visibleForTesting
+  static bool get isUserAgentFromValidCacheForTesting => _uaFromValidCache;
+
+  /// 仅供测试重置 UA 状态，避免用例间污染。
+  @visibleForTesting
+  static void resetUserAgentForTesting() {
+    _cachedUserAgent = null;
+    _uaCompleter = Completer<String>();
+    _uaInitialized = false;
+    _uaFromValidCache = false;
+    _backgroundRefreshFuture = null;
+    _pendingNativeDesktopUaCleanup = null;
+    _cachedSafariVersion = null;
+    _safariReadStatus = 'not_read';
+    _nativeBrowserIdentity = {};
+    _cachedClientHints = null;
+    userAgentNotifier.value = null;
+    _registeredDios.clear();
+    debugEnvKeyProvider = null;
+    debugRuntimeUaFetcher = null;
+    debugSafariVersionReader = null;
+    debugDesktopEnsureEnvironment = null;
+    debugDesktopUaRunnerFactory = null;
+    debugWebViewUaTimeout = const Duration(seconds: 10);
+  }
+
+  /// 核心首次启动时 Windows 若命中缓存则返回已确认真实 UA，否则由现有指纹采样核对模板。
+  static String? get initializedUserAgent =>
+      _uaFromValidCache ? _cachedUserAgent : null;
+
+  static DesktopUaRunner _createDefaultDesktopUaRunner() {
+    final completer = Completer<String?>();
+    final headlessWebView = HeadlessInAppWebView(
+      webViewEnvironment: WindowsWebViewEnvironmentService.instance.environment,
+      initialSettings: InAppWebViewSettings(
+        javaScriptEnabled: false,
+        isInspectable: false,
+      ),
+      onWebViewCreated: (controller) async {
+        if (completer.isCompleted) return;
+        try {
+          final settings = await controller.getSettings();
+          if (!completer.isCompleted) completer.complete(settings?.userAgent);
+        } catch (e) {
+          debugPrint('[AppConstants] 读取 WebView 原生 UA 设置失败: $e');
+          if (!completer.isCompleted) completer.complete(null);
+        }
+      },
+      onReceivedError: (controller, request, error) {
+        if (!completer.isCompleted) {
+          debugPrint(
+            '[AppConstants] WebView UA 页面加载失败: ${error.description}',
+          );
+          completer.complete(null);
+        }
+      },
+    );
+    return (
+      run: headlessWebView.run,
+      userAgentFuture: completer.future,
+      dispose: headlessWebView.dispose,
+    );
   }
 
   static Future<String?> _getDesktopWebViewUserAgent() async {
-    if (Platform.isWindows) {
-      await WindowsWebViewEnvironmentService.instance.initialize();
+    final timeout = debugWebViewUaTimeout;
+    final stopwatch = Stopwatch()..start();
+
+    Duration remainingTimeout() {
+      final remaining = timeout - stopwatch.elapsed;
+      return remaining.isNegative ? Duration.zero : remaining;
     }
 
-    HeadlessInAppWebView? headlessWebView;
-    final completer = Completer<String?>();
+    // 上一轮 run() 超时仍在原生层挂起时，等待其释放完毕再允许新建，绝不并发双建原生实例。
+    final pendingCleanup = _pendingNativeDesktopUaCleanup;
+    if (pendingCleanup != null) {
+      var cleanupDone = false;
+      await pendingCleanup
+          .then((_) => cleanupDone = true)
+          .timeout(remainingTimeout(), onTimeout: () => cleanupDone = false);
+      if (!cleanupDone) {
+        debugPrint('[AppConstants] 上一轮 Desktop WebView UA 清理未结束，本次跳过新建');
+        return null;
+      }
+    }
+
+    // 阶段 1：等待 Windows WebView2 Environment 就绪（纳入同一总超时预算）
+    if (Platform.isWindows || debugDesktopEnsureEnvironment != null) {
+      final ensureEnv =
+          debugDesktopEnsureEnvironment ??
+          WindowsWebViewEnvironmentService.instance.initialize;
+      var envReady = false;
+      try {
+        final Future<void> envFuture = () async {
+          await ensureEnv();
+        }();
+        await envFuture
+            .then((_) => envReady = true)
+            .timeout(remainingTimeout(), onTimeout: () => envReady = false);
+      } catch (e) {
+        debugPrint('[AppConstants] 等待 WebView Environment 失败: $e');
+        return null;
+      }
+      if (!envReady) {
+        debugPrint('[AppConstants] 等待 WebView Environment 超时');
+        return null;
+      }
+    }
+
+    // 阶段 2：创建单次原生会话，确保 run()、读取 UA 与 dispose() 共享同一总超时预算，
+    // 且 dispose() 严格在 run() 结束后被精确调用一次（绝不提前 dispose，也不因 dispose 挂起卡死刷新）。
+    final runner = (debugDesktopUaRunnerFactory ?? _createDefaultDesktopUaRunner)();
+    Future<void>? disposeTask;
+    Future<void> disposeOnce() {
+      return disposeTask ??= () async {
+        try {
+          await runner.dispose();
+        } catch (e) {
+          debugPrint('[AppConstants] 释放 HeadlessInAppWebView 失败（忽略）: $e');
+        }
+      }();
+    }
+
+    Future<void> disposeBounded() async {
+      final task = disposeOnce();
+      var finished = false;
+      final settled = task.then<void>(
+        (_) => finished = true,
+        onError: (Object _) => finished = true,
+      );
+      await settled.timeout(remainingTimeout(), onTimeout: () {});
+      if (!finished) {
+        debugPrint(
+          '[AppConstants] HeadlessInAppWebView.dispose() 超时，挂入后台独占清理槽',
+        );
+        late final Future<void> cleanupTask;
+        cleanupTask = settled.whenComplete(() {
+          if (identical(_pendingNativeDesktopUaCleanup, cleanupTask)) {
+            _pendingNativeDesktopUaCleanup = null;
+          }
+        });
+        _pendingNativeDesktopUaCleanup = cleanupTask;
+        unawaited(cleanupTask);
+      }
+    }
+
+    final Future<void> runFuture = () async {
+      await runner.run();
+    }();
+    var runFinished = false;
+    var runFailed = false;
+    final runSettled = runFuture.then<void>(
+      (_) => runFinished = true,
+      onError: (Object e, StackTrace _) {
+        runFinished = true;
+        runFailed = true;
+        debugPrint('[AppConstants] 启动 HeadlessInAppWebView 获取 UA 失败: $e');
+      },
+    );
+
+    await runSettled.timeout(remainingTimeout(), onTimeout: () {});
+    if (!runFinished) {
+      debugPrint('[AppConstants] 启动 HeadlessInAppWebView.run() 超时，等待迟到结束后释放');
+      late final Future<void> cleanupTask;
+      cleanupTask = runSettled.whenComplete(() async {
+        await disposeOnce();
+        if (identical(_pendingNativeDesktopUaCleanup, cleanupTask)) {
+          _pendingNativeDesktopUaCleanup = null;
+        }
+      });
+      _pendingNativeDesktopUaCleanup = cleanupTask;
+      unawaited(cleanupTask);
+      return null;
+    }
 
     try {
-      headlessWebView = HeadlessInAppWebView(
-        webViewEnvironment:
-            WindowsWebViewEnvironmentService.instance.environment,
-        initialData: InAppWebViewInitialData(
-          data: '<!DOCTYPE html><html><head></head><body></body></html>',
-          mimeType: 'text/html',
-          encoding: 'utf-8',
-        ),
-        initialSettings: InAppWebViewSettings(
-          javaScriptEnabled: true,
-          isInspectable: false,
-        ),
-        onLoadStop: (controller, url) async {
-          if (completer.isCompleted) return;
-          try {
-            final result = await controller.evaluateJavascript(
-              source: 'navigator.userAgent',
-            );
-            completer.complete(result?.toString());
-          } catch (e) {
-            debugPrint(
-              '[AppConstants] 读取 WebView navigator.userAgent 失败: $e',
-            );
-            completer.complete(null);
-          }
-        },
-        onReceivedError: (controller, request, error) {
-          if (!completer.isCompleted) {
-            debugPrint(
-              '[AppConstants] WebView UA 页面加载失败: ${error.description}',
-            );
-            completer.complete(null);
-          }
-        },
-      );
-
-      await headlessWebView.run();
-      return await completer.future.timeout(
-        const Duration(seconds: 10),
+      if (runFailed) return null;
+      final Future<String?> uaFuture = () async {
+        return await runner.userAgentFuture;
+      }();
+      return await uaFuture.timeout(
+        remainingTimeout(),
         onTimeout: () {
           debugPrint('[AppConstants] 获取 Desktop WebView UA 超时');
           return null;
         },
       );
+    } catch (e) {
+      debugPrint('[AppConstants] 获取 Desktop WebView UA 失败: $e');
+      return null;
     } finally {
-      await headlessWebView?.dispose();
+      await disposeBounded();
     }
   }
 
   /// 初始化 User-Agent Client Hints 请求头
-  /// ua_client_hints 仅支持 Android/iOS，桌面端跳过
-  static Future<void> _initClientHints() async {
+  ///
+  /// 由实际发送的 UA 推导，与真实浏览器一致：只发三个低熵头，品牌与 UA 对应。
+  /// iOS 的 UA 不含 Chrome 内核标识，推导结果为 null（Safari 不发 Client Hints）。
+  /// 桌面端暂不发送，WebView2 的品牌列表未实测，留给网络核心按采样模板处理。
+  static void _initClientHints() {
     if (!Platform.isAndroid && !Platform.isIOS) return;
-    try {
-      final hints = await userAgentClientHintsHeader();
-      // 移除包自带的 User-Agent（我们用自己清理过的）
-      hints.remove('User-Agent');
-      _cachedClientHints = hints;
-      debugPrint('[AppConstants] Client Hints: $_cachedClientHints');
-    } catch (e) {
-      debugPrint('[AppConstants] 获取 Client Hints 失败: $e');
-    }
+    _cachedClientHints = ClientHints.fromUserAgent(_cachedUserAgent!);
+    debugPrint('[AppConstants] Client Hints: $_cachedClientHints');
   }
 
   /// 获取缓存的 Client Hints 请求头（可能为 null）
@@ -198,33 +591,11 @@ class AppConstants {
       sanitized = sanitized.replaceAll(RegExp(r'Version/[^ ]+ *'), '');
     }
 
-    if (Platform.isIOS && !sanitized.contains('Safari/')) {
-      // iOS WKWebView UA 缺少 Version/x.x 和 Safari/xxx
-      // Google 通过此特征检测 WebView 并拒绝 OAuth 登录
-      //
-      // WKWebView: "... (KHTML, like Gecko) Mobile/15E148"
-      // Safari:    "... (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
-      //
-      // 真实 Safari 的 Version/ 只有 major.minor 两段，
-      // 不跟 iOS 的补丁号（iOS 18_3_2 → Version/18.3）
-
-      // 提取 iOS 主版本号和次版本号（仅取前两段）
-      final versionMatch = RegExp(
-        r'CPU (?:iPhone )?OS (\d+)[_\.](\d+)',
-      ).firstMatch(sanitized);
-      final version = versionMatch != null
-          ? '${versionMatch.group(1)}.${versionMatch.group(2)}'
-          : '18.0';
-
-      // iOS Safari/ 固定为 604.1（自 iOS 11 起冻结，不随系统版本变化）
-      const safariBuild = '604.1';
-
-      // 在 Mobile/ 前插入 Version/x.x
-      sanitized = sanitized.replaceFirstMapped(
-        RegExp(r'Mobile/'),
-        (m) => 'Version/$version ${m.group(0)}',
+    if (Platform.isIOS) {
+      sanitized = completeIosUserAgent(
+        sanitized,
+        safariProductVersion: _cachedSafariVersion,
       );
-      sanitized = '$sanitized Safari/$safariBuild';
     }
 
     if (Platform.isMacOS) {
@@ -236,9 +607,10 @@ class AppConstants {
       sanitized = sanitized.replaceAll(RegExp(r'\s*Electron/[\d.]+'), '');
       if (!sanitized.contains('Safari/')) {
         // 从原始 UA 抓 AppleWebKit 版本号，真 Safari 里 Safari/<num> 永远等于 AppleWebKit/<num>
-        final webKitMatch = RegExp(r'AppleWebKit/([^\s]+)').firstMatch(sanitized);
+        final webKitMatch = RegExp(r'AppleWebKit/([^\s]+)')
+            .firstMatch(sanitized);
         final webKitVersion = webKitMatch?.group(1) ?? '605.1.15';
-        final safariVersion = _cachedMacSafariVersion ?? '18.5';
+        final safariVersion = _cachedSafariVersion ?? '18.5';
         sanitized = '$sanitized Version/$safariVersion Safari/$webKitVersion';
       }
     }
@@ -246,17 +618,39 @@ class AppConstants {
     return sanitized;
   }
 
+  /// 直接读取 Safari 产品版本，不使用持久化的 UA 或默认版本。
+  static Future<String?> readSafariProductVersion() =>
+      _systemInfoChannel.invokeMethod<String>('getSafariVersion');
+
   /// 从原生层读取本机 Safari 的版本号 (CFBundleShortVersionString)。
-  /// 用于补齐 macOS WKWebView 默认 UA 缺失的 Version/x.y 段。
+  /// 用于补齐 Apple WKWebView 默认 UA 缺失的 Version/x.y 段。
   /// 读不到时返回 null，由 sanitize / fallback 处使用保守默认值。
-  static Future<String?> _readMacSafariVersion() async {
+  static Future<String?> _readSafariVersion() async {
     try {
-      final version = await _systemInfoChannel.invokeMethod<String>('getSafariVersion');
-      if (version == null || version.isEmpty) return null;
-      debugPrint('[AppConstants] macOS Safari version: $version');
-      return version;
+      if (Platform.isIOS) {
+        try {
+          _nativeBrowserIdentity = await _systemInfoChannel
+              .invokeMapMethod<String, dynamic>('getBrowserIdentity') ?? {};
+        } on MissingPluginException {
+          // 兼容尚未重编译的宿主；仍使用原有版本接口，不推导未知版本。
+        } catch (_) {
+          _nativeBrowserIdentity = {'native_metadata_status': 'channel_error'};
+        }
+      }
+      final version = await readSafariProductVersion();
+      final verified = iosSafariUserAgentVersion(version);
+      if (verified == null) {
+        _safariReadStatus = version == null || version.isEmpty
+            ? 'metadata_unavailable' : 'metadata_invalid';
+        debugPrint('[AppConstants] Safari 产品版本不可读，使用既有 UA 兼容回退');
+        return null;
+      }
+      debugPrint('[AppConstants] Safari product version: $version');
+      _safariReadStatus = 'read';
+      return verified;
     } catch (e) {
-      debugPrint('[AppConstants] 读取 macOS Safari 版本失败: $e');
+      _safariReadStatus = 'channel_error';
+      debugPrint('[AppConstants] 读取 Safari 产品版本失败: $e');
       return null;
     }
   }
@@ -304,7 +698,7 @@ class AppConstants {
       // macOS 底层是 WKWebView (WebKit)，使用 Safari 风格的 UA 与引擎匹配。
       // Apple 自 2017 起冻结了 OS 段 (10_15_7) 和 WebKit/Safari 数字 (605.1.15)，
       // Version/ 跟真实 Safari 走；这里是降级路径，读不到时给一个保守值。
-      final safariVersion = _cachedMacSafariVersion ?? '18.5';
+      final safariVersion = _cachedSafariVersion ?? '18.5';
       return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
           'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$safariVersion '
           'Safari/605.1.15';

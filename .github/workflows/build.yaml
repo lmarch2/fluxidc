@@ -7,11 +7,26 @@ on:
 
 env:
   IS_STABLE: ${{ !contains(github.ref, '-') }}
-  FLUTTER_LINUX_VERSION: '3.44.8'
+  FLUTTER_VERSION: '3.50.2'
   ANDROID_NDK_VERSION: '27.3.13750724'
 
 jobs:
+  release_metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      core_version: ${{ steps.version.outputs.core_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test release publication
+        run: python3 -m unittest discover -s scripts/ci -p test_publish_release.py
+      - name: Read core version
+        id: version
+        run: |
+          core_version=$(python3 scripts/ci/publish_release.py --tag "$GITHUB_REF_NAME" --print-core)
+          echo "core_version=$core_version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: release_metadata
     runs-on: ${{ matrix.os }}
     env:
       GCP_WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER }}
@@ -81,13 +96,31 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
+
+      # Git for Windows 2.56+ 移除了自带的 unzip.exe，导致 subosito/flutter-action@v2
+      # 在 Windows 未命中缓存解压 Flutter SDK 时失败。
+      - name: Ensure unzip on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.8'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+
+      # 先应用第三方 pub 包本地补丁，再解析依赖；flutterw 导入的 CLI 界面依赖 dart_console。
+      - name: Install Flutter dependencies
+        run: |
+          dart tool/package_patch.dart
+          flutter pub get
 
       - name: Setup Rust
         if: startsWith(matrix.platform, 'android') || matrix.platform == 'macos' || matrix.platform == 'ios' || matrix.platform == 'windows'
@@ -97,7 +130,7 @@ jobs:
         if: startsWith(matrix.platform, 'android') || matrix.platform == 'macos' || matrix.platform == 'ios' || matrix.platform == 'windows'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core/doh_proxy
+          workspaces: core
           key: ${{ matrix.platform }}-${{ matrix.arch || matrix.flutter-target }}
 
       - name: Setup iOS Rust targets
@@ -152,13 +185,19 @@ jobs:
         if: matrix.platform == 'ios' || matrix.platform == 'macos'
         run: git config --global url."https://x-access-token:${{ github.token }}@github.com/".insteadOf "https://github.com/"
 
+      - name: Configure macOS package authentication
+        if: matrix.platform == 'macos'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/macos/setup_package_auth.sh
+
       - name: Build Android
         if: startsWith(matrix.platform, 'android')
         run: |
-          dart tool/flutterw.dart build apk --release --target-platform ${{ matrix.flutter-target }} --dart-define=cronetHttpNoPlay=true --split-debug-info=build/symbols
-          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep "lib/${{ matrix.arch }}/libdoh_proxy.so"
-          cmp -s core/doh_proxy/certs/ca.der android/app/src/main/res/raw/proxy_ca.der
-          cmp -s core/doh_proxy/certs/ca.crt assets/certs/proxy_ca.pem
+          dart tool/flutterw.dart build apk --release --target-platform ${{ matrix.flutter-target }} --split-debug-info=build/symbols
+          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep "lib/${{ matrix.arch }}/libfluxdo_core.so"
+          cmp -s core/net_core/certs/ca.der android/app/src/main/res/raw/proxy_ca.der
+          cmp -s core/net_core/certs/ca.crt assets/certs/proxy_ca.pem
           mkdir -p dist
           mv build/app/outputs/flutter-apk/app-release.apk dist/fluxidc-${{ matrix.arch }}.apk
 
@@ -188,8 +227,10 @@ jobs:
       - name: Build iOS
         if: matrix.platform == 'ios'
         run: |
-          dart tool/flutterw.dart build ios --release --no-codesign
-          nm -gU build/ios/iphoneos/Runner.app/Runner | grep "_doh_proxy_start_with_config_json"
+          version="${GITHUB_REF_NAME#v}"
+          dart tool/flutterw.dart build ios --release --no-codesign \
+            --build-name="${version%%-*}" --dart-define="FLUXDO_RELEASE_VERSION=$version"
+          nm -gU build/ios/iphoneos/Runner.app/Runner | grep "_fluxdo_net_request_start"
           mkdir -p dist
           cd build/ios/iphoneos
           mkdir Payload
@@ -209,53 +250,30 @@ jobs:
         env:
           P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
-        run: |
-          if [ -z "$P12_BASE64" ]; then
-            echo "MACOS_CODESIGN_P12_BASE64 未配置,回退 adhoc 签名"
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
-          security default-keychain -s "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          echo "$P12_BASE64" | base64 -d > "$RUNNER_TEMP/codesign.p12"
-          security import "$RUNNER_TEMP/codesign.p12" -k "$KEYCHAIN_PATH" \
-            -P "$P12_PASSWORD" -T /usr/bin/codesign
-          # 允许 codesign 免交互使用私钥(CI 无 GUI,不设置会卡死在授权弹窗)
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" > /dev/null
-          # 自签证书需要显式授信 codeSign 策略,identity 才会被视为有效
-          openssl pkcs12 -in "$RUNNER_TEMP/codesign.p12" -passin "pass:$P12_PASSWORD" \
-            -nokeys -legacy -clcerts | openssl x509 -out "$RUNNER_TEMP/codesign.cer" -outform DER
-          sudo security add-trusted-cert -d -p codeSign -r trustRoot \
-            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/codesign.cer"
-          rm -f "$RUNNER_TEMP/codesign.p12"
-          # Keep the existing certificate identity until the stored P12 secret is rotated.
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "IDCFlare Code Signing"
-          # 通过 Local.xcconfig 覆盖签名身份(与本地开发同一机制)
-          printf '%s\n' \
-            'FLUXDO_APPLE_CODE_SIGN_IDENTITY_MACOSX = IDCFlare Code Signing' \
-            'FLUXDO_APPLE_CODE_SIGN_STYLE = Manual' \
-            'FLUXDO_APPLE_CODE_SIGNING_ALLOWED = YES' > apple/Local.xcconfig
+        run: bash scripts/ci/macos/setup_signing.sh
+
+      - name: Test macOS updater bridge
+        if: matrix.platform == 'macos'
+        # 更新器单测只验证接口调用，跳过测试资源包的 SVG 并发转换。
+        run: dart tool/flutterw.dart test test/services/macos_update_service_test.dart --no-test-assets
 
       - name: Build macOS
         if: matrix.platform == 'macos'
+        timeout-minutes: 60
         env:
           FLUXDO_MACOS_ARCH: ${{ matrix.arch }}
           FLUTTER_XCODE_EXCLUDED_ARCHS: ${{ matrix.excluded-arch }}
           HAS_CODESIGN_CERT: ${{ secrets.MACOS_CODESIGN_P12_BASE64 != '' }}
         run: |
-          dart tool/flutterw.dart build macos --release
+          version="${GITHUB_REF_NAME#v}"
+          dart tool/flutterw.dart build macos --release --verbose \
+            --build-name="${version%%-*}" --dart-define="FLUXDO_RELEASE_VERSION=$version"
           mkdir -p dist
           APP_PATH="build/macos/Build/Products/Release/idcflare.app"
-          test -f "$APP_PATH/Contents/Frameworks/libdoh_proxy.dylib"
-          test -f "$APP_PATH/Contents/Resources/native/doh_proxy_bin"
-          test -x "$APP_PATH/Contents/Resources/native/doh_proxy_bin"
+          test -f "$APP_PATH/Contents/Frameworks/libfluxdo_core.dylib"
           lipo -archs "$APP_PATH/Contents/MacOS/idcflare" | grep -qw "${{ matrix.arch }}"
-          lipo -archs "$APP_PATH/Contents/Frameworks/libdoh_proxy.dylib" | grep -qw "${{ matrix.arch }}"
+          lipo -archs "$APP_PATH/Contents/Frameworks/libfluxdo_core.dylib" | grep -qw "${{ matrix.arch }}"
+          codesign --verify --deep --strict "$APP_PATH"
           # 有证书时校验产物确实用自签证书签名(而非静默回退 adhoc)
           if [ "$HAS_CODESIGN_CERT" = "true" ]; then
             codesign -dvv "$APP_PATH" 2>&1 | grep "Authority=IDCFlare Code Signing"
@@ -282,6 +300,17 @@ jobs:
           DMGEOF
           appdmg dmg-config.json "dist/fluxidc-macos-${{ matrix.arch }}.dmg"
 
+      - name: Sign macOS update and generate Sparkle appcast
+        if: matrix.platform == 'macos'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          python3 scripts/ci/macos/generate_appcast.py \
+            --app build/macos/Build/Products/Release/idcflare.app \
+            --dmg "dist/fluxdo-macos-${{ matrix.arch }}.dmg" \
+            --arch "${{ matrix.arch }}" \
+            --tag "${{ github.ref_name }}"
+
       - name: Setup NuGet
         if: matrix.platform == 'windows'
         uses: nuget/setup-nuget@v2
@@ -290,13 +319,17 @@ jobs:
         if: matrix.platform == 'windows'
         uses: ilammy/setup-nasm@v1
 
+      - name: Test Windows updater
+        if: matrix.platform == 'windows'
+        # 更新器单测只验证接口与下载校验，跳过测试资源包的 SVG 并发转换。
+        run: dart tool/flutterw.dart test test/services/windows_update_service_test.dart --no-test-assets
+
       - name: Build Windows
         if: matrix.platform == 'windows'
         run: |
           dart tool/flutterw.dart build windows --release
           $releaseDir = "build\\windows\\x64\\runner\\Release"
-          if (-not (Test-Path "$releaseDir\\native\\doh_proxy.dll")) { throw "Missing doh_proxy.dll" }
-          if (-not (Test-Path "$releaseDir\\native\\doh_proxy_bin.exe")) { throw "Missing doh_proxy_bin.exe" }
+          if (-not (Test-Path "$releaseDir\\native\\fluxdo_core.dll")) { throw "Missing fluxdo_core.dll" }
           mkdir dist
 
       - name: Package Windows ZIP
@@ -329,8 +362,10 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ env.FLUTTER_LINUX_VERSION }}
-          cache: true
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          # 离线沙箱依赖整份 SDK 与 flutter_tools 依赖一并打进源树；命中缓存时
+          # flutter_tools 的依赖不在暂存的 pub cache 里，沙箱内会触发联网解析而失败。
+          cache: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -338,8 +373,11 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core/doh_proxy
+          workspaces: core
           key: flatpak
+
+      - name: Test offline Rust toolchain staging
+        run: python3 scripts/ci/flatpak/test_stage_rust_toolchain.py
 
       - name: Prepare Flatpak source tree
         env:
@@ -563,9 +601,15 @@ jobs:
 
   upload:
     needs:
+      - release_metadata
       - build
       - flatpak_package
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-${{ needs.release_metadata.outputs.core_version }}
+      cancel-in-progress: false
+      # 保留排队中的发布任务，避免连续推标签时取消尚未执行的版本。
+      queue: max
     permissions: write-all
     services:
       telegram-bot-api:
@@ -669,27 +713,27 @@ jobs:
             -e 's#REPOSITORY#${{ github.repository }}#g' \
             .github/release_template.md >> release_notes.md
 
-      - name: Generate SHA256 checksums
+      - name: Generate Homebrew and WinGet manifests
         if: env.IS_STABLE == 'true'
+        run: |
+          python3 scripts/ci/generate_distribution_manifests.py \
+            --version "${{ steps.version.outputs.VERSION }}"
+
+      - name: Generate SHA256 checksums
         run: |
           cd ./dist
           for file in $(find . -type f -not -name "*.sha256"); do
             sha256sum "$file" > "${file}.sha256"
           done
 
-      - name: Create Release
-        if: env.IS_STABLE == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ./dist/*
-          body_path: release_notes.md
-          draft: false
-          prerelease: false
+      - name: Publish release for core version
+        id: release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/publish_release.py --tag "$GITHUB_REF_NAME"
 
       - name: Update AltStore Source
-        if: env.IS_STABLE == 'true'
+        if: env.IS_STABLE == 'true' && steps.release.outputs.published == 'true'
         run: |
           VERSION="${GITHUB_REF#refs/tags/v}"
           VERSION_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -740,7 +784,7 @@ jobs:
           fi
 
       - name: Prepare GitHub Pages
-        if: env.IS_STABLE == 'true'
+        if: env.IS_STABLE == 'true' && steps.release.outputs.published == 'true'
         run: |
           mkdir -p gh-pages-deploy
           cp altstore/source.json gh-pages-deploy/
@@ -755,21 +799,19 @@ jobs:
           cp "$icon_src" gh-pages-deploy/icon.png
 
       - name: Deploy to GitHub Pages
-        if: env.IS_STABLE == 'true'
+        if: env.IS_STABLE == 'true' && steps.release.outputs.published == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./gh-pages-deploy
           keep_files: false
 
-      # TG 通知放在 job 最后：beta 没有 GitHub Release，TG 是唯一发布渠道，
-      # 失败必须让 CI 红（不能 continue-on-error 吞掉）。放最后保证 TG 失败
-      # 不挡 stable 的 Release/AltStore/Pages，且重跑时前面步骤均幂等不会重复发布。
+      # TG 通知放在发布步骤之后。重跑时可以复用已发布的 Release。
       # 脚本内部失败会回收已发出的消息，重跑不产生重复。
       - name: Wait for telegram-bot-api
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        if: env.TELEGRAM_BOT_TOKEN
+        if: env.TELEGRAM_BOT_TOKEN && steps.release.outputs.published == 'true'
         run: |
           for i in {1..20}; do
             if curl -sf "http://localhost:8081/bot${TELEGRAM_BOT_TOKEN}/getMe" > /dev/null; then
@@ -790,7 +832,7 @@ jobs:
           IS_PRERELEASE: ${{ contains(github.ref, '-') }}
           TELEGRAM_API_BASE: http://localhost:8081
           RELEASE_NOTES_FILE: release_notes_tg.md
-        if: env.TELEGRAM_BOT_TOKEN
+        if: env.TELEGRAM_BOT_TOKEN && steps.release.outputs.published == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install requests

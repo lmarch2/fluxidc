@@ -1,9 +1,14 @@
-import 'package:flutter/material.dart';
+import 'dart:async' show Timer;
+
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'gesture/gesture_controller.dart';
 import 'gesture/gesture_surface.dart';
+import 'gesture/slide_page.dart';
 import 'image/raw_gesture_image.dart';
+
+typedef _SlideTransform = ({Offset offset, double scale});
 
 /// 失败态构建(AVIF/SVG 嗅探 fallback 由主工程注入)
 typedef GestureImageFailedBuilder =
@@ -27,6 +32,8 @@ typedef GestureImageProgressBuilder =
 /// 2. 原图层(image,首帧就绪 → 150ms easeOut 淡入)
 /// 3. 失败层(failedBuilder)或加载指示(loadingBuilder,无缩略图时)
 class GestureImageView extends StatefulWidget {
+  static const defaultProgressDelay = Duration(milliseconds: 220);
+
   const GestureImageView({
     super.key,
     required this.image,
@@ -39,8 +46,11 @@ class GestureImageView extends StatefulWidget {
     this.onDoubleTap,
     this.heroBuilder,
     this.failedBuilder,
+    this.contentBuilder,
+    this.decodeFallbackBuilder,
     this.loadingBuilder,
     this.progressBuilder,
+    this.progressDelay = defaultProgressDelay,
     this.onImageLoaded,
   });
 
@@ -64,12 +74,23 @@ class GestureImageView extends StatefulWidget {
   /// 主图解码失败时叠加的 fallback 层(缩略图层保持在底下)
   final GestureImageFailedBuilder? failedBuilder;
 
+  /// 已知为矢量等非位图内容时直接展示，复用外层 Hero 和手势容器。
+  final GestureImageFailedBuilder? contentBuilder;
+
+  /// 将解码异常交给宿主；异常可携带已下载内容，避免兜底重复请求。
+  final Widget Function(BuildContext, ImageGestureController, Object?)?
+  decodeFallbackBuilder;
+
   /// 无缩略图且主图未就绪时的加载指示。
   final WidgetBuilder? loadingBuilder;
 
   /// 主图未就绪时的下载进度层。与 [loadingBuilder] 不同，即使缩略图已
   /// 显示也会叠加，适合在缩略图上表达原图下载进度。
   final GestureImageProgressBuilder? progressBuilder;
+
+  /// 有缩略图占位时延迟显露进度指示器的时长：本地磁盘缓存解码（通常 15~60ms）
+  /// 在此窗口内出首帧，避免每次点开图片正中央闪一下黑圈菊花。
+  final Duration progressDelay;
 
   /// 主图首帧就绪回调(供 viewer 缓存尺寸做智能双击缩放)
   final void Function(ImageInfo info)? onImageLoaded;
@@ -83,13 +104,37 @@ class _GestureImageViewState extends State<GestureImageView>
   ImageStream? _mainStream;
   ImageStreamListener? _mainListener;
   ImageInfo? _mainInfo;
-  ImageChunkEvent? _mainChunkEvent;
+  // 下载可能每帧上报多次。进度环出现前只记录最新值，出现后只更新进度层。
+  final _mainChunkEvent = ValueNotifier<ImageChunkEvent?>(null);
   bool _mainFailed = false;
+  Object? _mainError;
   bool _mainFirstFrameNotified = false;
+  Timer? _progressDelayTimer;
+  bool _progressRevealed = false;
 
   ImageStream? _placeholderStream;
   ImageStreamListener? _placeholderListener;
   ImageInfo? _placeholderInfo;
+  ImageStreamCompleterHandle? _mainKeepAliveHandle;
+  ImageStreamCompleterHandle? _placeholderKeepAliveHandle;
+
+  /// 局部驱动原图/缩略图层重绘，避免动图逐帧回调触发整棵 GestureImageView 子树 rebuild。
+  final ValueNotifier<ImageInfo?> _mainInfoNotifier = ValueNotifier<ImageInfo?>(
+    null,
+  );
+  final ValueNotifier<ImageInfo?> _placeholderInfoNotifier =
+      ValueNotifier<ImageInfo?>(null);
+
+  /// 仅当 slideOffset / slideScale 实际变化时才通知，隔离纯缩放/平移手势的无效重建。
+  late final ValueNotifier<_SlideTransform> _slideTransform =
+      ValueNotifier<_SlideTransform>((
+        offset: widget.controller.slideOffset,
+        scale: widget.controller.slideScale,
+      ));
+  ImageGestureController? _observedSlideController;
+  ExtendedImageSlidePageState? _slidePageState;
+  bool _tickerEnabled = true;
+  bool _inLifecycleResolve = false;
 
   late final AnimationController _fadeController = AnimationController(
     vsync: this,
@@ -106,10 +151,14 @@ class _GestureImageViewState extends State<GestureImageView>
   @override
   void initState() {
     super.initState();
+    _syncSlideObserver();
     _fadeController.addStatusListener((status) {
       if (status == AnimationStatus.completed && mounted) {
-        // 淡入结束,收掉缩略图层(一次性 rebuild)
-        setState(() {});
+        // 淡入结束,立即退订并释放缩略图流与位图句柄,再一次性收掉缩略图层
+        _retirePlaceholderIfDone();
+        if (!_inLifecycleResolve) {
+          setState(() {});
+        }
       }
     });
   }
@@ -117,67 +166,200 @@ class _GestureImageViewState extends State<GestureImageView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _resolveStreams();
+    final prevSlidePage = _slidePageState;
+    _slidePageState = widget.enableSlideOutPage
+        ? context.findAncestorStateOfType<ExtendedImageSlidePageState>()
+        : null;
+    if (prevSlidePage != null && !identical(prevSlidePage, _slidePageState)) {
+      _observedSlideController?.removeListener(_handleSlideControllerChanged);
+      _observedSlideController = null;
+      prevSlidePage.detachGestureController(widget.controller);
+      _syncSlideObserver();
+    }
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (widget.contentBuilder == null) _resolveStreams();
   }
 
   @override
   void didUpdateWidget(GestureImageView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.enableSlideOutPage != widget.enableSlideOutPage) {
+      if (oldWidget.controller != widget.controller ||
+          (oldWidget.enableSlideOutPage && !widget.enableSlideOutPage)) {
+        // 先解除对旧控制器的监听，再触发 SlidePage 复位旧控制器，避免更新期收到旧回调。
+        _observedSlideController?.removeListener(_handleSlideControllerChanged);
+        _observedSlideController = null;
+        _slidePageState?.detachGestureController(oldWidget.controller);
+      }
+      if (oldWidget.enableSlideOutPage != widget.enableSlideOutPage) {
+        _slidePageState = widget.enableSlideOutPage
+            ? context.findAncestorStateOfType<ExtendedImageSlidePageState>()
+            : null;
+      }
+      _syncSlideObserver();
+    }
+
     if (widget.image != oldWidget.image ||
+        (widget.contentBuilder == null) != (oldWidget.contentBuilder == null) ||
         widget.placeholder != oldWidget.placeholder) {
-      if (widget.image != oldWidget.image) {
+      if (widget.image != oldWidget.image ||
+          (widget.contentBuilder == null) !=
+              (oldWidget.contentBuilder == null)) {
         // 主图换代:回到未就绪状态重新淡入
         _mainFailed = false;
+        _mainError = null;
         _mainFirstFrameNotified = false;
-        _mainChunkEvent = null;
+        _mainChunkEvent.value = null;
+        _cancelProgressReveal();
         _fadeController.value = 0.0;
         _replaceMainInfo(null);
       }
-      _resolveStreams();
+      if (widget.contentBuilder == null) {
+        _resolveStreams();
+      } else {
+        _detachMainStream();
+        _detachPlaceholderStream();
+        _replaceMainInfo(null);
+        _replacePlaceholderInfo(null);
+      }
     }
+  }
+
+  void _syncSlideObserver() {
+    final target = widget.enableSlideOutPage ? widget.controller : null;
+    if (!identical(_observedSlideController, target)) {
+      _observedSlideController?.removeListener(_handleSlideControllerChanged);
+      _observedSlideController = target;
+      _observedSlideController?.addListener(_handleSlideControllerChanged);
+    }
+    final next = target == null
+        ? (offset: Offset.zero, scale: 1.0)
+        : (offset: target.slideOffset, scale: target.slideScale);
+    if (_slideTransform.value != next) {
+      _slideTransform.value = next;
+    }
+  }
+
+  void _handleSlideControllerChanged() {
+    final controller = _observedSlideController;
+    if (controller == null) return;
+    final next = (offset: controller.slideOffset, scale: controller.slideScale);
+    if (_slideTransform.value != next) {
+      _slideTransform.value = next;
+    }
+  }
+
+  void _retirePlaceholderIfDone() {
+    if (!_placeholderRetired || _mainFailed) return;
+    _detachPlaceholderStream();
+    _replacePlaceholderInfo(null);
+  }
+
+  void _cancelProgressReveal() {
+    _progressDelayTimer?.cancel();
+    _progressDelayTimer = null;
+    _progressRevealed = false;
+  }
+
+  void _armProgressRevealIfNeeded() {
+    if (_mainInfo != null || _mainFailed || widget.progressBuilder == null) {
+      _cancelProgressReveal();
+      return;
+    }
+    if (_progressRevealed || _progressDelayTimer != null) return;
+    final delay = widget.placeholder != null
+        ? widget.progressDelay
+        : (widget.progressDelay > const Duration(milliseconds: 80)
+              ? const Duration(milliseconds: 80)
+              : widget.progressDelay);
+    if (delay <= Duration.zero) {
+      _progressRevealed = true;
+      return;
+    }
+    _progressDelayTimer = Timer(delay, () {
+      _progressDelayTimer = null;
+      if (!mounted || _mainInfo != null || _mainFailed) return;
+      setState(() => _progressRevealed = true);
+    });
   }
 
   void _resolveStreams() {
     final ImageConfiguration configuration = createLocalImageConfiguration(
       context,
     );
-
-    final ImageStream newMainStream = widget.image.resolve(configuration);
-    if (newMainStream.key != _mainStream?.key) {
-      _detachMainStream();
-      _mainStream = newMainStream;
-      _mainListener = ImageStreamListener(
-        _handleMainFrame,
-        onChunk: _handleMainChunk,
-        onError: _handleMainError,
-      );
-      newMainStream.addListener(_mainListener!);
-    }
-
-    final ImageProvider? placeholder = widget.placeholder;
-    if (placeholder != null) {
-      final ImageStream newPlaceholderStream = placeholder.resolve(
-        configuration,
-      );
-      if (newPlaceholderStream.key != _placeholderStream?.key) {
-        _detachPlaceholderStream();
-        _placeholderStream = newPlaceholderStream;
-        _placeholderListener = ImageStreamListener(
-          _handlePlaceholderFrame,
-          // 缩略图失败静默:主图路径不受影响
-          onError: (Object exception, StackTrace? stackTrace) {},
-        );
-        newPlaceholderStream.addListener(_placeholderListener!);
+    _inLifecycleResolve = true;
+    try {
+      if (!_tickerEnabled && _mainInfo != null) {
+        // TickerMode 停用且已有当前静帧：保活 completer 后退订流，暂停动图解码与逐帧刷新。
+        _pauseMainStream();
+      } else {
+        final ImageStream newMainStream = widget.image.resolve(configuration);
+        final previousMainKeepAlive = _mainKeepAliveHandle;
+        _mainKeepAliveHandle = null;
+        try {
+          if (newMainStream.key != _mainStream?.key) {
+            _detachMainStream(releaseKeepAlive: false);
+            _mainStream = newMainStream;
+            _mainListener = ImageStreamListener(
+              _handleMainFrame,
+              onChunk: _handleMainChunk,
+              onError: _handleMainError,
+            );
+            newMainStream.addListener(_mainListener!);
+          }
+          if (!_tickerEnabled && _mainInfo != null) {
+            _pauseMainStream();
+          }
+        } finally {
+          previousMainKeepAlive?.dispose();
+        }
       }
-    } else {
-      _detachPlaceholderStream();
-      _replacePlaceholderInfo(null);
+
+      final ImageProvider? placeholder = widget.placeholder;
+      if (placeholder == null || (_placeholderRetired && !_mainFailed)) {
+        _detachPlaceholderStream();
+        _replacePlaceholderInfo(null);
+      } else if (!_tickerEnabled && _placeholderInfo != null) {
+        _pausePlaceholderStream();
+      } else {
+        final ImageStream newPlaceholderStream = placeholder.resolve(
+          configuration,
+        );
+        final previousPlaceholderKeepAlive = _placeholderKeepAliveHandle;
+        _placeholderKeepAliveHandle = null;
+        try {
+          if (newPlaceholderStream.key != _placeholderStream?.key) {
+            _detachPlaceholderStream(releaseKeepAlive: false);
+            _placeholderStream = newPlaceholderStream;
+            _placeholderListener = ImageStreamListener(
+              _handlePlaceholderFrame,
+              // 缩略图失败静默:主图路径不受影响
+              onError: (Object exception, StackTrace? stackTrace) {},
+            );
+            newPlaceholderStream.addListener(_placeholderListener!);
+          }
+          if (!_tickerEnabled && _placeholderInfo != null) {
+            _pausePlaceholderStream();
+          }
+        } finally {
+          previousPlaceholderKeepAlive?.dispose();
+        }
+      }
+      _armProgressRevealIfNeeded();
+    } finally {
+      _inLifecycleResolve = false;
     }
   }
 
   void _handleMainFrame(ImageInfo info, bool synchronousCall) {
+    final wasMainNull = _mainInfo == null;
+    final wasFailed = _mainFailed;
+    final wasProgressRevealed = _progressRevealed;
+
+    _cancelProgressReveal();
     _replaceMainInfo(info);
-    _mainChunkEvent = null;
+    _mainChunkEvent.value = null;
     _mainFailed = false;
     if (!_mainFirstFrameNotified) {
       _mainFirstFrameNotified = true;
@@ -185,39 +367,66 @@ class _GestureImageViewState extends State<GestureImageView>
       // 首帧就绪后下一帧再起淡入:让首帧完成光栅化/纹理上传,
       // 上传卡顿藏在缩略图仍然全量显示的时刻
       if (synchronousCall) {
-        // 同步命中缓存(如返回复看):无需淡入,直接就绪
+        // 同步命中缓存(如返回复看):无需淡入,直接就绪并释放缩略图
         _fadeController.value = 1.0;
+        _retirePlaceholderIfDone();
       } else {
         SchedulerBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
+          if (mounted &&
+              _mainInfo != null &&
+              widget.contentBuilder == null &&
+              !_mainFailed) {
             _fadeController.forward();
           }
         });
       }
+    } else if (synchronousCall && _placeholderRetired) {
+      _retirePlaceholderIfDone();
     }
-    if (mounted) {
+
+    if (!_tickerEnabled && !synchronousCall) {
+      _pauseMainStream();
+    }
+
+    final needsOuterRebuild = wasMainNull || wasFailed || wasProgressRevealed;
+    if (mounted &&
+        !synchronousCall &&
+        !_inLifecycleResolve &&
+        needsOuterRebuild) {
       setState(() {});
     }
   }
 
   void _handleMainChunk(ImageChunkEvent event) {
-    _mainChunkEvent = event;
-    if (mounted) {
-      setState(() {});
-    }
+    if (_mainInfo == null && !_mainFailed) _mainChunkEvent.value = event;
   }
 
   void _handleMainError(Object exception, StackTrace? stackTrace) {
-    _mainChunkEvent = null;
+    _mainError = exception;
+    _cancelProgressReveal();
+    _mainChunkEvent.value = null;
     _mainFailed = true;
-    if (mounted) {
+    if (mounted && !_inLifecycleResolve) {
       setState(() {});
     }
   }
 
   void _handlePlaceholderFrame(ImageInfo info, bool synchronousCall) {
+    final wasPlaceholderNull = _placeholderInfo == null;
     _replacePlaceholderInfo(info);
-    if (mounted && !synchronousCall) {
+    if (!_tickerEnabled && !synchronousCall) {
+      _pausePlaceholderStream();
+    }
+    final needsOuterRebuild =
+        wasPlaceholderNull &&
+        _mainInfo == null &&
+        !_mainFailed &&
+        widget.progressBuilder == null &&
+        widget.loadingBuilder != null;
+    if (mounted &&
+        !synchronousCall &&
+        !_inLifecycleResolve &&
+        needsOuterRebuild) {
       setState(() {});
     }
   }
@@ -226,16 +435,20 @@ class _GestureImageViewState extends State<GestureImageView>
     if (identical(info, _mainInfo)) {
       return;
     }
-    _retireInfo(_mainInfo);
+    final old = _mainInfo;
     _mainInfo = info;
+    _mainInfoNotifier.value = info;
+    _retireInfo(old);
   }
 
   void _replacePlaceholderInfo(ImageInfo? info) {
     if (identical(info, _placeholderInfo)) {
       return;
     }
-    _retireInfo(_placeholderInfo);
+    final old = _placeholderInfo;
     _placeholderInfo = info;
+    _placeholderInfoNotifier.value = info;
+    _retireInfo(old);
   }
 
   /// 已建 widget 中仍被引用的退役帧(动图逐帧替换时产生)
@@ -260,47 +473,87 @@ class _GestureImageViewState extends State<GestureImageView>
       return;
     }
     _retireFlushScheduled = true;
-    // 两级 post-frame = 至少隔一整帧
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
+    final scheduler = SchedulerBinding.instance;
+    // 两级 post-frame = 至少隔一整帧；显式 ensureVisualUpdate 防止淡入结束或
+    // 切换内容后界面进入静态空闲不再排帧，导致退役缩略图/旧帧句柄长期滞留。
+    scheduler.addPostFrameCallback((_) {
+      if (_retiredInfos.isEmpty) {
         _retireFlushScheduled = false;
-        if (!mounted) {
-          // dispose 已清场,这里只兜底
-          for (final info in _retiredInfos) {
-            info.dispose();
-          }
-          _retiredInfos.clear();
-          return;
-        }
+        return;
+      }
+      scheduler.addPostFrameCallback((_) {
+        _retireFlushScheduled = false;
         for (final info in _retiredInfos) {
           info.dispose();
         }
         _retiredInfos.clear();
-        // 窗口期内又有新退役帧入列则续排
-        _scheduleRetireFlush();
       });
-      // 期间可能有新帧入列,由外层标志防重复排程
+      scheduler.ensureVisualUpdate();
     });
+    scheduler.ensureVisualUpdate();
   }
 
-  void _detachMainStream() {
+  void _pauseMainStream() {
+    if (_mainListener == null) return;
+    final completer = _mainStream?.completer;
+    if (completer != null && _mainKeepAliveHandle == null) {
+      _mainKeepAliveHandle = completer.keepAlive();
+    }
+    _mainStream?.removeListener(_mainListener!);
+    _mainStream = null;
+    _mainListener = null;
+  }
+
+  void _releaseMainKeepAlive() {
+    _mainKeepAliveHandle?.dispose();
+    _mainKeepAliveHandle = null;
+  }
+
+  void _detachMainStream({bool releaseKeepAlive = true}) {
     if (_mainListener != null) {
       _mainStream?.removeListener(_mainListener!);
     }
     _mainStream = null;
     _mainListener = null;
+    if (releaseKeepAlive) {
+      _releaseMainKeepAlive();
+    }
   }
 
-  void _detachPlaceholderStream() {
+  void _pausePlaceholderStream() {
+    if (_placeholderListener == null) return;
+    final completer = _placeholderStream?.completer;
+    if (completer != null && _placeholderKeepAliveHandle == null) {
+      _placeholderKeepAliveHandle = completer.keepAlive();
+    }
+    _placeholderStream?.removeListener(_placeholderListener!);
+    _placeholderStream = null;
+    _placeholderListener = null;
+  }
+
+  void _releasePlaceholderKeepAlive() {
+    _placeholderKeepAliveHandle?.dispose();
+    _placeholderKeepAliveHandle = null;
+  }
+
+  void _detachPlaceholderStream({bool releaseKeepAlive = true}) {
     if (_placeholderListener != null) {
       _placeholderStream?.removeListener(_placeholderListener!);
     }
     _placeholderStream = null;
     _placeholderListener = null;
+    if (releaseKeepAlive) {
+      _releasePlaceholderKeepAlive();
+    }
   }
 
   @override
   void dispose() {
+    _observedSlideController?.removeListener(_handleSlideControllerChanged);
+    _observedSlideController = null;
+    _slidePageState?.detachGestureController(widget.controller);
+    _slidePageState = null;
+    _cancelProgressReveal();
     _detachMainStream();
     _detachPlaceholderStream();
     _mainInfo?.dispose();
@@ -311,6 +564,10 @@ class _GestureImageViewState extends State<GestureImageView>
       info.dispose();
     }
     _retiredInfos.clear();
+    _mainInfoNotifier.dispose();
+    _placeholderInfoNotifier.dispose();
+    _mainChunkEvent.dispose();
+    _slideTransform.dispose();
     _fadeController.dispose();
     super.dispose();
   }
@@ -318,40 +575,74 @@ class _GestureImageViewState extends State<GestureImageView>
   @override
   Widget build(BuildContext context) {
     final ImageGestureController controller = widget.controller;
-    final bool showFailed = _mainFailed && widget.failedBuilder != null;
-    final bool isLoading = !showFailed && _mainInfo == null && !_mainFailed;
-    final bool showProgress = isLoading && widget.progressBuilder != null;
+    final bool showFailed =
+        _mainFailed &&
+        (widget.failedBuilder != null || widget.decodeFallbackBuilder != null);
+    final bool isLoading =
+        widget.contentBuilder == null &&
+        !showFailed &&
+        _mainInfo == null &&
+        !_mainFailed;
+    final bool showProgress =
+        isLoading && widget.progressBuilder != null && _progressRevealed;
     final bool showLoading =
         isLoading &&
-        !showProgress &&
+        widget.progressBuilder == null &&
         _placeholderInfo == null &&
         widget.loadingBuilder != null;
 
     Widget layers = Stack(
       fit: StackFit.expand,
       children: [
-        // 缩略图层:常驻到原图淡入完成(失败态也保底显示)
-        if (_placeholderInfo != null && (!_placeholderRetired || showFailed))
-          RawGestureImage(
-            controller: controller,
-            image: _placeholderInfo!.image,
-            scale: _placeholderInfo!.scale,
-            fit: widget.fit,
-            filterQuality: widget.filterQuality,
+        // 缩略图层:常驻到原图淡入完成(失败态也保底显示); 局部监听避免动图帧重建整树
+        if (widget.contentBuilder == null && (!_placeholderRetired || showFailed))
+          ValueListenableBuilder<ImageInfo?>(
+            valueListenable: _placeholderInfoNotifier,
+            builder: (context, info, _) {
+              if (info == null) return const SizedBox.shrink();
+              return RawGestureImage(
+                controller: controller,
+                image: info.image,
+                scale: info.scale,
+                fit: widget.fit,
+                filterQuality: widget.filterQuality,
+              );
+            },
           ),
-        // 原图层:首帧就绪后淡入
-        if (_mainInfo != null && !showFailed)
-          RawGestureImage(
-            controller: controller,
-            image: _mainInfo!.image,
-            scale: _mainInfo!.scale,
-            opacity: _fadeAnimation,
-            fit: widget.fit,
-            filterQuality: widget.filterQuality,
+        // 原图层:首帧就绪后淡入; 动图逐帧刷新仅局部更新本层
+        if (widget.contentBuilder == null && !showFailed)
+          ValueListenableBuilder<ImageInfo?>(
+            valueListenable: _mainInfoNotifier,
+            builder: (context, info, _) {
+              if (info == null) return const SizedBox.shrink();
+              return RawGestureImage(
+                controller: controller,
+                image: info.image,
+                scale: info.scale,
+                opacity: _fadeAnimation,
+                fit: widget.fit,
+                filterQuality: widget.filterQuality,
+              );
+            },
           ),
-        if (showFailed) widget.failedBuilder!(context, controller),
+        if (widget.contentBuilder != null)
+          widget.contentBuilder!(context, controller)
+        else if (showFailed)
+          widget.decodeFallbackBuilder?.call(context, controller, _mainError) ??
+              widget.failedBuilder!(context, controller),
         if (showProgress)
-          widget.progressBuilder!(context, _mainChunkEvent)
+          TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0.0, end: 1.0),
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+            builder: (context, opacity, child) =>
+                Opacity(opacity: opacity, child: child),
+            child: ValueListenableBuilder<ImageChunkEvent?>(
+              valueListenable: _mainChunkEvent,
+              builder: (context, event, _) =>
+                  widget.progressBuilder!(context, event),
+            ),
+          )
         else if (showLoading)
           widget.loadingBuilder!(context),
       ],
@@ -363,16 +654,16 @@ class _GestureImageViewState extends State<GestureImageView>
       layers = widget.heroBuilder!(layers);
     }
 
-    // 下滑关闭位移:监听 controller,仅重建 Transform 包装
-    // (child 身份稳定,层栈与 Hero 不重建)
+    // 下滑关闭位移:仅监听 slideOffset/slideScale 投影，隔离纯缩放/平移手势，
+    // 避免缩放每帧触发无关 Transform 重建(child 身份稳定,层栈与 Hero 不重建)
     if (widget.enableSlideOutPage) {
-      final Widget child = layers;
-      layers = ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) {
+      layers = ValueListenableBuilder<_SlideTransform>(
+        valueListenable: _slideTransform,
+        child: layers,
+        builder: (context, slide, child) {
           return Transform.translate(
-            offset: controller.slideOffset,
-            child: Transform.scale(scale: controller.slideScale, child: child),
+            offset: slide.offset,
+            child: Transform.scale(scale: slide.scale, child: child),
           );
         },
       );

@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import '../../../constants.dart';
 import '../../log/log_writer.dart';
 import '../../user_presence_service.dart';
+import '../adapters/webview_http_adapter.dart';
 import '../cookie/csrf_token_service.dart';
 import '../flux_request_spec.dart';
 import '../health/network_health_controller.dart';
@@ -11,7 +12,12 @@ import '../health/network_health_controller.dart';
 /// 负责设置 User-Agent 和 CSRF Token
 /// CSRF 策略对齐 Discourse 官方前端：POST 前 token 为空则先从 /session/csrf 获取
 class RequestHeaderInterceptor extends Interceptor {
-  RequestHeaderInterceptor(this._cookieSync);
+  RequestHeaderInterceptor(
+    this._cookieSync, {
+    Future<void> Function(RequestOptions)? reloadCookies,
+  }) : _reloadCookies = reloadCookies;
+
+  final Future<void> Function(RequestOptions)? _reloadCookies;
 
   final CsrfTokenService _cookieSync;
 
@@ -23,7 +29,7 @@ class RequestHeaderInterceptor extends Interceptor {
     // 1. 设置 User-Agent
     options.headers['User-Agent'] = await AppConstants.getUserAgent();
 
-    // 2. 注入 Client Hints 请求头（Sec-CH-UA 系列，仅移动端可用）
+    // 2. 注入 Client Hints 请求头（由 UA 推导的低熵三件套，仅安卓有值）
     final hints = AppConstants.clientHints;
     if (hints != null) {
       options.headers.addAll(hints);
@@ -38,6 +44,21 @@ class RequestHeaderInterceptor extends Interceptor {
       if (method != 'GET' &&
           (_cookieSync.csrfToken == null || _cookieSync.csrfToken!.isEmpty)) {
         await _cookieSync.updateCsrfToken();
+        // Cookie 拦截器已执行过；刷新完成后不能沿用刷新前的会话快照。
+        try {
+          await _reloadCookies?.call(options);
+        } catch (error, stack) {
+          handler.reject(
+            DioException(
+              requestOptions: options,
+              error: error,
+              stackTrace: stack,
+              message: 'Failed to reload cookies after CSRF refresh.',
+            ),
+            true,
+          );
+          return;
+        }
       }
 
       final csrf = _cookieSync.csrfToken;
@@ -76,7 +97,11 @@ class RequestHeaderInterceptor extends Interceptor {
 
     // 4. API 请求（XHR）设置 Origin、Referer 和 Sec-Fetch-* 头
     if (options.headers['X-Requested-With'] == 'XMLHttpRequest') {
-      options.headers['Origin'] = AppConstants.baseUrl;
+      final method = options.method.toUpperCase();
+      // 按 Fetch/XHR 规范：同源 GET / HEAD 不发送 Origin，非幂等/写方法才携带 Origin
+      if (method != 'GET' && method != 'HEAD') {
+        options.headers['Origin'] = AppConstants.baseUrl;
+      }
       options.headers['Referer'] = '${AppConstants.baseUrl}/';
       // Sec-Fetch-* 系列头：Chrome 从 2019 年起每个请求都自动添加，
       // 缺失会被 Cloudflare Bot Management 识别为非浏览器客户端
@@ -90,6 +115,15 @@ class RequestHeaderInterceptor extends Interceptor {
       } else {
         options.headers.remove('Discourse-Present');
       }
+    } else if (options.extra[WebViewHttpAdapter.resourceKindExtraKey] ==
+        WebViewHttpAdapter.resourceKindHtml) {
+      // 主站 HTML 导航请求（如首页预加载）：补齐浏览器顶级导航头，
+      // 避免携带 Chrome UA + Sec-CH-UA 却缺失 Sec-Fetch-* 导航特征。
+      options.headers.putIfAbsent('Sec-Fetch-Dest', () => 'document');
+      options.headers.putIfAbsent('Sec-Fetch-Mode', () => 'navigate');
+      options.headers.putIfAbsent('Sec-Fetch-Site', () => 'none');
+      options.headers.putIfAbsent('Sec-Fetch-User', () => '?1');
+      options.headers.putIfAbsent('Upgrade-Insecure-Requests', () => '1');
     }
 
     handler.next(options);

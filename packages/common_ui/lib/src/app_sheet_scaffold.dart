@@ -1,5 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
+
+import 'ui_shapes.dart';
 
 // 统一底部弹框外壳常量
 const double _kSheetCornerRadius = 20.0;
@@ -41,6 +43,8 @@ class AppSheetScaffold extends StatelessWidget {
     this.contentPadding = const EdgeInsets.fromLTRB(16, 0, 16, 16),
     this.maxHeightFactor = 0.9,
     this.expandToFill = false,
+    this.bottomSafeArea = true,
+    this.borderRadius,
     this.footer,
     required this.child,
   });
@@ -76,6 +80,12 @@ class AppSheetScaffold extends StatelessWidget {
   /// 此时内容用 [Expanded] 撑满,且不再叠加键盘内边距(交由内容自身处理)。
   final bool expandToFill;
 
+  /// 内容自带贴底操作栏时可自行消费底部安全区，让背景延伸至屏幕边缘。
+  final bool bottomSafeArea;
+
+  /// 可展开的内容面板沿用公共外壳，仅在全屏或桌面时调整边角。
+  final BorderRadiusGeometry? borderRadius;
+
   /// 固定在内容下方、不随内容滚动的底部区域(如确认/提交按钮)。
   /// 位于内容滚动区之外,自带内边距,处于底部安全区内。
   final Widget? footer;
@@ -93,25 +103,31 @@ class AppSheetScaffold extends StatelessWidget {
     // 拖拽条默认:贴边式显示、卡片式隐藏;显式指定则以指定为准。
     final resolvedShowHandle = showDragHandle ?? !isCard;
 
+    final body = _SheetHeaderFade(
+      enabled: _hasTitle && !showTitleDivider,
+      color: cs.surface,
+      child: Padding(padding: contentPadding, child: child),
+    );
     final content = expandToFill
-        ? Expanded(
-            child: Padding(padding: contentPadding, child: child),
-          )
-        : Flexible(
-            child: Padding(padding: contentPadding, child: child),
-          );
+        ? Expanded(child: body)
+        : Flexible(child: body);
 
     // 用 Material(而非 Container)作外壳:Material 自带 ink 层,内部 ListTile/
     // InkWell 的水波纹与长按高亮才能画在背景之上、正常显示;Container 不提供
     // ink 层会导致点击反馈被不透明背景遮挡。
     final shell = Material(
       color: cs.surface,
-      borderRadius: const BorderRadius.vertical(
-        top: Radius.circular(_kSheetCornerRadius),
+      shape: RoundedSuperellipseBorder(
+        borderRadius:
+            borderRadius ??
+            BorderRadius.vertical(
+              top: context.shapes.radius(_kSheetCornerRadius),
+            ),
       ),
       clipBehavior: Clip.antiAlias,
       child: SafeArea(
         top: false,
+        bottom: bottomSafeArea,
         child: Column(
           mainAxisSize: expandToFill ? MainAxisSize.max : MainAxisSize.min,
           children: [
@@ -151,9 +167,11 @@ class AppSheetScaffold extends StatelessWidget {
         child: Container(
           width: _kHandleWidth,
           height: _kHandleHeight,
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: cs.onSurfaceVariant.withValues(alpha: 0.4),
-            borderRadius: BorderRadius.circular(_kHandleHeight / 2),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(_kHandleHeight / 2),
+            ),
           ),
         ),
       ),
@@ -190,4 +208,118 @@ class AppSheetScaffold extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 保持原来的标题/内容占位，只在滚过顶部后绘制轻量渐隐遮罩。
+/// 滚动通知仅驱动 painter，不逐帧重建标题或内容，也不截断拖拽通知。
+class _SheetHeaderFade extends StatefulWidget {
+  const _SheetHeaderFade({
+    required this.enabled,
+    required this.color,
+    required this.child,
+  });
+  final bool enabled;
+  final Color color;
+  final Widget child;
+
+  @override
+  State<_SheetHeaderFade> createState() => _SheetHeaderFadeState();
+}
+
+typedef _ScrollFade = ({RenderBox viewport, double strength});
+const double _kFadeHeight = 16;
+
+class _SheetHeaderFadeState extends State<_SheetHeaderFade> {
+  final _fade = ValueNotifier<_ScrollFade?>(null);
+
+  void _update(ScrollMetrics metrics, int depth, BuildContext? source) {
+    if (depth != 0 || metrics.axisDirection != AxisDirection.down) return;
+    final viewport = source?.findRenderObject();
+    if (viewport is! RenderBox) return;
+    final strength = (metrics.extentBefore / _kFadeHeight).clamp(0.0, 1.0);
+    if (strength > 0) {
+      _fade.value = (viewport: viewport, strength: strength);
+    } else if (_fade.value?.viewport == viewport) {
+      _fade.value = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      NotificationListener<ScrollMetricsNotification>(
+        onNotification: (n) {
+          _update(n.metrics, n.depth, n.context);
+          return false;
+        },
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            _update(n.metrics, n.depth, n.context);
+            return false;
+          },
+          child: CustomPaint(
+            foregroundPainter: widget.enabled
+                ? _HeaderFadePainter(_fade, context, widget.color)
+                : null,
+            child: widget.child,
+          ),
+        ),
+      );
+}
+
+class _HeaderFadePainter extends CustomPainter {
+  _HeaderFadePainter(this.fade, this.sheet, this.color) : super(repaint: fade);
+  final ValueNotifier<_ScrollFade?> fade;
+  final BuildContext sheet;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final active = fade.value;
+    if (active == null || !active.viewport.attached) return;
+    final viewport = active.viewport;
+    final body = sheet.findRenderObject();
+    // 切换内容时，原滚动区可能仍在树里但已隐藏或移出当前弹框。
+    RenderObject child = viewport;
+    while (child != body) {
+      final parent = child.parent;
+      if (parent == null || !parent.paintsChild(child)) return;
+      child = parent;
+    }
+
+    // 在绘制时取视口坐标，固定工具栏换行或尺寸变化后仍能贴住正文。
+    final rect =
+        Offset.zero &
+        Size(
+          viewport.size.width,
+          viewport.size.height.clamp(0.0, _kFadeHeight),
+        );
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    canvas.transform(viewport.getTransformTo(body).storage);
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            color.withValues(alpha: active.strength),
+            color.withValues(alpha: 0),
+          ],
+        ).createShader(rect),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_HeaderFadePainter oldDelegate) =>
+      color != oldDelegate.color ||
+      fade != oldDelegate.fade ||
+      sheet != oldDelegate.sheet;
 }

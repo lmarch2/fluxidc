@@ -1,5 +1,5 @@
 import 'dart:math';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/physics.dart';
 import '../typedef.dart';
 import '../utils.dart';
@@ -327,7 +327,12 @@ class GestureDetails {
 
   bool movePage(Offset delta, Axis axis) {
     if (totalScale! <= 1.0) {
-      return false;
+      return switch (axis) {
+        Axis.horizontal =>
+          delta.dx != 0 && delta.dx.abs() > delta.dy.abs(),
+        Axis.vertical =>
+          delta.dy != 0 && delta.dy.abs() > delta.dx.abs(),
+      };
     }
     switch (axis) {
       case Axis.horizontal:

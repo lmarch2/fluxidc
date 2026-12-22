@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:common_ui/common_ui.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
+
 import '../../../../l10n/s.dart';
 import '../../../../models/topic.dart';
 import '../../../../services/discourse_cache_manager.dart';
@@ -13,6 +15,7 @@ import '../../../../services/emoji_handler.dart';
 import '../../../../services/preloaded_data_service.dart';
 import '../../../../utils/platform_utils.dart';
 import 'post_reaction_picker.dart';
+import 'reaction_emoji.dart';
 
 /// 获取 emoji 图片 URL（未加载完成时返回空字符串，由 errorBuilder 处理）
 String _getEmojiUrl(String emojiName) {
@@ -45,6 +48,12 @@ class PostActionBar extends StatefulWidget {
   /// 操作栏左侧插槽(post-voting 问答话题的赞成/反对控件)
   final Widget? leadingSlot;
 
+  /// 紧凑模式下的左侧元信息插槽（如树形视图的楼层号与相对时间）
+  final Widget? metaSlot;
+
+  /// 紧凑无底色图标样式（树形嵌套视图使用，减轻高频短回复的视觉负担）
+  final bool compact;
+
   /// post-voting(问答)话题:官方语义——答案帖无回复按钮(评论代替
   /// 追问),答案帖默认无点赞(post_voting_enable_likes_on_answers);
   /// 问题帖回复按钮语义变「回答」。
@@ -73,6 +82,8 @@ class PostActionBar extends StatefulWidget {
     this.canBoost = false,
     this.hasBoosts = false,
     this.leadingSlot,
+    this.metaSlot,
+    this.compact = false,
     this.isPostVotingTopic = false,
   });
 
@@ -84,178 +95,163 @@ class _PostActionBarState extends State<PostActionBar>
     with TickerProviderStateMixin {
   Timer? _hoverTimer;
 
-  /// 按下后延迟 _kTouchOpenDelay 才真正 open picker 的 timer。
-  /// 在此期间抬手 → cancel,picker 完全不出现,toggleLike 正常触发。
-  /// 超过这段时间仍按住 → 进入"长按意图",启动 picker 衍生动画。
-  Timer? _pickerOpenTimer;
+  /// 已预热过的 reaction 图 URL(进程级):站点 reaction 就那几张,
+  /// 第一次长按前解码进内存,面板弹出时不会看到空槽位再逐个跳出来
+  static final Set<String> _warmedEmojiUrls = {};
 
-  /// 本次按下期间 picker 是否真的 open 过 (timer 触发后 open)。
-  /// 用于区分 tap (timer 未触发 → toggleLike) 和长按 (timer 已触发 → 不要 toggleLike)。
-  bool _pickerOpenedDuringPress = false;
+  /// 触摸端按下预反馈:长按要等 350ms 才有动静,这段空白由按钮本身填。
+  /// onTapDown 由竞技场在 100ms 后裁决触发,按钮缩小压暗;长按胜出、
+  /// 抬手或滚动接管都会走 onTapCancel/onTapUp 复原。
+  bool _pressed = false;
 
-  /// 按下时的全局位置,用于 dead zone 期间做更严格的 slop 检测。
-  /// LongPress 默认 slop 是 18px,但滚动列表时手指前 80ms 可能只动 5-10px,
-  /// 这段位移就足以判断"用户在滚动,不是长按",picker 不该出现。
-  Offset? _pressStartGlobalPos;
-  static const double _kPickerOpenSlopTolerance = 4.0;
+  /// 选中的表情飞抵按钮时按钮弹跳一下,表达"落进去了"
+  late final AnimationController _bounce;
+  late final Animation<double> _bounceScale = TweenSequence<double>([
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 1.0,
+        end: 1.1,
+      ).chain(CurveTween(curve: Curves.easeOutCubic)),
+      weight: 35,
+    ),
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 1.1,
+        end: 1.0,
+      ).chain(CurveTween(curve: Curves.easeOutCubic)),
+      weight: 65,
+    ),
+  ]).animate(_bounce);
 
   late final ReactionPickerController _pickerController =
       ReactionPickerController(
-    vsync: this,
-    onReactionSelected: (id) => widget.onReactionSelected(id),
-  );
+        vsync: this,
+        onReactionSelected: (id) {
+          widget.onReactionSelected(id);
+          _playLanding();
+        },
+      );
+
+  /// 按钮里的表情播一遍的触发令牌:选中的表情落地、点赞加上 ❤️ 时递增。
+  /// 滚动进出视口重建的按钮令牌为 0,不会无端播放。
+  int _emojiPlayToken = 0;
+
+  /// 表情落进按钮:按钮弹跳一下,按钮里的表情接着播一遍动画
+  void _playLanding() {
+    if (!mounted) return;
+    setState(() => _emojiPlayToken++);
+    _bounce.forward(from: 0);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // 先初始化，避免访客或自己的帖子在 dispose 时才首次创建 ticker。
+    _bounce = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 260),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _warmReactionImages();
+  }
 
   @override
   void dispose() {
     _hoverTimer?.cancel();
-    _pickerOpenTimer?.cancel();
+    _bounce.dispose();
     _pickerController.dispose();
     super.dispose();
   }
 
+  void _warmReactionImages() {
+    if (widget.isGuest || widget.isOwnPost) return;
+    for (final id in DiscourseService().enabledReactionsSync) {
+      final url = _getEmojiUrl(id);
+      if (url.isEmpty || !_warmedEmojiUrls.add(url)) continue;
+      precacheImage(emojiImageProvider(url), context).ignore();
+    }
+  }
+
   // ============================== 触发逻辑 ==============================
 
-  /// 计算 like 按钮的全局 Rect（含上下 12px 间隙）
-  Rect? _resolveButtonRect() {
-    final box = widget.likeButtonKey.currentContext?.findRenderObject()
-        as RenderBox?;
-    if (box == null || !box.hasSize) return null;
-    final topLeft = box.localToGlobal(Offset.zero);
-    return Rect.fromLTWH(
-      topLeft.dx,
-      topLeft.dy - 12,
-      box.size.width,
-      box.size.height + 24,
+  /// 以 like 按钮为锚点打开 picker。
+  /// 按钮未布局或站点没有启用任何 reaction 时返回 false。
+  bool _openPicker(ReactionPickerMode mode) {
+    final box =
+        widget.likeButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return false;
+    final reactions = DiscourseService().enabledReactionsSync;
+    if (reactions.isEmpty) return false;
+    _pickerController.open(
+      context: context,
+      buttonRect: box.localToGlobal(Offset.zero) & box.size,
+      reactions: reactions,
+      currentUserReaction: widget.currentUserReaction,
+      theme: Theme.of(context),
+      mode: mode,
     );
+    return true;
   }
 
-  // ---------- Listener 层:dead zone 期间的严格 slop 监听 ----------
-
-  void _onAreaPointerDown(PointerDownEvent event) {
-    _pressStartGlobalPos = event.position;
+  void _setPressed(bool value) {
+    if (_pressed == value || !mounted) return;
+    setState(() => _pressed = value);
   }
 
-  void _onAreaPointerMove(PointerMoveEvent event) {
-    // 只在 dead zone 期间(timer 还在排队)有效:
-    // - timer 已 fire 后 (picker 已 open),交给 LongPress 默认 slop 处理
-    // - 否则手指滑动 emoji 选择时会被误判为 slop 超出
-    if (_pickerOpenTimer == null) return;
-    final start = _pressStartGlobalPos;
-    if (start == null) return;
-    if ((event.position - start).distance > _kPickerOpenSlopTolerance) {
-      _pickerOpenTimer?.cancel();
-      _pickerOpenTimer = null;
-    }
-  }
-
-  void _onAreaPointerEnd(PointerEvent _) {
-    _pressStartGlobalPos = null;
-  }
-
-  /// Tap 路径:按下时设默认状态,避免与上一轮残留状态混淆
-  void _handleTapDown(TapDownDetails details) {
-    _pickerOpenedDuringPress = false;
-  }
-
-  /// Tap 真正胜出:只有当本次按下 picker 没有真正 open 时,才算作有效 tap
-  void _handleTap() {
-    if (_pickerOpenedDuringPress) {
-      _pickerOpenedDuringPress = false;
-      return;
-    }
-    if (widget.isLiking) return;
-    widget.onToggleLike();
-  }
-
-  /// reaction stack 上的 tap:picker 未 open 时打开"查看回应人"
-  void _handleReactionStackTap() {
-    if (_pickerOpenedDuringPress) {
-      _pickerOpenedDuringPress = false;
-      return;
-    }
-    widget.onShowReactionUsers(null);
-  }
-
-  void _handleTapCancel() {
-    // 只 cancel 延迟 Timer:如果 Timer 已经 fire 过 (picker 已 open),
-    // 不能把 _pickerOpenedDuringPress 重置为 false,否则后续 onTap 会误触发 toggleLike
-    _pickerOpenTimer?.cancel();
-    _pickerOpenTimer = null;
-  }
-
-  /// 移动端长按:按下后排一个 80ms 延迟 Timer,延迟到点才真正 open picker。
-  /// 在延迟内抬手 (tap 路径) Timer 被 cancel,picker 完全不出现。
-  void _handleLongPressDown(LongPressDownDetails details) {
-    if (widget.isOwnPost) return;
-    _pickerOpenTimer?.cancel();
-    _pickerOpenTimer = Timer(kReactionPickerOpenDelay, () {
-      if (!mounted) return;
-      final rect = _resolveButtonRect();
-      if (rect == null) return;
-      final reactions = DiscourseService().enabledReactionsSync;
-      if (reactions.isEmpty) return;
-      _pickerOpenedDuringPress = true;
-      _pickerController.open(
-        context: context,
-        buttonRect: rect,
-        reactions: reactions,
-        currentUserReaction: widget.currentUserReaction,
-        theme: Theme.of(context),
-        mode: ReactionPickerMode.touch,
-      );
-    });
-  }
-
+  /// 移动端长按:手势在竞技场胜出(按住 [kReactionPickerLongPressDuration]
+  /// 且位移未超 slop)才打开 picker,按下阶段不做任何事,滚动列表时
+  /// picker 不会闪出来。打开即可拖动选择。
   void _handleLongPressStart(LongPressStartDetails details) {
-    if (widget.isOwnPost) return;
-    // dead zone 期间被 slop tolerance cancel 的话,timer 已 cancel,picker 没 open。
-    // 此时 LongPress 自己仍会跑到 deadline → onLongPressStart 触发,
-    // 但既然 picker 没出现就不要 haptic,避免滚动列表时的莫名振动反馈。
-    if (!_pickerController.isOpen) return;
-    // 长按 duration (260ms) = kReactionPickerOpenDelay (80ms) + 衍生动画 (180ms),
-    // 到这里 picker 应该已经完整展开,haptic 与视觉完成同时发生
+    _setPressed(false);
+    if (!_openPicker(ReactionPickerMode.touch)) return;
     HapticFeedback.mediumImpact();
-    _pickerController.enterSelectionMode();
     _pickerController.updateHighlight(details.globalPosition);
   }
 
-  void _handleLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
-    _pickerController.updateHighlight(details.globalPosition);
-  }
+  /// 触摸端手势表:tap 走各自回调,长按打开 picker。
+  /// 长按胜出后 Tap 识别器已被竞技场拒绝,onTap 不会再触发,无需去重。
+  /// 桌面端 picker 由 hover 触发,不注册长按避免两条路径打架。
+  Map<Type, GestureRecognizerFactory> _touchGestures(VoidCallback onTap) => {
+    TapGestureRecognizer:
+        GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+          TapGestureRecognizer.new,
+          (instance) {
+            instance.gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
+            instance.onTap = onTap;
+            if (!PlatformUtils.isDesktop) {
+              instance.onTapDown = (_) => _setPressed(true);
+              instance.onTapUp = (_) => _setPressed(false);
+              instance.onTapCancel = () => _setPressed(false);
+            }
+          },
+        ),
+    if (!PlatformUtils.isDesktop)
+      LongPressGestureRecognizer:
+          GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+            () => LongPressGestureRecognizer(
+              duration: kReactionPickerLongPressDuration,
+            ),
+            (instance) {
+              instance.gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
+              instance.onLongPressStart = _handleLongPressStart;
+              instance.onLongPressMoveUpdate = (d) =>
+                  _pickerController.updateHighlight(d.globalPosition);
+              instance.onLongPressEnd = (_) => _pickerController.releaseTouch();
+              instance.onLongPressCancel = _pickerController.close;
+            },
+          ),
+  };
 
-  void _handleLongPressEnd(LongPressEndDetails details) {
-    if (_pickerController.highlightIndex != null) {
-      _pickerController.commitSelection();
-    } else {
-      _pickerController.pinForTouchSelection();
-    }
-  }
-
-  void _handleLongPressCancel() {
-    _pickerOpenTimer?.cancel();
-    _pickerOpenTimer = null;
-    _pickerController.close();
-  }
-
-  /// 桌面端 hover：300ms 延迟后打开（直接进入选择模式）
+  /// 桌面端 hover:300ms 延迟后打开
   void _onHoverEnter() {
-    if (widget.isOwnPost) return;
     if (_pickerController.isOpen) return;
     _hoverTimer?.cancel();
     _hoverTimer = Timer(const Duration(milliseconds: 300), () {
-      if (!mounted) return;
-      final rect = _resolveButtonRect();
-      if (rect == null) return;
-      final reactions = DiscourseService().enabledReactionsSync;
-      if (reactions.isEmpty) return;
-      _pickerController.open(
-        context: context,
-        buttonRect: rect,
-        reactions: reactions,
-        currentUserReaction: widget.currentUserReaction,
-        theme: Theme.of(context),
-        mode: ReactionPickerMode.desktop,
-      );
+      if (mounted) _openPicker(ReactionPickerMode.desktop);
     });
   }
 
@@ -272,6 +268,27 @@ class _PostActionBarState extends State<PostActionBar>
         : null;
     final rightActions = _buildRightActions(theme);
 
+    // 紧凑树形模式：左侧元信息弹性占满剩余宽度（窄屏自动省略），右侧轻量图标贴右对齐。
+    // 不能用 Flexible(meta) + Expanded(Wrap) 同级平分 flex，否则右侧图标会卡在半宽处。
+    if (widget.compact && widget.metaSlot != null && leftButton == null) {
+      final compactGap = PlatformUtils.isDesktop ? 2.0 : 4.0;
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          if (widget.leadingSlot != null) ...[
+            widget.leadingSlot!,
+            const SizedBox(width: 8),
+          ],
+          Expanded(child: widget.metaSlot!),
+          const SizedBox(width: 8),
+          for (var i = 0; i < rightActions.length; i++) ...[
+            if (i > 0) SizedBox(width: compactGap),
+            rightActions[i],
+          ],
+        ],
+      );
+    }
+
     // 右侧整组放进 Wrap：放得下时单行右对齐，放不下时自动换行，
     // 不做宽度估算，由布局系统自己决定
     return Row(
@@ -281,15 +298,12 @@ class _PostActionBarState extends State<PostActionBar>
           widget.leadingSlot!,
           const SizedBox(width: 8),
         ],
-        if (leftButton != null) ...[
-          leftButton,
-          const SizedBox(width: 12),
-        ],
+        if (leftButton != null) ...[leftButton, const SizedBox(width: 12)],
         Expanded(
           child: Wrap(
             alignment: WrapAlignment.end,
-            spacing: 8,
-            runSpacing: 8,
+            spacing: widget.compact ? 2 : 8,
+            runSpacing: widget.compact ? 4 : 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: rightActions,
           ),
@@ -310,15 +324,21 @@ class _PostActionBarState extends State<PostActionBar>
               child: Container(
                 height: 36,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: showReplies
-                      ? theme.colorScheme.primaryContainer.withValues(alpha: 0.3)
-                      : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: showReplies
-                        ? theme.colorScheme.primary.withValues(alpha: 0.2)
-                        : Colors.transparent,
+                      ? theme.colorScheme.primaryContainer.withValues(
+                          alpha: 0.3,
+                        )
+                      : theme.colorScheme.surfaceContainerHighest.withValues(
+                          alpha: 0.3,
+                        ),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(18),
+                    side: BorderSide(
+                      color: showReplies
+                          ? theme.colorScheme.primary.withValues(alpha: 0.2)
+                          : Colors.transparent,
+                    ),
                   ),
                 ),
                 child: Row(
@@ -377,37 +397,43 @@ class _PostActionBarState extends State<PostActionBar>
     final isPvAnswer = widget.isPostVotingTopic && widget.post.postNumber != 1;
     final pvLikesOnAnswers =
         PreloadedDataService()
-                .siteSettingsSync?['post_voting_enable_likes_on_answers'] ==
-            true;
+            .siteSettingsSync?['post_voting_enable_likes_on_answers'] ==
+        true;
     if (!widget.isGuest) {
       final hideLike = isPvAnswer && !pvLikesOnAnswers;
       if ((!widget.isOwnPost || widget.reactions.isNotEmpty) && !hideLike) {
         actions.add(_buildLikeReactionArea(theme));
       }
       if (!widget.isOwnPost && widget.canBoost && !widget.hasBoosts) {
-        actions.add(_iconCircle(
-          theme,
-          tooltip: 'Boost',
-          icon: Symbols.rocket_launch_rounded,
-          onTap: widget.onAddBoost,
-        ));
+        actions.add(
+          _iconCircle(
+            theme,
+            tooltip: 'Boost',
+            icon: Symbols.rocket_launch_rounded,
+            onTap: widget.onAddBoost,
+          ),
+        );
       }
       if (!isPvAnswer) {
-        actions.add(_iconCircle(
-          theme,
-          tooltip: widget.isPostVotingTopic
-              ? S.current.postVoting_answer
-              : context.l10n.common_reply,
-          icon: Symbols.reply_rounded,
-          onTap: widget.onReply,
-        ));
+        actions.add(
+          _iconCircle(
+            theme,
+            tooltip: widget.isPostVotingTopic
+                ? S.current.postVoting_answer
+                : context.l10n.common_reply,
+            icon: Symbols.reply_rounded,
+            onTap: widget.onReply,
+          ),
+        );
       }
     }
-    actions.add(_iconCircle(
-      theme,
-      icon: Symbols.more_horiz_rounded,
-      onTap: widget.onShowMoreMenu,
-    ));
+    actions.add(
+      _iconCircle(
+        theme,
+        icon: Symbols.more_horiz_rounded,
+        onTap: widget.onShowMoreMenu,
+      ),
+    );
     return actions;
   }
 
@@ -417,23 +443,51 @@ class _PostActionBarState extends State<PostActionBar>
     required IconData icon,
     required VoidCallback? onTap,
   }) {
-    Widget child = GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: 36,
-        width: 36,
-        decoration: BoxDecoration(
-          color:
-              theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
-          shape: BoxShape.circle,
+    Widget child;
+    if (widget.compact) {
+      // 视觉上保持无底色的轻量小图标，但触控热区在移动端保持 36×36（+4dp 间距 = 40dp 中心距），
+      // 避免拇指误触邻近按钮；桌面端用 30×30 更紧凑。
+      final hitSize = PlatformUtils.isDesktop ? 30.0 : 36.0;
+      final iconSize = PlatformUtils.isDesktop ? 16.0 : 17.5;
+      final shape = RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(9999),
+      );
+      child = Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          customBorder: shape,
+          child: SizedBox(
+            height: hitSize,
+            width: hitSize,
+            child: Icon(
+              icon,
+              size: iconSize,
+              color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.72),
+            ),
+          ),
         ),
-        child: Icon(
-          icon,
-          size: 18,
-          color: theme.colorScheme.onSurfaceVariant,
+      );
+    } else {
+      child = GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: 36,
+          width: 36,
+          decoration: ShapeDecoration(
+            color: theme.colorScheme.surfaceContainerHighest.withValues(
+              alpha: 0.3,
+            ),
+            shape: context.shapes.circle(),
+          ),
+          child: Icon(
+            icon,
+            size: 18,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
         ),
-      ),
-    );
+      );
+    }
     // Tooltip(OverlayPortal + 手势 + MouseRegion)单个构建 ~0.8ms,
     // 且触摸端长按气泡几乎不可达(这些按钮是即时 tap 动作),只在
     // 桌面端保留(hover 提示有真实价值)。楼层挂载路径上每省一点
@@ -465,8 +519,9 @@ class _PostActionBarState extends State<PostActionBar>
                 image: emojiImageProvider(_getEmojiUrl(shown[i].id)),
                 // 描边的作用是「咬掉」压在下面的表情一圈，
                 // 最下层没有压着任何表情，无需描边
-                outlineColor:
-                    i == shown.length - 1 ? null : theme.colorScheme.surface,
+                outlineColor: i == shown.length - 1
+                    ? null
+                    : theme.colorScheme.surface,
                 size: size,
               ),
             ),
@@ -479,15 +534,23 @@ class _PostActionBarState extends State<PostActionBar>
   ///
   /// 手势分配：
   /// - 点击 reaction stack（左半区，仅在已有 reactions 时存在）→ 查看回应人
-  /// - 长按 reaction stack / like 图标 → 按下立即开始 picker 衍生动画，
-  ///   180ms 阈值达成后进入选择模式；滑到表情松手即选，未滑中则停驻后点选
+  /// - 长按 reaction stack / like 图标 → 长按识别成功后打开 picker，
+  ///   滑到表情松手即选，未滑中则停驻后点选
   /// - 点击 like 图标（右半区）→ toggleLike
   /// - 桌面端 hover 300ms → 触发 picker（直接进入选择模式）
   Widget _buildLikeReactionArea(ThemeData theme) {
+    final compact = widget.compact;
+    final buttonHeight = compact
+        ? (PlatformUtils.isDesktop ? 30.0 : 36.0)
+        : 36.0;
+    final iconSize = compact
+        ? (PlatformUtils.isDesktop ? 16.0 : 17.5)
+        : 20.0;
+    final compactHorizontalPad = PlatformUtils.isDesktop ? 7.0 : 9.0;
     final reactionStackContent = (widget.reactions.isNotEmpty)
         ? Container(
-            height: 36,
-            padding: const EdgeInsets.only(left: 12),
+            height: buttonHeight,
+            padding: EdgeInsets.only(left: compact ? compactHorizontalPad : 12),
             alignment: Alignment.center,
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -499,14 +562,19 @@ class _PostActionBarState extends State<PostActionBar>
                 ],
                 Text(
                   '${widget.reactions.fold(0, (sum, r) => sum + r.count)}',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: widget.currentUserReaction != null
-                        ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style:
+                      (compact
+                              ? theme.textTheme.labelSmall
+                              : theme.textTheme.labelMedium)
+                          ?.copyWith(
+                            color: widget.currentUserReaction != null
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                 ),
-                const SizedBox(width: 6),
+                SizedBox(width: compact ? 4 : 6),
               ],
             ),
           )
@@ -514,141 +582,111 @@ class _PostActionBarState extends State<PostActionBar>
 
     Widget? reactionStack;
     if (reactionStackContent != null) {
-      if (widget.isOwnPost) {
-        reactionStack = GestureDetector(
-          onTap: () => widget.onShowReactionUsers(null),
-          behavior: HitTestBehavior.opaque,
-          child: reactionStackContent,
-        );
-      } else {
-        reactionStack = RawGestureDetector(
-          behavior: HitTestBehavior.opaque,
-          gestures: <Type, GestureRecognizerFactory>{
-            TapGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-              () => TapGestureRecognizer(),
-              (instance) {
-                instance.onTapDown = _handleTapDown;
-                instance.onTap = _handleReactionStackTap;
-                instance.onTapCancel = _handleTapCancel;
-              },
-            ),
-            // 桌面端通过 hover 触发 picker,不再注册长按避免与 hover 路径打架
-            if (!PlatformUtils.isDesktop)
-              LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<
-                  LongPressGestureRecognizer>(
-                () => LongPressGestureRecognizer(
-                  duration: kReactionPickerLongPressDuration,
-                ),
-                (instance) {
-                  instance.onLongPressDown = _handleLongPressDown;
-                  instance.onLongPressStart = _handleLongPressStart;
-                  instance.onLongPressMoveUpdate = _handleLongPressMoveUpdate;
-                  instance.onLongPressEnd = _handleLongPressEnd;
-                  instance.onLongPressCancel = _handleLongPressCancel;
-                },
-              ),
-          },
-          child: reactionStackContent,
-        );
-      }
+      reactionStack = widget.isOwnPost
+          ? GestureDetector(
+              onTap: () => widget.onShowReactionUsers(null),
+              behavior: HitTestBehavior.opaque,
+              child: reactionStackContent,
+            )
+          : RawGestureDetector(
+              behavior: HitTestBehavior.opaque,
+              gestures: _touchGestures(() => widget.onShowReactionUsers(null)),
+              child: reactionStackContent,
+            );
     }
 
     // like 图标本身
     final likeIcon = Container(
-      height: 36,
+      height: buttonHeight,
       padding: EdgeInsets.only(
-        left: widget.reactions.isNotEmpty ? 0 : 12,
-        right: 12,
+        left: widget.reactions.isNotEmpty
+            ? 0
+            : (compact ? compactHorizontalPad : 12),
+        right: compact ? compactHorizontalPad : 12,
       ),
       alignment: Alignment.center,
       child: widget.currentUserReaction != null
-          ? Image(
-              image:
-                  emojiImageProvider(_getEmojiUrl(widget.currentUserReaction!.id)),
-              width: 20,
-              height: 20,
-              errorBuilder: (_, _, _) => const Icon(Symbols.favorite_rounded, size: 20),
+          ? ReactionEmoji(
+              reactionId: widget.currentUserReaction!.id,
+              size: iconSize,
+              playToken: _emojiPlayToken,
+              fallbackIcon: Symbols.favorite_rounded,
             )
           : Icon(
               Symbols.favorite_rounded,
-              size: 20,
-              color: theme.colorScheme.onSurfaceVariant,
+              size: iconSize,
+              color: theme.colorScheme.onSurfaceVariant.withValues(
+                alpha: compact ? 0.72 : 1.0,
+              ),
             ),
     );
 
-    // like 图标的手势层：tap = toggleLike；long press = Tapback 风格 picker
-    Widget likeButton;
-    if (widget.isOwnPost) {
-      // 自己的帖子：无 tap、无长按
-      likeButton = likeIcon;
-    } else {
-      likeButton = RawGestureDetector(
-        behavior: HitTestBehavior.opaque,
-        gestures: <Type, GestureRecognizerFactory>{
-          TapGestureRecognizer:
-              GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-            () => TapGestureRecognizer(),
-            (instance) {
-              instance.onTapDown = _handleTapDown;
-              instance.onTap = _handleTap;
-              instance.onTapCancel = _handleTapCancel;
-            },
-          ),
-          // 桌面端通过 hover 触发 picker,不再注册长按避免与 hover 路径打架
-          if (!PlatformUtils.isDesktop)
-            LongPressGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-              () => LongPressGestureRecognizer(
-                duration: kReactionPickerLongPressDuration,
-              ),
-              (instance) {
-                instance.onLongPressDown = _handleLongPressDown;
-                instance.onLongPressStart = _handleLongPressStart;
-                instance.onLongPressMoveUpdate = _handleLongPressMoveUpdate;
-                instance.onLongPressEnd = _handleLongPressEnd;
-                instance.onLongPressCancel = _handleLongPressCancel;
-              },
-            ),
-        },
-        child: likeIcon,
-      );
-    }
+    // like 图标的手势层：tap = toggleLike；long press = Tapback 风格 picker。
+    // 自己的帖子：无 tap、无长按
+    final likeButton = widget.isOwnPost
+        ? likeIcon
+        : RawGestureDetector(
+            behavior: HitTestBehavior.opaque,
+            gestures: _touchGestures(() {
+              if (widget.isLiking) return;
+              final adding = widget.currentUserReaction == null;
+              widget.onToggleLike();
+              // 点赞是乐观更新,❤️ 当帧就出现,跟着播一遍
+              if (adding) setState(() => _emojiPlayToken++);
+            }),
+            child: likeIcon,
+          );
 
+    final hasActivePill = !compact || widget.currentUserReaction != null;
     Widget area = Container(
-      key: widget.likeButtonKey,
-      height: 36,
-      decoration: BoxDecoration(
-        color: widget.currentUserReaction != null
-            ? theme.colorScheme.primaryContainer.withValues(alpha: 0.3)
-            : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: widget.currentUserReaction != null
-              ? theme.colorScheme.primary.withValues(alpha: 0.2)
-              : Colors.transparent,
-        ),
-      ),
+      height: buttonHeight,
+      decoration: hasActivePill
+          ? ShapeDecoration(
+              color: widget.currentUserReaction != null
+                  ? theme.colorScheme.primaryContainer.withValues(
+                      alpha: compact ? 0.25 : 0.3,
+                    )
+                  : theme.colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.3,
+                    ),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: context.shapes.borderRadius(compact ? 14 : 18),
+                side: BorderSide(
+                  color: widget.currentUserReaction != null
+                      ? theme.colorScheme.primary.withValues(alpha: 0.2)
+                      : Colors.transparent,
+                ),
+              ),
+            )
+          : null,
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          ?reactionStack,
-          likeButton,
-        ],
+        children: [?reactionStack, likeButton],
       ),
     );
 
-    // 触摸端:dead zone 内做更严格的 slop 检测,
-    // 滚动列表时手指即使只移动几像素也立即 cancel timer,picker 完全不显形
-    if (!PlatformUtils.isDesktop && !widget.isOwnPost) {
-      area = Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerDown: _onAreaPointerDown,
-        onPointerMove: _onAreaPointerMove,
-        onPointerUp: _onAreaPointerEnd,
-        onPointerCancel: _onAreaPointerEnd,
-        child: area,
+    // 按下预反馈(缩小压暗)与选中落地弹跳。key 挂在变换之外:
+    // RenderTransform 自身的尺寸/位置不受其 transform 影响,
+    // 按下态下测出的锚点 Rect 仍是按钮的真实布局矩形。
+    if (!widget.isOwnPost) {
+      area = KeyedSubtree(
+        key: widget.likeButtonKey,
+        child: ScaleTransition(
+          scale: _bounceScale,
+          child: AnimatedScale(
+            scale: _pressed ? 0.96 : 1.0,
+            duration: Duration(milliseconds: _pressed ? 100 : 160),
+            curve: Curves.easeOutCubic,
+            child: AnimatedOpacity(
+              opacity: _pressed ? 0.82 : 1.0,
+              duration: const Duration(milliseconds: 120),
+              child: area,
+            ),
+          ),
+        ),
       );
+    } else {
+      area = KeyedSubtree(key: widget.likeButtonKey, child: area);
     }
 
     // 桌面端：hover 延迟触发表情选择器

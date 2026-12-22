@@ -1,23 +1,33 @@
 import 'dart:io';
 
 import 'package:ai_model_manager/ai_model_manager.dart';
-import 'package:flutter/material.dart';
+import 'package:m3e_ui/m3e_ui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:common_ui/common_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../constants.dart';
 import '../../l10n/s.dart';
+import '../../models/ocr_engine_preference.dart';
+import '../../models/translation_engine.dart';
+import '../../modules/mini_apps/mini_app_engine_picker.dart';
 import '../../providers/ai_post_review_provider.dart';
 import '../../providers/ai_translation_provider.dart';
 import '../../providers/preferences_provider.dart';
+import '../../providers/render_crash_provider.dart';
 import '../../providers/secret_store_provider.dart';
+import '../../services/app_link_service.dart';
 import '../../services/crypto/crypto_key_store.dart';
 import '../../services/toast_service.dart';
 import '../../utils/dialog_utils.dart';
 import '../../utils/blocked_user_filter.dart';
+import '../../utils/platform_utils.dart';
 import '../../widgets/ai/ai_model_select_sheet.dart';
 import '../../providers/sticker_provider.dart';
 import '../../services/sticker_market_service.dart';
 import '../settings_model.dart';
+import 'language_setting.dart';
 
 /// 功能设置数据声明
 List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
@@ -27,6 +37,7 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
       title: l10n.preferences_basic,
       icon: Symbols.tune_rounded,
       items: [
+        buildLanguageSetting(context),
         SwitchModel(
           id: 'anonymousShare',
           title: l10n.preferences_anonymousShare,
@@ -46,6 +57,15 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
               ref.read(preferencesProvider.notifier).setAutoFillLogin(v),
         ),
         SwitchModel(
+          id: 'homeRefreshButton',
+          title: l10n.preferences_homeRefreshButton,
+          subtitle: l10n.preferences_homeRefreshButtonDesc,
+          icon: Symbols.refresh_rounded,
+          getValue: (ref) => ref.watch(preferencesProvider).homeRefreshButton,
+          onChanged: (ref, v) =>
+              ref.read(preferencesProvider.notifier).setHomeRefreshButton(v),
+        ),
+        SwitchModel(
           id: 'clipboardTopicLinkDetection',
           title: l10n.preferences_clipboardTopicLinkDetection,
           subtitle: l10n.preferences_clipboardTopicLinkDetectionDesc,
@@ -55,6 +75,24 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
           onChanged: (ref, v) => ref
               .read(preferencesProvider.notifier)
               .setClipboardTopicLinkDetection(v),
+        ),
+        PlatformConditionalModel(
+          condition: () => AppLinkService.supportsDefaultLinkSettings,
+          inner: ActionModel(
+            id: 'defaultLinkSettings',
+            title: l10n.settings_defaultLinks,
+            subtitle: l10n.settings_defaultLinksDesc,
+            icon: Symbols.link_rounded,
+            wrapSubtitle: true,
+            onTap: (context, ref) async {
+              final opened = await AppLinkService.openDefaultLinkSettings();
+              if (!opened && context.mounted) {
+                ToastService.showError(
+                  context.l10n.settings_defaultLinksFailed,
+                );
+              }
+            },
+          ),
         ),
       ],
     ),
@@ -111,6 +149,43 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
       title: l10n.preferences_interaction,
       icon: Symbols.gesture_rounded,
       items: [
+        if (AppConstants.enableLinuxDoServices) ...[
+          ActionModel(
+            id: 'miniAppEngine',
+            title: l10n.miniApp_engine,
+            subtitle: l10n.miniApp_engineSettingDescription,
+            icon: Symbols.apps_rounded,
+            getDynamicSubtitle: (ref) => miniAppEngineLabel(
+              context,
+              ref.watch(preferencesProvider).miniAppEngine,
+            ),
+            onTap: (context, ref) async {
+              final selected = await showMiniAppEnginePicker(
+                context,
+                current: ref.read(preferencesProvider).miniAppEngine,
+                anchorContext: context,
+              );
+              if (selected != null && context.mounted) {
+                await ref
+                    .read(preferencesProvider.notifier)
+                    .setMiniAppEngine(selected);
+              }
+            },
+          ),
+          PlatformConditionalModel(
+            inner: SwitchModel(
+              id: 'miniAppPullEnabled',
+              title: l10n.miniApp_pullSetting,
+              subtitle: l10n.miniApp_pullSettingDescription,
+              icon: Symbols.swipe_down_rounded,
+              getValue: (ref) =>
+                  ref.watch(preferencesProvider).miniAppPullEnabled,
+              onChanged: (ref, v) =>
+                  ref.read(preferencesProvider.notifier).setMiniAppPullEnabled(v),
+            ),
+            condition: () => !PlatformUtils.isDesktop,
+          ),
+        ],
         PlatformConditionalModel(
           inner: SwitchModel(
             id: 'portraitLock',
@@ -125,20 +200,6 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
         ),
         PlatformConditionalModel(
           inner: SwitchModel(
-            id: 'fullscreenSwipeBack',
-            title: l10n.preferences_fullscreenSwipeBack,
-            subtitle: l10n.preferences_fullscreenSwipeBackDesc,
-            icon: Symbols.swipe_right_rounded,
-            getValue: (ref) =>
-                ref.watch(preferencesProvider).fullscreenSwipeBack,
-            onChanged: (ref, v) => ref
-                .read(preferencesProvider.notifier)
-                .setFullscreenSwipeBack(v),
-          ),
-          condition: () => Platform.isIOS || Platform.isAndroid,
-        ),
-        PlatformConditionalModel(
-          inner: SwitchModel(
             id: 'exitOnSingleBack',
             title: l10n.preferences_exitOnSingleBack,
             subtitle: l10n.preferences_exitOnSingleBackDesc,
@@ -148,6 +209,83 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
                 ref.read(preferencesProvider.notifier).setExitOnSingleBack(v),
           ),
           condition: () => Platform.isAndroid,
+        ),
+        SwitchModel(
+          id: 'imageDirectTextSelect',
+          title: l10n.imageViewer_directTextSelect,
+          subtitle: PlatformUtils.isDesktop
+              ? l10n.imageViewer_directTextSelectDescDesktop
+              : l10n.imageViewer_directTextSelectDescMobile,
+          subtitleBuilder: (ref) {
+            final useSystemOcr =
+                (Platform.isMacOS || Platform.isIOS) &&
+                ref.watch(preferencesProvider).ocrEngine ==
+                    OcrEnginePreference.system;
+            if (PlatformUtils.isDesktop) {
+              return useSystemOcr
+                  ? l10n.imageViewer_directTextSelectDescDesktopSystem
+                  : l10n.imageViewer_directTextSelectDescDesktop;
+            }
+            return useSystemOcr
+                ? l10n.imageViewer_directTextSelectDescMobileSystem
+                : l10n.imageViewer_directTextSelectDescMobile;
+          },
+          icon: Symbols.document_scanner_rounded,
+          getValue: (ref) =>
+              ref.watch(preferencesProvider).imageDirectTextSelect,
+          onChanged: (ref, v) => ref
+              .read(preferencesProvider.notifier)
+              .setImageDirectTextSelect(v),
+        ),
+        PlatformConditionalModel(
+          inner: ActionModel(
+            id: 'ocrEngine',
+            title: l10n.imageViewer_ocrEngine,
+            subtitle: l10n.imageViewer_ocrEngineSystemDesc,
+            icon: Symbols.memory_rounded,
+            getDynamicSubtitle: (ref) =>
+                ref.watch(preferencesProvider).ocrEngine ==
+                    OcrEnginePreference.system
+                ? l10n.imageViewer_ocrEngineSystem
+                : l10n.imageViewer_ocrEngineLitert,
+            onTap: (context, ref) async {
+              final current = ref.read(preferencesProvider).ocrEngine;
+              final selected = await showAppDialog<OcrEnginePreference>(
+                context: context,
+                builder: (ctx) => SimpleDialog(
+                  title: Text(l10n.imageViewer_ocrEngine),
+                  children: [
+                    for (final option in OcrEnginePreference.values)
+                      ListTile(
+                        title: Text(
+                          option == OcrEnginePreference.system
+                              ? l10n.imageViewer_ocrEngineSystem
+                              : l10n.imageViewer_ocrEngineLitert,
+                        ),
+                        subtitle: Text(
+                          option == OcrEnginePreference.system
+                              ? l10n.imageViewer_ocrEngineSystemDesc
+                              : l10n.imageViewer_ocrEngineLitertDesc,
+                        ),
+                        trailing: option == current
+                            ? Icon(
+                                Symbols.check_rounded,
+                                color: ctx.emphasis.accent,
+                              )
+                            : null,
+                        onTap: () => Navigator.pop(ctx, option),
+                      ),
+                  ],
+                ),
+              );
+              if (selected != null && context.mounted) {
+                await ref
+                    .read(preferencesProvider.notifier)
+                    .setOcrEngine(selected);
+              }
+            },
+          ),
+          condition: () => Platform.isMacOS || Platform.isIOS,
         ),
       ],
     ),
@@ -205,6 +343,45 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
               ref.watch(stickerMarketServiceProvider).baseUrl,
           onTap: (context, ref) => _showStickerBaseUrlDialog(context, ref),
         ),
+        SwitchModel(
+          id: 'stickerThumbnailProxy',
+          title: l10n.preferences_stickerThumbnailProxy,
+          subtitle: l10n.preferences_stickerThumbnailProxyDesc,
+          icon: Symbols.bolt_rounded,
+          getValue: (ref) => ref.watch(stickerThumbnailProxyProvider),
+          onChanged: (ref, v) =>
+              ref.read(stickerThumbnailProxyProvider.notifier).set(v),
+        ),
+        SwitchModel(
+          id: 'stickerDynamicOrder',
+          title: l10n.preferences_stickerDynamicOrder,
+          subtitle: l10n.preferences_stickerDynamicOrderDesc,
+          icon: Symbols.swap_vert_rounded,
+          getValue: (ref) => ref.watch(stickerDynamicOrderProvider),
+          onChanged: (ref, v) =>
+              ref.read(stickerDynamicOrderProvider.notifier).set(v),
+        ),
+        IntSliderModel(
+          id: 'stickerInsertScale',
+          title: l10n.preferences_stickerInsertScale,
+          subtitle: l10n.preferences_stickerInsertScaleDesc,
+          icon: Symbols.photo_size_select_large_rounded,
+          min: 10,
+          max: 100,
+          valueSuffix: '%',
+          getValue: (ref) => ref.watch(stickerInsertScaleProvider),
+          onChanged: (ref, v) =>
+              ref.read(stickerInsertScaleProvider.notifier).set(v),
+        ),
+        SwitchModel(
+          id: 'stickerTransferExternal',
+          title: l10n.preferences_stickerTransferExternal,
+          subtitle: l10n.preferences_stickerTransferExternalDesc,
+          icon: Symbols.cloud_upload_rounded,
+          getValue: (ref) => ref.watch(stickerTransferExternalProvider),
+          onChanged: (ref, v) =>
+              ref.read(stickerTransferExternalProvider.notifier).set(v),
+        ),
       ],
     ),
     SettingsGroup(
@@ -256,12 +433,43 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
             await notifier.setAiTranslationEnabled(v);
             if (!v) return;
             final prefs = ref.read(preferencesProvider);
-            if (prefs.aiTranslationModelKey != null) return;
+            if (prefs.translationEngine != TranslationEngine.ai ||
+                prefs.aiTranslationModelKey != null) {
+              return;
+            }
             final selected = ref.read(aiTranslationSelectedModelProvider);
             if (selected == null) return;
             await notifier.setAiTranslationModelKey(
               buildAiModelKey(selected.provider.id, selected.model.id),
             );
+          },
+        ),
+        ActionModel(
+          id: 'translationEngine',
+          title: l10n.ai_translationEngine,
+          icon: Symbols.translate_rounded,
+          getDynamicSubtitle: (ref) => translationEngineLabel(
+            ref.watch(preferencesProvider).translationEngine,
+          ),
+          onTap: (context, ref) async {
+            final engine = await showAppDialog<TranslationEngine>(
+              context: context,
+              builder: (ctx) => SimpleDialog(
+                title: Text(l10n.ai_translationEngine),
+                children: [
+                  for (final engine in TranslationEngine.values)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(ctx, engine),
+                      child: Text(translationEngineLabel(engine)),
+                    ),
+                ],
+              ),
+            );
+            if (engine != null && context.mounted) {
+              await ref
+                  .read(preferencesProvider.notifier)
+                  .setTranslationEngine(engine);
+            }
           },
         ),
         ActionModel(
@@ -303,14 +511,43 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
         title: l10n.preferences_advanced,
         icon: Symbols.bug_report_rounded,
         items: [
+          if (AppConstants.enableCrashReporting)
+            SwitchModel(
+              id: 'crashlytics',
+              title: l10n.preferences_crashlytics,
+              subtitle: l10n.preferences_crashlyticsDesc,
+              icon: Symbols.bug_report_rounded,
+              getValue: (ref) => ref.watch(preferencesProvider).crashlytics,
+              onChanged: (ref, v) =>
+                  ref.read(preferencesProvider.notifier).setCrashlytics(v),
+            ),
+          // 渲染后端兼容模式：Release 版无法通过
+          // --impeller-backend=opengles 固定 Impeller 后端，因此改用
+          // --enable-impeller=false 强制 Skia/OpenGL ES，绕开部分 Mali
+          // Vulkan 驱动的 SIGABRT；代价是关闭 Impeller 与 HCPP。
           SwitchModel(
-            id: 'crashlytics',
-            title: l10n.preferences_crashlytics,
-            subtitle: l10n.preferences_crashlyticsDesc,
-            icon: Symbols.bug_report_rounded,
-            getValue: (ref) => ref.watch(preferencesProvider).crashlytics,
-            onChanged: (ref, v) =>
-                ref.read(preferencesProvider.notifier).setCrashlytics(v),
+            id: 'renderGlesBackend',
+            title: l10n.preferences_renderGlesBackend,
+            subtitle: l10n.preferences_renderGlesBackendDesc,
+            icon: Symbols.layers_rounded,
+            // 检测到过渲染崩溃时追加「建议开启」，让点过「暂不开启」
+            // 的用户之后仍能在设置里找到线索
+            subtitleBuilder: (ref) {
+              final detected = ref
+                  .watch(renderCrashDetectedProvider)
+                  .maybeWhen(data: (v) => v, orElse: () => false);
+              if (!detected) return null;
+              return '${l10n.preferences_renderGlesBackendDesc}'
+                  '\n⚠ ${l10n.preferences_renderGlesRecommended}';
+            },
+            getValue: (ref) => ref.watch(preferencesProvider).renderGlesBackend,
+            onChanged: (ref, v) async {
+              await ref
+                  .read(preferencesProvider.notifier)
+                  .setRenderGlesBackend(v);
+              if (!context.mounted) return;
+              _showRenderBackendRestartDialog(context);
+            },
           ),
         ],
       ),
@@ -336,7 +573,7 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
           icon: Symbols.delete_rounded,
           getDynamicSubtitle: (ref) => l10n.crypto_secureStorageNote,
           onTap: (context, ref) async {
-            final confirmed = await showDialog<bool>(
+            final confirmed = await showInteractionDialog<bool>(
               context: context,
               builder: (dialogContext) => AlertDialog(
                 title: Text(l10n.crypto_settingsClearPasswords),
@@ -361,6 +598,25 @@ List<SettingsGroup> buildPreferencesGroups(BuildContext context) {
       ],
     ),
   ];
+}
+
+/// 渲染后端切换后提示重启。
+/// 引擎后端在进程启动时决定，热切换不可能；偏好此刻已落盘，
+/// 由 native 侧在下次冷启动时读取。
+void _showRenderBackendRestartDialog(BuildContext context) {
+  showAppDialog(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text(dialogContext.l10n.preferences_renderGlesRestartTitle),
+      content: Text(dialogContext.l10n.preferences_renderGlesRestartBody),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: Text(dialogContext.l10n.common_gotIt),
+        ),
+      ],
+    ),
+  );
 }
 
 Future<void> _showAiPostReviewModelSheet(
@@ -577,7 +833,7 @@ class _TopicFilterKeywordsDialogState
               },
             ),
             const SizedBox(height: 8),
-            SwitchListTile.adaptive(
+            M3eSwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(l10n.preferences_topicFilterWholeWord),
               subtitle: Text(l10n.preferences_topicFilterWholeWordDesc),
@@ -823,7 +1079,6 @@ class _EntryChipsEditorState extends State<_EntryChipsEditor> {
             hintText: widget.hintText,
             helperText: widget.helperText,
             helperMaxLines: 2,
-            border: const OutlineInputBorder(),
           ),
           keyboardType: TextInputType.text,
           textInputAction: TextInputAction.done,
@@ -854,7 +1109,6 @@ void _showStickerBaseUrlDialog(BuildContext context, WidgetRef ref) {
             controller: controller,
             decoration: InputDecoration(
               hintText: context.l10n.preferences_enterUrl,
-              border: const OutlineInputBorder(),
             ),
             keyboardType: TextInputType.url,
             autofocus: true,

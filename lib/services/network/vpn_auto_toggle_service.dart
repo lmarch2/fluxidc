@@ -5,6 +5,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../network_logger.dart';
 import 'doh/network_settings_service.dart';
 import 'proxy/proxy_settings_service.dart';
 import 'system_proxy_service.dart';
@@ -57,6 +58,15 @@ class VpnAutoToggleService {
   /// 防重入标记
   bool _isSuppressing = false;
 
+  @visibleForTesting
+  NetworkSettingsService? debugNetworkSettingsService;
+
+  @visibleForTesting
+  Future<bool> Function()? debugWindowsVpnActiveOverride;
+
+  NetworkSettingsService get _networkSettingsService =>
+      debugNetworkSettingsService ?? NetworkSettingsService.instance;
+
   /// Windows 网卡枚举是异步的。只允许最后一次网络变化的结果生效，避免较慢的
   /// 旧枚举覆盖较新的连接状态。
   int _windowsDetectionGeneration = 0;
@@ -71,11 +81,9 @@ class VpnAutoToggleService {
   ///   与曾导致周期性卡顿的 3s 同步轮询不同。
   Timer? _windowsFallbackTimer;
   static const _windowsFallbackInterval = Duration(seconds: 15);
-  bool _windowsSignalWatchStarted = false;
 
   void _ensureWindowsSignalWatch() {
-    if (_windowsSignalWatchStarted || !Platform.isWindows) return;
-    _windowsSignalWatchStarted = true;
+    if (_windowsFallbackTimer != null || !Platform.isWindows) return;
     SystemProxyService.instance.version.addListener(_redetectWindows);
     _windowsFallbackTimer = Timer.periodic(
       _windowsFallbackInterval,
@@ -242,12 +250,21 @@ class VpnAutoToggleService {
   }
 
   /// 启动时同步一次 VPN 状态，避免首个请求发出后再切换网络配置。
-  Future<void> syncInitialState(List<ConnectivityResult> results) async {
+  ///
+  /// [deferWebViewEnvironment] 为 true 时（冷启动首帧前调用），透传给
+  /// [NetworkSettingsService.setDohEnabled] 避免反手阻塞在 Windows WebView2
+  /// Environment 创建上。
+  Future<void> syncInitialState(
+    List<ConnectivityResult> results, {
+    bool deferWebViewEnvironment = false,
+  }) async {
     _lastConnectivityResults = results;
     _ensureWindowsSignalWatch();
-    final hasWindowsVpnAdapter = Platform.isWindows
-        ? (await WindowsVpnAdapterDetector.detect()).active
-        : false;
+    final hasWindowsVpnAdapter = debugWindowsVpnActiveOverride != null
+        ? await debugWindowsVpnActiveOverride!()
+        : (Platform.isWindows
+              ? (await WindowsVpnAdapterDetector.detect()).active
+              : false);
     _lastHasWindowsVpnAdapter = hasWindowsVpnAdapter;
     final hasVpn = resolveVpnActive(
       connectivityResults: results,
@@ -267,33 +284,40 @@ class VpnAutoToggleService {
 
     if (!enabled) return;
     if (_shouldSuppress) {
-      await _suppress();
+      await _suppress(deferWebViewEnvironment: deferWebViewEnvironment);
     } else {
-      await _restore();
+      await _restore(deferWebViewEnvironment: deferWebViewEnvironment);
     }
   }
 
   /// VPN 开启时压制 DOH 和代理
-  Future<void> _suppress() async {
+  Future<void> _suppress({bool deferWebViewEnvironment = false}) async {
     if (_isSuppressing) return;
     _isSuppressing = true;
 
     try {
-      final dohService = NetworkSettingsService.instance;
+      final dohService = _networkSettingsService;
       final proxyService = ProxySettingsService.instance;
 
       // 检查 DOH 是否开启，开启则压制
       if (dohService.notifier.value.dohEnabled) {
         await _prefs.setBool(_keySuppressedDoh, true);
-        await dohService.setDohEnabled(false);
-        debugPrint('[VpnAutoToggle] 压制 DOH');
+        await dohService.setDohEnabled(
+          false,
+          deferWebViewEnvironment: deferWebViewEnvironment,
+          autoStartWebViewEnvironment: !deferWebViewEnvironment,
+        );
+        NetworkLogger.log('[VpnAutoToggle] 压制 DOH');
       }
 
       // 检查代理是否开启，开启则压制
       if (proxyService.notifier.value.enabled) {
         await _prefs.setBool(_keySuppressedProxy, true);
         await proxyService.setEnabled(false);
-        debugPrint('[VpnAutoToggle] 压制上游代理');
+        await dohService.flushPendingProxySync(
+          deferWebViewEnvironment: deferWebViewEnvironment,
+        );
+        NetworkLogger.log('[VpnAutoToggle] 压制上游代理');
       }
     } finally {
       _isSuppressing = false;
@@ -302,7 +326,7 @@ class VpnAutoToggleService {
   }
 
   /// VPN 关闭后恢复被压制的项
-  Future<void> _restore() async {
+  Future<void> _restore({bool deferWebViewEnvironment = false}) async {
     if (_isSuppressing) return;
     _isSuppressing = true;
 
@@ -310,15 +334,22 @@ class VpnAutoToggleService {
       // 恢复 DOH
       if (isDohSuppressed) {
         await _prefs.remove(_keySuppressedDoh);
-        await NetworkSettingsService.instance.setDohEnabled(true);
-        debugPrint('[VpnAutoToggle] 恢复 DOH');
+        await _networkSettingsService.setDohEnabled(
+          true,
+          deferWebViewEnvironment: deferWebViewEnvironment,
+          autoStartWebViewEnvironment: !deferWebViewEnvironment,
+        );
+        NetworkLogger.log('[VpnAutoToggle] 恢复 DOH');
       }
 
       // 恢复代理
       if (isProxySuppressed) {
         await _prefs.remove(_keySuppressedProxy);
         await ProxySettingsService.instance.setEnabled(true);
-        debugPrint('[VpnAutoToggle] 恢复上游代理');
+        await _networkSettingsService.flushPendingProxySync(
+          deferWebViewEnvironment: deferWebViewEnvironment,
+        );
+        NetworkLogger.log('[VpnAutoToggle] 恢复上游代理');
       }
     } finally {
       _isSuppressing = false;
@@ -331,12 +362,12 @@ class VpnAutoToggleService {
   /// 由 UI 层在检测到手动开启时调用
   void clearDohSuppression() {
     _prefs.remove(_keySuppressedDoh);
-    debugPrint('[VpnAutoToggle] 清除 DOH 压制标记（用户手动开启）');
+    NetworkLogger.log('[VpnAutoToggle] 清除 DOH 压制标记（用户手动开启）');
   }
 
   void clearProxySuppression() {
     _prefs.remove(_keySuppressedProxy);
-    debugPrint('[VpnAutoToggle] 清除代理压制标记（用户手动开启）');
+    NetworkLogger.log('[VpnAutoToggle] 清除代理压制标记（用户手动开启）');
   }
 
   /// VPN 活跃期间用户拨动开关：仅记录"VPN 断开后是否启用"的意图，

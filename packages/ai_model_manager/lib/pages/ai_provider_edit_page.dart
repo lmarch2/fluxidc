@@ -1,4 +1,6 @@
-import 'package:flutter/material.dart';
+import 'package:common_ui/common_ui.dart';
+import 'package:m3e_ui/m3e_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -14,8 +16,7 @@ import '../widgets/model_detail_sheet.dart';
 import '../widgets/model_icon.dart';
 import '../widgets/model_tag_wrap.dart';
 
-bool _showRail(BuildContext context) =>
-    MediaQuery.sizeOf(context).width >= 600;
+bool _showRail(BuildContext context) => MediaQuery.sizeOf(context).width >= 600;
 
 class AiProviderEditPage extends ConsumerStatefulWidget {
   final AiProvider? provider;
@@ -89,8 +90,7 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
     final apiKey = _apiKeyCtrl.text.trim();
     final baseUrl = _baseUrlCtrl.text.trim();
     if (apiKey.isEmpty || baseUrl.isEmpty) {
-      AiToastDelegate.showInfo(
-          AiL10n.current.pleaseEnterBaseUrlAndApiKeyFirst);
+      AiToastDelegate.showInfo(AiL10n.current.pleaseEnterBaseUrlAndApiKeyFirst);
       return;
     }
     setState(() {
@@ -123,56 +123,40 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
     }
   }
 
-  void _showTestModelPicker() {
+  Future<void> _showTestModelPicker() async {
     if (_models.isEmpty) {
       AiToastDelegate.showInfo(AiL10n.current.selectModelToTest);
       return;
     }
-    showAppBottomSheet<void>(
+    final modelId = await showAppBottomSheet<String>(
       context: context,
-      isScrollControlled: true,
       useSafeArea: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-              child: Text(
-                AiL10n.current.selectModelToTest,
-                style: const TextStyle(
-                    fontSize: 16, fontWeight: FontWeight.w500),
+      builder: (ctx) => AppSheetScaffold(
+        title: AiL10n.current.selectModelToTest,
+        contentPadding: const EdgeInsets.only(bottom: 8),
+        child: ListView.builder(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          itemCount: _models.length,
+          itemBuilder: (ctx, index) {
+            final model = _models[index];
+            return ListTile(
+              leading: ModelIcon(
+                providerName: widget.provider?.name ?? '',
+                modelName: model.name ?? model.id,
+                size: 24,
               ),
-            ),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: _models.length,
-                itemBuilder: (ctx, i) {
-                  final m = _models[i];
-                  return ListTile(
-                    leading: ModelIcon(
-                      providerName: widget.provider?.name ?? '',
-                      modelName: m.name ?? m.id,
-                      size: 24,
-                    ),
-                    title: Text(m.name ?? m.id),
-                    subtitle: m.name != null
-                        ? Text(m.id, style: const TextStyle(fontSize: 12))
-                        : null,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      _testModel(m.id);
-                    },
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
+              title: Text(model.name ?? model.id),
+              subtitle: model.name != null
+                  ? Text(model.id, style: const TextStyle(fontSize: 12))
+                  : null,
+              onTap: () => Navigator.pop(ctx, model.id),
+            );
+          },
         ),
       ),
     );
+    if (modelId != null && mounted) await _testModel(modelId);
   }
 
   Future<void> _fetchAndSelectModels() async {
@@ -184,17 +168,11 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
     }
 
     final service = ref.read(aiProviderApiServiceProvider);
-    final fetchFuture =
-        service.fetchModels(_selectedType, baseUrl, apiKey);
+    final fetchFuture = service.fetchModels(_selectedType, baseUrl, apiKey);
 
     await showAppBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
       builder: (ctx) => _FetchedModelsSelector(
         fetchFuture: fetchFuture,
         currentModels: _models,
@@ -261,8 +239,8 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
       if (mounted) Navigator.pop(context);
     } catch (e) {
       if (mounted) {
-        AiToastDelegate.showError(AiL10n.current
-            .saveFailed(AiProviderApiService.friendlyError(e)));
+        AiToastDelegate.showError(
+            AiL10n.current.saveFailed(AiProviderApiService.friendlyError(e)));
       }
     } finally {
       if (mounted) setState(() => _isSaving = false);
@@ -327,12 +305,9 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
             tooltip: AiL10n.current.testModel,
             onPressed: _testingModelId != null ? null : _showTestModelPicker,
             icon: _testingModelId != null
-                ? SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Theme.of(context).colorScheme.primary),
+                ? AiToastDelegate.buildLoading(
+                    size: 18,
+                    color: Theme.of(context).colorScheme.primary,
                   )
                 : const Icon(Symbols.bolt_rounded),
           ),
@@ -341,11 +316,9 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
             child: FilledButton(
               onPressed: _isSaving ? null : _save,
               child: _isSaving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                          strokeWidth: 2, color: Colors.white),
+                  ? AiToastDelegate.buildLoading(
+                      size: 16,
+                      color: Theme.of(context).colorScheme.onPrimary,
                     )
                   : Text(AiL10n.current.save),
             ),
@@ -359,7 +332,7 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
             const VerticalDivider(thickness: 1, width: 1),
           ],
           Expanded(
-            child: PageView(
+            child: DirectionalPageView(
               controller: _pageCtrl,
               onPageChanged: (i) => setState(() => _tabIndex = i),
               children: [
@@ -397,12 +370,12 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 child: Material(
-                  color: selected
-                      ? cs.secondaryContainer
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(16),
+                  color: selected ? cs.secondaryContainer : Colors.transparent,
+                  shape: RoundedSuperellipseBorder(
+                      borderRadius: context.shapes.borderRadius(16)),
                   child: InkWell(
-                    borderRadius: BorderRadius.circular(16),
+                    customBorder: RoundedSuperellipseBorder(
+                        borderRadius: context.shapes.borderRadius(16)),
                     onTap: () => _switchTab(i),
                     child: SizedBox(
                       height: 56,
@@ -429,7 +402,7 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
   // ────────────────── BottomNav (手机) ──────────────────
 
   Widget _buildBottomNav() {
-    return NavigationBar(
+    return M3eNavigationBar(
       selectedIndex: _tabIndex,
       onDestinationSelected: _switchTab,
       destinations: [
@@ -450,48 +423,23 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
   // ────────────────── 配置 Tab ──────────────────
 
   Widget _buildConfigTab() {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-
     InputDecoration inputDeco(String label, {String? hint, Widget? suffix}) =>
-        InputDecoration(
-          labelText: label,
-          hintText: hint,
-          filled: true,
-          fillColor: isDark ? Colors.white10 : cs.surfaceContainerLow,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide:
-                BorderSide(color: cs.outlineVariant.withValues(alpha: 0.4)),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide:
-                BorderSide(color: cs.outlineVariant.withValues(alpha: 0.4)),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide:
-                BorderSide(color: cs.primary.withValues(alpha: 0.5)),
-          ),
-          suffixIcon: suffix,
-        );
+        InputDecoration(labelText: label, hintText: hint, suffixIcon: suffix);
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
       children: [
         TextField(
           controller: _nameCtrl,
-          decoration: inputDeco(AiL10n.current.name,
-              hint: AiL10n.current.nameHint),
+          decoration:
+              inputDeco(AiL10n.current.name, hint: AiL10n.current.nameHint),
         ),
         const SizedBox(height: 14),
-        DropdownButtonFormField<AiProviderType>(
+        AppDropdownFormField<AiProviderType>(
           initialValue: _selectedType,
           decoration: inputDeco(AiL10n.current.providerType),
           items: AiProviderType.values
-              .map((t) => DropdownMenuItem(value: t, child: Text(t.label)))
+              .map((t) => AppDropdownItem(value: t, label: t.label))
               .toList(),
           onChanged: _onTypeChanged,
         ),
@@ -508,9 +456,8 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
           builder: (context, value, _) {
             final raw = value.text.trim();
             if (raw.isEmpty) return const SizedBox.shrink();
-            final apiVersion = _selectedType == AiProviderType.gemini
-                ? 'v1beta'
-                : 'v1';
+            final apiVersion =
+                _selectedType == AiProviderType.gemini ? 'v1beta' : 'v1';
             final formatted = ApiHostFormatter.format(
               raw,
               apiVersion: apiVersion,
@@ -565,20 +512,9 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
       children: [
         // 模型列表
         _models.isEmpty
-            ? Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Symbols.layers_rounded,
-                        size: 48,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.4)),
-                    const SizedBox(height: 12),
-                    Text(
-                      AiL10n.current.addModelManually,
-                      style: TextStyle(color: cs.onSurfaceVariant),
-                    ),
-                  ],
-                ),
+            ? AppEmptyState(
+                icon: const Icon(Symbols.layers_rounded),
+                title: AiL10n.current.addModelManually,
               )
             : ReorderableListView.builder(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 80),
@@ -606,24 +542,25 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
           bottom: 12,
           child: Center(
             child: Container(
-              decoration: BoxDecoration(
+              decoration: ShapeDecoration(
                 color: isDark
                     ? Color.alphaBlend(
                         Colors.white.withValues(alpha: 0.12),
                         cs.surface,
                       )
-                    : const Color(0xFFF2F3F5),
-                borderRadius: BorderRadius.circular(999),
-                boxShadow: [
+                    : cs.surfaceContainerHigh,
+                shadows: [
                   BoxShadow(
                     color: Colors.black.withValues(alpha: 0.08),
                     blurRadius: 8,
                     offset: const Offset(0, 2),
                   ),
                 ],
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(999),
+                ),
               ),
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -661,9 +598,11 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(14),
+        shape: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(14)),
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
+          customBorder: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(14)),
           onTap: () => _editModel(index),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 8, 10),
@@ -712,8 +651,7 @@ class _AiProviderEditPageState extends ConsumerState<AiProviderEditPage> {
                       color: cs.error.withValues(alpha: 0.7), size: 20),
                   tooltip: AiL10n.current.remove,
                   visualDensity: VisualDensity.compact,
-                  onPressed: () =>
-                      setState(() => _removeModelAt(index)),
+                  onPressed: () => setState(() => _removeModelAt(index)),
                 ),
               ],
             ),
@@ -746,18 +684,21 @@ class _FloatingPill extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Material(
       color: filled ? cs.primary.withValues(alpha: 0.12) : Colors.transparent,
-      borderRadius: BorderRadius.circular(999),
+      shape: RoundedSuperellipseBorder(
+          borderRadius: context.shapes.borderRadius(999)),
       child: InkWell(
-        borderRadius: BorderRadius.circular(999),
+        customBorder: RoundedSuperellipseBorder(
+            borderRadius: context.shapes.borderRadius(999)),
         onTap: onTap,
         child: Container(
-          padding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           decoration: outlined
-              ? BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: cs.primary.withValues(alpha: 0.35),
+              ? ShapeDecoration(
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: context.shapes.borderRadius(999),
+                    side: BorderSide(
+                      color: cs.primary.withValues(alpha: 0.35),
+                    ),
                   ),
                 )
               : null,
@@ -831,8 +772,7 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
   final Set<String> _collapsed = {};
   String _search = '';
 
-  Set<String> get _activeIds =>
-      widget.currentModels.map((m) => m.id).toSet();
+  Set<String> get _activeIds => widget.currentModels.map((m) => m.id).toSet();
 
   @override
   void initState() {
@@ -908,73 +848,64 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final isLoading = _fetched == null && _error == null;
     final filtered = _filtered;
     final active = _activeIds;
     final allActive =
         filtered.isNotEmpty && filtered.every((m) => active.contains(m.id));
 
-    return DraggableScrollableSheet(
-      expand: false,
-      initialChildSize: 0.8,
-      maxChildSize: 0.95,
-      minChildSize: 0.4,
-      builder: (c, scrollController) {
-        return Column(
-          children: [
-            const SizedBox(height: 8),
-            Container(
-              width: 40, height: 4,
-              decoration: BoxDecoration(
-                color: cs.onSurface.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-            const SizedBox(height: 12),
-            if (!isLoading && _error == null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-                child: TextField(
-                  onChanged: (v) => setState(() => _search = v),
-                  decoration: InputDecoration(
-                    hintText: AiL10n.current.searchModelsHint,
-                    prefixIcon: const Icon(Symbols.search_rounded, size: 20),
-                    isDense: true,
-                    filled: true,
-                    fillColor:
-                        isDark ? Colors.white10 : const Color(0xFFF2F3F5),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide.none,
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.8,
+        maxChildSize: 0.95,
+        minChildSize: 0.4,
+        builder: (context, scrollController) => AppSheetScaffold(
+          expandToFill: true,
+          contentPadding: EdgeInsets.zero,
+          child: Column(
+            children: [
+              if (!isLoading && _error == null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                  child: InputFieldShell(
+                    color: cs.surfaceContainerHigh,
+                    child: TextField(
+                      onChanged: (value) => setState(() => _search = value),
+                      decoration: InputDecoration(
+                        hintText: AiL10n.current.searchModelsHint,
+                        prefixIcon:
+                            const Icon(Symbols.search_rounded, size: 20),
+                        isDense: true,
+                        suffixIcon: filtered.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: Icon(
+                                  allActive
+                                      ? Symbols.deselect_rounded
+                                      : Symbols.select_all_rounded,
+                                  size: 22,
+                                  color: cs.onSurface.withValues(alpha: 0.7),
+                                ),
+                                tooltip: allActive
+                                    ? AiL10n.current.fetchModelsDeselectAll
+                                    : AiL10n.current.fetchModelsSelectAll,
+                                onPressed: _toggleAll,
+                              ),
+                      ),
                     ),
-                    suffixIcon: filtered.isNotEmpty
-                        ? IconButton(
-                            icon: Icon(
-                              allActive
-                                  ? Symbols.deselect_rounded
-                                  : Symbols.select_all_rounded,
-                              size: 22,
-                              color: cs.onSurface.withValues(alpha: 0.7),
-                            ),
-                            tooltip: allActive
-                                ? AiL10n.current.fetchModelsDeselectAll
-                                : AiL10n.current.fetchModelsSelectAll,
-                            onPressed: _toggleAll,
-                          )
-                        : null,
                   ),
                 ),
-              ),
-            Expanded(child: _buildBody(cs, isDark, scrollController)),
-          ],
-        );
-      },
+              Expanded(child: _buildBody(cs, scrollController)),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
-  Widget _buildBody(
-      ColorScheme cs, bool isDark, ScrollController scrollController) {
+  Widget _buildBody(ColorScheme cs, ScrollController scrollController) {
     if (_error != null) {
       return Center(
         child: Padding(
@@ -984,7 +915,8 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
             children: [
               Icon(Symbols.error_rounded, size: 48, color: cs.error),
               const SizedBox(height: 12),
-              Text(_error!, textAlign: TextAlign.center,
+              Text(_error!,
+                  textAlign: TextAlign.center,
                   style: TextStyle(color: cs.error)),
             ],
           ),
@@ -1034,7 +966,8 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             InkWell(
-              borderRadius: BorderRadius.circular(8),
+              customBorder: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(8)),
               onTap: () => setState(() {
                 if (isCollapsed) {
                   _collapsed.remove(group);
@@ -1043,8 +976,7 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
                 }
               }),
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
                 child: Row(
                   children: [
                     Icon(
@@ -1102,9 +1034,11 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
                   padding: const EdgeInsets.only(bottom: 4),
                   child: Material(
                     color: cs.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(12),
+                    shape: RoundedSuperellipseBorder(
+                        borderRadius: context.shapes.borderRadius(12)),
                     child: InkWell(
-                      borderRadius: BorderRadius.circular(12),
+                      customBorder: RoundedSuperellipseBorder(
+                          borderRadius: context.shapes.borderRadius(12)),
                       onTap: () => _toggle(m),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -1125,8 +1059,7 @@ class _FetchedModelsSelectorState extends State<_FetchedModelsSelector> {
                             const SizedBox(width: 10),
                             Expanded(
                               child: Column(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
                                     m.name ?? m.id,

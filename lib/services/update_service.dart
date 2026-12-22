@@ -4,15 +4,17 @@ import 'dart:io';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:pub_semver/pub_semver.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../l10n/s.dart';
 import '../constants.dart';
+import '../l10n/app_localizations.dart';
 
 /// APK 资源信息
 class ApkAsset {
   final String downloadUrl;
   final String? sha256Url;
+  final String? sha256;
   final String architecture;
   final int size;
   final String name;
@@ -20,25 +22,67 @@ class ApkAsset {
   ApkAsset({
     required this.downloadUrl,
     this.sha256Url,
+    this.sha256,
     required this.architecture,
     required this.size,
     required this.name,
   });
 
+  /// 区分不同版本同名 APK（Release 产物文件名固定不含版本号）。
+  String get identityKey => '$name|$downloadUrl|${sha256 ?? sha256Url ?? size}';
+
   Map<String, dynamic> toJson() => {
-        'downloadUrl': downloadUrl,
-        'sha256Url': sha256Url,
-        'architecture': architecture,
-        'size': size,
-        'name': name,
-      };
+    'downloadUrl': downloadUrl,
+    'sha256Url': sha256Url,
+    'sha256': sha256,
+    'architecture': architecture,
+    'size': size,
+    'name': name,
+  };
 
   factory ApkAsset.fromJson(Map<String, dynamic> json) => ApkAsset(
-        downloadUrl: json['downloadUrl'] as String,
-        sha256Url: json['sha256Url'] as String?,
-        architecture: json['architecture'] as String,
-        size: json['size'] as int,
+    downloadUrl: json['downloadUrl'] as String,
+    sha256Url: json['sha256Url'] as String?,
+    sha256: json['sha256'] as String?,
+    architecture: json['architecture'] as String,
+    size: json['size'] as int,
+    name: json['name'] as String,
+  );
+}
+
+/// Windows Inno Setup 安装包。digest 来自 GitHub API，优先于镜像校验文件。
+class WindowsUpdateAsset {
+  final String name;
+  final String downloadUrl;
+  final String? sha256Url;
+  final String? sha256;
+  final int size;
+
+  const WindowsUpdateAsset({
+    required this.name,
+    required this.downloadUrl,
+    required this.size,
+    this.sha256Url,
+    this.sha256,
+  });
+
+  bool get canVerify => sha256 != null || sha256Url != null;
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'downloadUrl': downloadUrl,
+    'size': size,
+    'sha256Url': sha256Url,
+    'sha256': sha256,
+  };
+
+  factory WindowsUpdateAsset.fromJson(Map<String, dynamic> json) =>
+      WindowsUpdateAsset(
         name: json['name'] as String,
+        downloadUrl: json['downloadUrl'] as String,
+        size: json['size'] as int,
+        sha256Url: json['sha256Url'] as String?,
+        sha256: json['sha256'] as String?,
       );
 }
 
@@ -50,6 +94,7 @@ class UpdateInfo {
   final String releaseNotes;
   final bool hasUpdate;
   final List<ApkAsset> apkAssets;
+  final WindowsUpdateAsset? windowsAsset;
 
   UpdateInfo({
     required this.currentVersion,
@@ -58,41 +103,53 @@ class UpdateInfo {
     required this.releaseNotes,
     required this.hasUpdate,
     this.apkAssets = const [],
+    this.windowsAsset,
   });
 
   Map<String, dynamic> toJson() => {
-        'currentVersion': currentVersion,
-        'remoteVersion': remoteVersion,
-        'releaseUrl': releaseUrl,
-        'releaseNotes': releaseNotes,
-        'hasUpdate': hasUpdate,
-        'apkAssets': apkAssets.map((e) => e.toJson()).toList(),
-      };
+    'currentVersion': currentVersion,
+    'remoteVersion': remoteVersion,
+    'releaseUrl': releaseUrl,
+    'releaseNotes': releaseNotes,
+    'hasUpdate': hasUpdate,
+    'apkAssets': apkAssets.map((e) => e.toJson()).toList(),
+    'windowsAsset': windowsAsset?.toJson(),
+  };
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) => UpdateInfo(
-        currentVersion: json['currentVersion'] as String,
-        remoteVersion: json['remoteVersion'] as String,
-        releaseUrl: json['releaseUrl'] as String,
-        releaseNotes: json['releaseNotes'] as String,
-        hasUpdate: json['hasUpdate'] as bool,
-        apkAssets: (json['apkAssets'] as List<dynamic>?)
-                ?.map((e) => ApkAsset.fromJson(e as Map<String, dynamic>))
-                .toList() ??
-            [],
-      );
+    currentVersion: json['currentVersion'] as String,
+    remoteVersion: json['remoteVersion'] as String,
+    releaseUrl: json['releaseUrl'] as String,
+    releaseNotes: json['releaseNotes'] as String,
+    hasUpdate: json['hasUpdate'] as bool,
+    apkAssets:
+        (json['apkAssets'] as List<dynamic>?)
+            ?.map((e) => ApkAsset.fromJson(e as Map<String, dynamic>))
+            .toList() ??
+        [],
+    windowsAsset: json['windowsAsset'] == null
+        ? null
+        : WindowsUpdateAsset.fromJson(
+            json['windowsAsset'] as Map<String, dynamic>,
+          ),
+  );
 }
 
 /// 应用更新检查服务
 class UpdateService {
   static const bool enabled = AppConstants.enableAppUpdates;
   static const String repository = 'lmarch2/fluxidc';
-  static const String apiUrl =
-      'https://api.github.com/repos/$repository/releases/latest';
+  static const String _releasesApiUrl =
+      'https://api.github.com/repos/$repository/releases';
+  static const String apiUrl = '$_releasesApiUrl/latest';
   static const String _autoCheckUpdateKey = 'auto_check_update';
+  static const String _checkBetaUpdatesKey = 'check_beta_updates';
   static const String _githubProxyKey = 'github_proxy_url';
   static const String _cacheKey = 'update_cache';
-  static const String _cacheTimeKey = 'update_cache_time';
-  static const String _etagKey = 'update_etag';
+  static const String _betaCacheKey = 'update_cache_with_beta';
+  static const String _releaseVersion = String.fromEnvironment(
+    'FLUXDO_RELEASE_VERSION',
+  );
 
   // 缓存有效期（1 小时）
   static const Duration _cacheValidDuration = Duration(hours: 1);
@@ -105,14 +162,34 @@ class UpdateService {
     Dio? dio,
     SharedPreferences? prefs,
     Future<String> Function()? currentVersionLoader,
-  })
-      : _dio = dio ?? Dio(),
-        _prefs = prefs,
-        _currentVersionLoader = currentVersionLoader;
+  }) : _dio = dio ?? Dio(),
+       _prefs = prefs,
+       _currentVersionLoader = currentVersionLoader;
 
   /// 获取自动检查更新设置
   bool getAutoCheckUpdate() {
     return enabled && (_prefs?.getBool(_autoCheckUpdateKey) ?? true);
+  }
+
+  Future<bool> getCheckBetaUpdates() async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    final version = _tryParseVersion(await getCurrentVersion());
+    return _getOrSetCheckBetaUpdates(prefs, version?.isPreRelease ?? false);
+  }
+
+  Future<void> setCheckBetaUpdates(bool value) async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    await prefs.setBool(_checkBetaUpdatesKey, value);
+  }
+
+  Future<bool> _getOrSetCheckBetaUpdates(
+    SharedPreferences prefs,
+    bool defaultValue,
+  ) async {
+    final saved = prefs.getBool(_checkBetaUpdatesKey);
+    if (saved != null) return saved;
+    await prefs.setBool(_checkBetaUpdatesKey, defaultValue);
+    return defaultValue;
   }
 
   /// 获取自定义 GitHub 反代前缀（空字符串表示未配置，直连）
@@ -167,6 +244,8 @@ class UpdateService {
     if (_currentVersionLoader != null) {
       return _currentVersionLoader();
     }
+    // Apple 平台的系统版本号会移除预发布标识，发版构建注入完整版本。
+    if (_releaseVersion.isNotEmpty) return _releaseVersion;
     final packageInfo = await PackageInfo.fromPlatform();
     return packageInfo.version;
   }
@@ -235,122 +314,173 @@ class UpdateService {
       throw StateError('当前分支未配置发布仓库');
     }
     final currentVersion = await getCurrentVersion();
+    final current = _parseVersion(currentVersion);
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    final includeBeta = await _getOrSetCheckBetaUpdates(
+      prefs,
+      current.isPreRelease,
+    );
+    final cacheKey = includeBeta ? _betaCacheKey : _cacheKey;
+    final cache = _readCache(prefs, cacheKey, currentVersion, current);
+    // Beta 的 Release 会被后续版本复用，旧下载地址需要向服务器重新验证。
+    final canReuseCache =
+        cache != null && !_parseVersion(cache.info.remoteVersion).isPreRelease;
 
-    // 检查缓存是否有效
-    if (useCache && _prefs != null) {
-      final cachedInfo = _getCachedUpdateInfo(currentVersion);
-      if (cachedInfo != null) {
-        return cachedInfo;
-      }
+    if (useCache &&
+        canReuseCache &&
+        DateTime.now().difference(cache.checkedAt) <= _cacheValidDuration) {
+      return cache.info;
     }
 
-    // 获取存储的 ETag
-    final storedEtag = _prefs?.getString(_etagKey);
-
     try {
-      final response = await _dio.get(
-        apiUrl,
-        options: Options(
-          responseType: ResponseType.json,
-          headers: {
-            'User-Agent': 'FluxIDC-App',
-            'Accept': 'application/vnd.github.v3+json',
-            if (storedEtag != null) 'If-None-Match': storedEtag,
-          },
-          validateStatus: (status) =>
-              status != null && (status == 200 || status == 304),
-        ),
+      final response = await _fetchReleases(
+        includeBeta: includeBeta,
+        etag: cache?.etag,
       );
 
-      // 304 Not Modified - 使用缓存
       if (response.statusCode == 304) {
-        final cachedInfo =
-            _getCachedUpdateInfo(currentVersion, ignoreExpiry: true);
-        if (cachedInfo != null) {
-          // 更新缓存时间
-          await _prefs?.setInt(
-              _cacheTimeKey, DateTime.now().millisecondsSinceEpoch);
-          return cachedInfo;
-        }
+        await _writeCache(prefs, cacheKey, cache!.info, cache.etag);
+        return cache.info;
       }
 
-      // 保存 ETag
-      final newEtag = response.headers.value('etag');
-      if (newEtag != null) {
-        await _prefs?.setString(_etagKey, newEtag);
+      final release = includeBeta
+          ? await _findLatestRelease(response)
+          : response.data as Map<String, dynamic>;
+      if (release == null) {
+        return UpdateInfo(
+          currentVersion: currentVersion,
+          remoteVersion: currentVersion,
+          releaseUrl: 'https://github.com/$repository/releases',
+          releaseNotes: '',
+          hasUpdate: false,
+        );
       }
 
-      final data = response.data as Map<String, dynamic>;
-      final updateInfo = _parseUpdateInfo(data, currentVersion);
-
-      // 缓存结果
-      await _cacheUpdateInfo(updateInfo);
-
+      final updateInfo = _parseUpdateInfo(release, currentVersion, current);
+      // 多页结果不能只用第一页的 ETag 验证。
+      final etag = _hasNextPage(response)
+          ? null
+          : response.headers.value('etag');
+      await _writeCache(prefs, cacheKey, updateInfo, etag);
       return updateInfo;
     } on DioException catch (e) {
       // 403/429 速率限制时尝试使用缓存
       if (e.response?.statusCode == 403 || e.response?.statusCode == 429) {
-        final cachedInfo =
-            _getCachedUpdateInfo(currentVersion, ignoreExpiry: true);
-        if (cachedInfo != null) {
-          return cachedInfo;
-        }
-        throw Exception(S.current.update_rateLimited);
+        if (canReuseCache) return cache.info;
+        throw Exception(t.update_rateLimited);
       }
       rethrow;
     }
   }
 
-  /// 从缓存获取更新信息
-  UpdateInfo? _getCachedUpdateInfo(String currentVersion,
-      {bool ignoreExpiry = false}) {
-    if (_prefs == null) return null;
+  Future<Response<dynamic>> _fetchReleases({
+    required bool includeBeta,
+    int page = 1,
+    String? etag,
+  }) {
+    return _dio.get(
+      includeBeta ? _releasesApiUrl : apiUrl,
+      queryParameters: includeBeta ? {'per_page': 100, 'page': page} : null,
+      options: Options(
+        responseType: ResponseType.json,
+        headers: {
+          'User-Agent': 'FluxIDC-App',
+          'Accept': 'application/vnd.github.v3+json',
+          'If-None-Match': ?etag,
+        },
+        validateStatus: (status) =>
+            status == 200 || (etag != null && status == 304),
+      ),
+    );
+  }
 
-    final cacheJson = _prefs.getString(_cacheKey);
-    final cacheTime = _prefs.getInt(_cacheTimeKey);
+  bool _hasNextPage(Response<dynamic> response) =>
+      response.headers.value('link')?.contains('rel="next"') ?? false;
 
-    if (cacheJson == null || cacheTime == null) return null;
+  Future<Map<String, dynamic>?> _findLatestRelease(
+    Response<dynamic> firstPage,
+  ) async {
+    var response = firstPage;
+    var page = 1;
+    Map<String, dynamic>? latest;
+    Version? latestVersion;
 
-    // 检查缓存是否过期
-    if (!ignoreExpiry) {
-      final cacheDate = DateTime.fromMillisecondsSinceEpoch(cacheTime);
-      if (DateTime.now().difference(cacheDate) > _cacheValidDuration) {
-        return null;
+    while (true) {
+      for (final release
+          in (response.data as List).cast<Map<String, dynamic>>()) {
+        final tag = release['tag_name'];
+        if (release['draft'] == true || tag is! String) continue;
+
+        // Releases 中也有 Flatpak 预构建层等非应用产物。
+        final version = _tryParseVersion(tag);
+        if (version == null) continue;
+        if (latestVersion == null || version > latestVersion) {
+          latest = release;
+          latestVersion = version;
+        }
       }
+      if (!_hasNextPage(response)) return latest;
+      response = await _fetchReleases(includeBeta: true, page: ++page);
     }
+  }
 
+  ({UpdateInfo info, DateTime checkedAt, String? etag})? _readCache(
+    SharedPreferences prefs,
+    String cacheKey,
+    String currentVersion,
+    Version current,
+  ) {
+    final cacheJson = prefs.getString(cacheKey);
+    if (cacheJson == null) return null;
     try {
-      final cached =
-          UpdateInfo.fromJson(jsonDecode(cacheJson) as Map<String, dynamic>);
-
-      // 重新计算 hasUpdate（因为当前版本可能已变化）
-      final hasUpdate =
-          compareVersions(cached.remoteVersion, currentVersion) > 0;
-
-      return UpdateInfo(
-        currentVersion: currentVersion,
-        remoteVersion: cached.remoteVersion,
-        releaseUrl: cached.releaseUrl,
-        releaseNotes: cached.releaseNotes,
-        hasUpdate: hasUpdate,
-        apkAssets: cached.apkAssets,
+      final json = jsonDecode(cacheJson) as Map<String, dynamic>;
+      final checkedAt =
+          json['checkedAt'] as int? ??
+          (cacheKey == _cacheKey ? prefs.getInt('update_cache_time') : null);
+      if (checkedAt == null) return null;
+      final cached = UpdateInfo.fromJson(json);
+      return (
+        info: UpdateInfo(
+          currentVersion: currentVersion,
+          remoteVersion: cached.remoteVersion,
+          releaseUrl: cached.releaseUrl,
+          releaseNotes: cached.releaseNotes,
+          hasUpdate: _parseVersion(cached.remoteVersion) > current,
+          apkAssets: cached.apkAssets,
+          windowsAsset: cached.windowsAsset,
+        ),
+        checkedAt: DateTime.fromMillisecondsSinceEpoch(checkedAt),
+        etag: json['etag'] as String?,
       );
-    } catch (e) {
+    } catch (_) {
       return null;
     }
   }
 
   /// 缓存更新信息
-  Future<void> _cacheUpdateInfo(UpdateInfo info) async {
-    if (_prefs == null) return;
-
-    await _prefs.setString(_cacheKey, jsonEncode(info.toJson()));
-    await _prefs.setInt(_cacheTimeKey, DateTime.now().millisecondsSinceEpoch);
+  Future<void> _writeCache(
+    SharedPreferences prefs,
+    String cacheKey,
+    UpdateInfo info,
+    String? etag,
+  ) async {
+    await prefs.setString(
+      cacheKey,
+      jsonEncode({
+        ...info.toJson(),
+        'checkedAt': DateTime.now().millisecondsSinceEpoch,
+        'etag': etag,
+      }),
+    );
   }
 
   /// 解析更新信息
-  UpdateInfo _parseUpdateInfo(Map<String, dynamic> data, String currentVersion) {
-    final remoteVersion = parseReleaseVersion(data['tag_name'] as String);
+  UpdateInfo _parseUpdateInfo(
+    Map<String, dynamic> data,
+    String currentVersion,
+    Version current,
+  ) {
+    final remoteVersion = _normalizeReleaseTag(data['tag_name'] as String);
     final releaseUrl = data['html_url'] as String;
     var releaseNotes = data['body'] as String? ?? '';
 
@@ -362,7 +492,7 @@ class UpdateService {
       releaseNotes = releaseNotes.substring(0, markerIndex).trim();
     }
 
-    final hasUpdate = compareVersions(remoteVersion, currentVersion) > 0;
+    final hasUpdate = _parseVersion(remoteVersion) > current;
 
     // 解析 APK 资源
     final assets = data['assets'] as List<dynamic>? ?? [];
@@ -375,7 +505,35 @@ class UpdateService {
       releaseNotes: releaseNotes,
       hasUpdate: hasUpdate,
       apkAssets: apkAssets,
+      windowsAsset: _parseWindowsAsset(assets),
     );
+  }
+
+  WindowsUpdateAsset? _parseWindowsAsset(List<dynamic> assets) {
+    const installerName = 'fluxdo-windows-x86_64-setup.exe';
+    Map<String, dynamic>? installer;
+    String? checksumUrl;
+    for (final value in assets) {
+      final asset = value as Map<String, dynamic>;
+      if (asset['name'] == installerName) installer = asset;
+      if (asset['name'] == '$installerName.sha256') {
+        checksumUrl = asset['browser_download_url'] as String?;
+      }
+    }
+    if (installer == null) return null;
+    return WindowsUpdateAsset(
+      name: installerName,
+      downloadUrl: installer['browser_download_url'] as String,
+      size: installer['size'] as int? ?? 0,
+      sha256Url: checksumUrl,
+      sha256: _extractSha256Digest(installer['digest']),
+    );
+  }
+
+  static String? _extractSha256Digest(Object? digest) {
+    if (digest is! String) return null;
+    final match = RegExp(r'^sha256:([a-fA-F0-9]{64})$').firstMatch(digest);
+    return match?.group(1)?.toLowerCase();
   }
 
   /// 解析 GitHub Release 中的 APK 资源
@@ -398,17 +556,20 @@ class UpdateService {
       if (!name.endsWith('.apk')) continue;
 
       // 从文件名中提取架构
-      // 例如：fluxdo-0.1.11-arm64-v8a.apk
+      // 例如：fluxdo-arm64-v8a.apk
       final architecture = _extractArchitecture(name);
       if (architecture == null) continue;
 
-      apkAssets.add(ApkAsset(
-        downloadUrl: asset['browser_download_url'] as String,
-        sha256Url: sha256Map[name],
-        architecture: architecture,
-        size: asset['size'] as int? ?? 0,
-        name: name,
-      ));
+      apkAssets.add(
+        ApkAsset(
+          downloadUrl: asset['browser_download_url'] as String,
+          sha256Url: sha256Map[name],
+          sha256: _extractSha256Digest(asset['digest']),
+          architecture: architecture,
+          size: asset['size'] as int? ?? 0,
+          name: name,
+        ),
+      );
     }
 
     return apkAssets;
@@ -462,12 +623,43 @@ class UpdateService {
   static int compareVersions(String v1, String v2) {
     final parts1 = parseReleaseVersion(v1).split('.').map(int.parse).toList();
     final parts2 = parseReleaseVersion(v2).split('.').map(int.parse).toList();
-
-    for (int i = 0; i < 3; i++) {
-      final p1 = i < parts1.length ? parts1[i] : 0;
-      final p2 = i < parts2.length ? parts2[i] : 0;
-      if (p1 != p2) return p1.compareTo(p2);
+    for (var i = 0; i < 3; i++) {
+      final diff = parts1[i].compareTo(parts2[i]);
+      if (diff != 0) return diff;
     }
     return 0;
+  }
+
+  /// 规范化 Release 标签：去掉前缀 `v` 与 FluxIDC 发行后缀 `-fluxidc.N`，
+  /// 避免 `pub_semver` 将正式版 `vX.Y.Z-fluxidc.N` 误判为预发布版。
+  static String _normalizeReleaseTag(String version) {
+    var normalized = version.trim();
+    if (normalized.startsWith('v') || normalized.startsWith('V')) {
+      normalized = normalized.substring(1);
+    }
+    return normalized.replaceFirst(
+      RegExp(r'-fluxidc\.\d+(?=(?:\+|$))', caseSensitive: false),
+      '',
+    );
+  }
+
+  static Version _parseVersion(String version) {
+    // pub_semver 默认也比较构建元数据；更新顺序只比较核心版本和预发布标识。
+    final parsed = Version.parse(_normalizeReleaseTag(version));
+    if (parsed.build.isEmpty) return parsed;
+    return Version(
+      parsed.major,
+      parsed.minor,
+      parsed.patch,
+      pre: parsed.preRelease.isEmpty ? null : parsed.preRelease.join('.'),
+    );
+  }
+
+  static Version? _tryParseVersion(String tag) {
+    try {
+      return _parseVersion(tag);
+    } on FormatException {
+      return null;
+    }
   }
 }

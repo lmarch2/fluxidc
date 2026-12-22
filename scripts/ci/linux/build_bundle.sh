@@ -5,7 +5,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-FLUTTER_VERSION="${FLUTTER_VERSION:-3.41.5}"
+# 与 mise.toml / CI 共用项目固定版本，仍允许构建环境显式覆盖。
+FLUTTER_VERSION="${FLUTTER_VERSION:-$(python3 -c 'import re,sys; text=open(sys.argv[1]).read(); m=re.search(r"^\s*flutter\s*=\s*\"([^\"]+)\"", text, re.M); assert m, "mise.toml missing flutter"; print(m.group(1))' "${PROJECT_ROOT}/mise.toml")}"
 FLUTTER_ROOT="${FLUTTER_ROOT:-$HOME/flutter}"
 FLUTTER_ARCHIVE="flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
 FLUTTER_URL="https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/${FLUTTER_ARCHIVE}"
@@ -31,15 +32,18 @@ ${SUDO} pacman -S --noconfirm --needed \
   curl \
   file \
   git \
+  gst-libav \
+  gst-plugins-base \
+  gst-plugins-good \
   gtk3 \
+  alsa-lib \
   libepoxy \
   libsecret \
-  libwpe \
+  mpv \
   ninja \
   pkgconf \
   python \
   wayland \
-  wpebackend-fdo \
   wpewebkit \
   xz
 
@@ -59,9 +63,6 @@ export PATH="${HOME}/.cargo/bin:${FLUTTER_ROOT}/bin:${FLUTTER_ROOT}/bin/cache/da
 echo "==> Configuring git safe directories"
 git config --global --add safe.directory "${FLUTTER_ROOT}"
 git config --global --add safe.directory "${PROJECT_ROOT}"
-if [[ -d "${PROJECT_ROOT}/core/doh_proxy/.git" ]]; then
-  git config --global --add safe.directory "${PROJECT_ROOT}/core/doh_proxy"
-fi
 
 echo "==> Toolchain versions"
 flutter --version
@@ -75,6 +76,8 @@ flutter config --enable-linux-desktop
 
 cd "${PROJECT_ROOT}"
 
+dart tool/flutter_sdk_patch.dart "${FLUTTER_ROOT}"
+dart tool/package_patch.dart
 flutter pub get
 
 echo "==> Generating l10n"
